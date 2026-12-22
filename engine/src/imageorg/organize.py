@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import db, indexer, sidecar
+from . import db, grouping, indexer, sidecar
 from .common import EngineError, emit, is_dataless
 from .indexer import _within, sha256_file
 from .workflow import clean_model_name
@@ -91,7 +91,12 @@ def _download_problem(path: str) -> str | None:
 
 def _bring_down(src: str, dst: str, stopped=lambda: False) -> None:
     """Wait until everything in `src` is on this Mac, if the move needs that."""
-    if not _must_arrive(src, dst):
+    if _must_arrive(src, dst):
+        _download(src, stopped)
+
+
+def _download(src: str, stopped=lambda: False) -> None:
+    if not is_dataless(os.stat(src)):
         return
     if problem := _start_download(src):
         raise OSError(errno.EIO, f"iCloud could not download it: {problem}", src)
@@ -149,15 +154,54 @@ def check_template(template: str) -> list[str]:
     return parts
 
 
-def plan(conn, template: str, dest: str, ids: list[int]) -> dict:
+def _content_key(r) -> str | None:
+    """A fingerprint of the contents: the one worked out here, or the one Comfy Cloud put in the name."""
+    if r["sha256"]:
+        return r["sha256"]
+    stem, ext = os.path.splitext(r["filename"])
+    return grouping.content_name(re.sub(r"( copy)?( \d+| ?\(\d+\))?$", "", stem) + ext)
+
+
+def _caption(path: str) -> str:
+    return os.path.splitext(path)[0] + ".txt"
+
+
+def find_copies(conn, dest: str, ids: list[int]) -> list[dict]:
+    """Extra copies among the chosen images. One of each stays: a copy that is already in the destination, or else
+    the one with the most work in it (kept, reviewed, captioned, graded), then the oldest."""
+    chosen, groups = set(ids), {}
+    sources = [r["path"] for r in conn.execute("SELECT path FROM source_dirs")]
+    for r in conn.execute("""SELECT i.id, i.path, i.filename, i.sha256, i.status, i.created_at, i.size_bytes, a.grade, v.image_id AS reviewed, v.decision
+                             FROM images i LEFT JOIN analyses a ON a.image_id=i.id LEFT JOIN reviews v ON v.image_id=i.id
+                             WHERE i.status IN ('present','cloud_only')"""):
+        if (r["id"] in chosen or _within(r["path"], dest)) and not any(_within(r["path"], s) for s in sources) and (key := _content_key(r)):
+            groups.setdefault((key, r["size_bytes"]), []).append(r)
+
+    def rank(r) -> tuple:
+        return (r["id"] in chosen, {"keep": 0, "reject": 2}.get(r["decision"], 1), r["reviewed"] is None, not os.path.exists(_caption(r["path"])),
+                r["grade"] is None, not _within(r["path"], dest), r["status"] != "present", r["created_at"], r["id"])
+
+    out = []
+    for group in groups.values():
+        if len(group) > 1:
+            best, *rest = sorted(group, key=rank)
+            out += [{"image_id": r["id"], "path": r["path"], "keep_id": best["id"], "keep": best["path"]} for r in rest if r["id"] in chosen]
+    return out
+
+
+def plan(conn, template: str, dest: str, ids: list[int], dedupe: bool = False) -> dict:
     parts = check_template(template)
     dest = os.path.realpath(os.path.expanduser(dest))
     if not os.path.isdir(dest):
         raise EngineError(f"The destination folder does not exist: {dest}")
     moves, unchanged, conflicts = [], 0, 0
+    duplicates = find_copies(conn, dest, ids) if dedupe else []
+    extra = {d["image_id"] for d in duplicates}
     taken: set[str] = set()
     listing: dict[str, set[str]] = {}
     for iid in ids:
+        if iid in extra:
+            continue
         r = conn.execute("""SELECT i.*, a.letter, a.verdict, v.decision, v.subject_override FROM images i
                             LEFT JOIN analyses a ON a.image_id=i.id LEFT JOIN reviews v ON v.image_id=i.id
                             WHERE i.id=? AND i.status IN ('present','cloud_only')""", (iid,)).fetchone()
@@ -180,7 +224,8 @@ def plan(conn, template: str, dest: str, ids: list[int]) -> dict:
         taken.add(dst.casefold())
         conflicts += n > 1
         moves.append({"image_id": iid, "src": r["path"], "dst": dst, "renamed": n > 1})
-    return {"version": 1, "template": template, "dest": dest, "moves": moves, "unchanged": unchanged, "conflicts": conflicts}
+    return {"version": 1, "template": template, "dest": dest, "moves": moves, "duplicates": duplicates,
+            "unchanged": unchanged, "conflicts": conflicts}
 
 
 # ---------- apply / trash / undo ----------
@@ -192,9 +237,9 @@ def _companions(src: str, dst: str | None) -> list[tuple[str, str | None]]:
         s = sidecar.path_for(src, loc)
         if s.exists():
             out.append((str(s), str(sidecar.path_for(dst, loc)) if dst else None))
-    txt = os.path.splitext(src)[0] + ".txt"
+    txt = _caption(src)
     if os.path.exists(txt):
-        out.append((txt, os.path.splitext(dst)[0] + ".txt" if dst else None))
+        out.append((txt, _caption(dst) if dst else None))
     return out
 
 
@@ -234,15 +279,63 @@ def _add_root(conn, template: str | None, dest: str) -> None:
         conn.execute("INSERT INTO roots(path, added_at) VALUES (?,?)", (folder, time.time()))
 
 
+def _not_a_copy(path: str, keep: str, stopped) -> str | None:
+    """Why `path` must stay, or None when `keep` holds exactly the same contents."""
+    if not os.path.exists(keep):
+        return "the other copy is gone"
+    if os.path.samefile(path, keep):
+        return "both names lead to the same file"
+    if os.path.exists(_caption(path)) and not os.path.exists(_caption(keep)):
+        return "only this copy has a caption file"
+    _download(path, stopped)
+    _download(keep, stopped)
+    return None if sha256_file(path) == sha256_file(keep) else "the two files are different"
+
+
+def _trash_copies(conn, batch: int, duplicates: list[dict], done: int, total: int, stopped) -> tuple[int, int, bool]:
+    """(trashed, failed, finished). Runs after the moves, so the copy that stays is already in its place."""
+    trashed = failed = 0
+    for n, d in enumerate(duplicates, 1):
+        path = d["path"]
+        rows = {r["id"]: r for r in conn.execute("SELECT id, path, status FROM images WHERE id IN (?,?)", (d["image_id"], d["keep_id"]))}
+        extra, keep = rows.get(d["image_id"]), rows.get(d["keep_id"])
+        try:
+            if stopped():
+                raise _Stopped
+            if d["image_id"] == d["keep_id"] or not extra or not keep or extra["path"] != path or "trashed" in (extra["status"], keep["status"]):
+                why = "it changed after the preview"
+            else:
+                why = _not_a_copy(path, keep["path"], stopped)
+        except _Stopped:
+            return trashed, failed, False
+        except OSError as e:
+            why = e.strerror or str(e)
+        if not why:
+            companions = _companions(path, None)
+            _, why = _run_op(conn, batch, extra["id"], path, None, lambda: trash_file(path))
+        if why:
+            failed += 1
+            emit("warning", message=f"This copy was left where it is: {why}", path=path)
+        else:
+            trashed += 1
+            for s, _ in companions:
+                _run_op(conn, batch, None, s, None, lambda s=s: trash_file(s))
+            conn.execute("UPDATE images SET status='trashed' WHERE id=?", (extra["id"],))
+            conn.execute("UPDATE image_sources SET resolved_path=? WHERE resolved_path=?", (keep["path"], path))
+        emit("progress", done=done + n, total=total, path=path, image_id=d["image_id"])
+    return trashed, failed, True
+
+
 def apply(conn, plan_file: str, stopped) -> dict | None:
     try:
         p = json.loads(Path(plan_file).read_text())
-        moves, dest = p["moves"], p["dest"]
+        moves, dest, duplicates = p["moves"], p["dest"], p.get("duplicates") or []
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise EngineError("The move plan could not be read. Preview the layout again.") from e
-    emit("start", command="apply", total=len(moves))
-    if not moves:
-        return {"batch_id": None, "moved": 0, "failed": 0}
+    total = len(moves) + len(duplicates)
+    emit("start", command="apply", total=total)
+    if not total:
+        return {"batch_id": None, "moved": 0, "duplicates": 0, "failed": 0}
     batch = conn.execute("INSERT INTO file_batches(kind,template,dest,created_at) VALUES ('organize',?,?,?)", (p.get("template"), dest, time.time())).lastrowid
     moved = failed = asked = 0
     unread = []
@@ -290,7 +383,8 @@ def apply(conn, plan_file: str, stopped) -> dict | None:
             emit("cancelled", done=n - 1)
             return None
         except _Stalled as e:
-            failed += len(moves) - n + 1
+            failed += total - n + 1
+            duplicates = []
             emit("warning", message=e.strerror, path=src)
             break
         except OSError as e:
@@ -322,9 +416,13 @@ def apply(conn, plan_file: str, stopped) -> dict | None:
             known = conn.execute("SELECT status, sha256 FROM images WHERE id=?", (m["image_id"],)).fetchone()
             if known["status"] == "present" and not known["sha256"]:
                 unread.append((m["image_id"], final))
-        emit("progress", done=n, total=len(moves), path=dst, image_id=m["image_id"])
+        emit("progress", done=n, total=total, path=dst, image_id=m["image_id"])
+    trashed, kept, finished = _trash_copies(conn, batch, duplicates, len(moves), total, stopped)
     finish()
-    return {"batch_id": batch, "moved": moved, "failed": failed}
+    if not finished:
+        emit("cancelled", done=len(moves) + trashed + kept)
+        return None
+    return {"batch_id": batch, "moved": moved, "duplicates": trashed, "failed": failed + kept}
 
 
 def trash(conn, ids: list[int], stopped) -> dict | None:
@@ -372,7 +470,7 @@ def undo(conn, batch_id: int | None) -> dict:
             move_no_overwrite(dst, src)
         except OSError as e:
             failed += 1
-            hint = " Open the Trash in Finder, select it, and choose Put Back." if b["kind"] == "trash" else ""
+            hint = " Open the Trash in Finder, select it, and choose Put Back." if "/.Trash" in (dst or "") else ""
             conn.execute("UPDATE file_ops SET error=? WHERE id=?", (e.strerror, op["id"]))
             emit("warning", message=f"Could not put this back: {e.strerror}.{hint}", path=src)
             continue

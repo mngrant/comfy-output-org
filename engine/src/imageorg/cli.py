@@ -198,9 +198,9 @@ def cmd_sidecars(conn, a) -> dict:
 
 
 def cmd_plan(conn, a) -> dict:
-    p = organize.plan(conn, a.template, a.dest, db.read_ids(conn, a.ids_file))
-    Path(a.out).write_text(json.dumps({k: p[k] for k in ("version", "template", "dest", "moves")}, ensure_ascii=False))
-    return {"moves": len(p["moves"]), "unchanged": p["unchanged"], "conflicts": p["conflicts"], "plan": os.path.abspath(a.out)}
+    p = organize.plan(conn, a.template, a.dest, db.read_ids(conn, a.ids_file), a.dedupe)
+    Path(a.out).write_text(json.dumps({k: p[k] for k in ("version", "template", "dest", "moves", "duplicates")}, ensure_ascii=False))
+    return {"moves": len(p["moves"]), "duplicates": len(p["duplicates"]), "unchanged": p["unchanged"], "conflicts": p["conflicts"], "plan": os.path.abspath(a.out)}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -234,6 +234,7 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--template", required=True)
     q.add_argument("--dest", required=True)
     q.add_argument("--out", required=True)
+    q.add_argument("--dedupe", action="store_true", help="plan to move extra copies of the same image to the Trash")
     scope(q)
     add("apply").add_argument("--plan", required=True)
     add("trash").add_argument("--ids-file", required=True)

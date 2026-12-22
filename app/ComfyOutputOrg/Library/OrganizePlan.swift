@@ -10,10 +10,22 @@ struct OrganizePlan: Decodable, Sendable, Equatable {
 
         enum CodingKeys: String, CodingKey { case imageID = "image_id", src, dst, renamed }
     }
+    /// An extra copy that goes to the Trash, and the same image that stays.
+    struct Duplicate: Decodable, Sendable, Equatable {
+        let imageID: Int64
+        let path: String
+        let keep: String
+
+        enum CodingKeys: String, CodingKey { case imageID = "image_id", path, keep }
+    }
     let version: Int
     let template: String
     let dest: String
     let moves: [Move]
+    let duplicates: [Duplicate]?
+
+    var copies: [Duplicate] { duplicates ?? [] }
+    var isEmpty: Bool { moves.isEmpty && copies.isEmpty }
 
     var renamed: [Move] { moves.filter(\.renamed) }
 

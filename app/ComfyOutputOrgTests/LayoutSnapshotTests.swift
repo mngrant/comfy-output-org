@@ -110,7 +110,8 @@ struct LayoutSnapshotTests {
         {"version":1,"template":"x","dest":"/Pictures/Sorted","moves":[
         {"image_id":1,"src":"/Pictures/output/a/1.png","dst":"/Pictures/Sorted/Subject One/Flux 2/1.png","renamed":false},
         {"image_id":2,"src":"/Pictures/output/b/1.png","dst":"/Pictures/Sorted/Subject One/Flux 2/1 (2).png","renamed":true},
-        {"image_id":3,"src":"/Pictures/output/b/3.png","dst":"/Pictures/Sorted/Subject Two/Qwen/3.png","renamed":false}]}
+        {"image_id":3,"src":"/Pictures/output/b/3.png","dst":"/Pictures/Sorted/Subject Two/Qwen/3.png","renamed":false}],
+        "duplicates":[{"image_id":4,"path":"/Pictures/output/c/1.png","keep_id":1,"keep":"/Pictures/output/a/1.png"}]}
         END
         echo '{"event":"result","moves":3}'
         """#)

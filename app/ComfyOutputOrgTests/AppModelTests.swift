@@ -495,7 +495,8 @@ struct AppModelTests {
         else echo '{"event":"error","message":"The folder is locked."}'; exit 1; fi
         """#)
         let plan = try await model.makePlan(template: "{subject}", destination: "/out", ids: [1]).get()
-        #expect(plan.moves.count == 1)
+        #expect(plan.moves.count == 1 && plan.copies.isEmpty && !plan.isEmpty)
+        #expect(!library.text("calls.txt").contains("--dedupe"))
         #expect(!library.text("calls.txt").contains("apply"))  // a preview never moves anything
         await model.applyPlan()
         #expect(model.alert?.text == "The folder is locked.")

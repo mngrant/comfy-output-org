@@ -10,6 +10,7 @@ struct OrganizeSheet: View {
 
     @AppStorage("organizeTemplate") private var template = LayoutToken.presets[0].template
     @AppStorage("organizeDestination") private var destination = ""
+    @AppStorage("organizeRemovesCopies") private var removesCopies = true
     @State private var plan: OrganizePlan?
     @State private var planned: String?
     @State private var problem: String?
@@ -18,7 +19,7 @@ struct OrganizeSheet: View {
     private var movable: [Int64] { model.movable(ids) }
     private var templateProblem: String? { LayoutToken.problem(in: template) }
     /// Changes whenever the preview would no longer match what Move does.
-    private var request: String { "\(template)\n\(destination)" }
+    private var request: String { "\(template)\n\(destination)\n\(removesCopies)" }
     private var isCurrent: Bool { plan != nil && planned == request }
 
     var body: some View {
@@ -32,6 +33,8 @@ struct OrganizeSheet: View {
             }
             layoutBuilder
             destinationRow
+            Toggle("Move extra copies of the same image to the Trash", isOn: $removesCopies)
+                .help("One copy always stays. Files are compared byte for byte before anything goes to the Trash.")
             if let cloudNote {
                 Label(cloudNote, systemImage: "icloud").fixedSize(horizontal: false, vertical: true)
             }
@@ -97,7 +100,7 @@ struct OrganizeSheet: View {
         } else if let problem {
             ContentUnavailableView("No preview", systemImage: "exclamationmark.triangle", description: Text(problem))
         } else if let plan, isCurrent {
-            if plan.moves.isEmpty {
+            if plan.isEmpty {
                 ContentUnavailableView("Nothing needs to move", systemImage: "checkmark.circle",
                                        description: Text("Every image is already in the right folder."))
             } else {
@@ -111,6 +114,17 @@ struct OrganizeSheet: View {
                         DisclosureGroup("\(AppModel.count(plan.renamed.count, "file")) will get a number added, because the name is already taken") {
                             List(plan.renamed, id: \.imageID) { move in
                                 Text("\((move.src as NSString).lastPathComponent) becomes \((move.dst as NSString).lastPathComponent)")
+                            }
+                            .frame(height: 90)
+                        }
+                    }
+                    if !plan.copies.isEmpty {
+                        DisclosureGroup("\(AppModel.count(plan.copies.count, "extra copy", plural: "extra copies")) will go to the Trash, because the same image stays") {
+                            List(plan.copies, id: \.imageID) { copy in
+                                Text("\(Self.short(copy.path)) is the same as \(Self.short(copy.keep))")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help("\(copy.path)\n\(copy.keep)")
                             }
                             .frame(height: 90)
                         }
@@ -130,13 +144,25 @@ struct OrganizeSheet: View {
             Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
             Button("Preview") { Task { await makePlan() } }
                 .disabled(isPlanning || model.job != nil || templateProblem != nil || destination.isEmpty || movable.isEmpty)
-            Button("Move \(AppModel.count(isCurrent ? plan?.moves.count ?? 0 : 0, "Image"))") {
+            Button(moveTitle) {
                 dismiss()
                 Task { await model.applyPlan() }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!isCurrent || isPlanning || model.job != nil || plan?.moves.isEmpty != false)
+            .disabled(!isCurrent || isPlanning || model.job != nil || plan?.isEmpty != false)
         }
+    }
+
+    private var moveTitle: String {
+        let moves = isCurrent ? plan?.moves.count ?? 0 : 0, copies = isCurrent ? plan?.copies.count ?? 0 : 0
+        let trash = "Trash \(AppModel.count(copies, "Copy", plural: "Copies"))"
+        if copies == 0 { return "Move \(AppModel.count(moves, "Image"))" }
+        return moves == 0 ? trash : "Move \(AppModel.count(moves, "Image")), \(trash)"
+    }
+
+    /// The folder and the file name, enough to tell two copies apart.
+    private static func short(_ path: String) -> String {
+        (path as NSString).pathComponents.suffix(2).joined(separator: "/")
     }
 
     private var cloudNote: String? {
@@ -158,7 +184,7 @@ struct OrganizeSheet: View {
         problem = nil
         plan = nil
         let asked = request
-        switch await model.makePlan(template: template.trimmingCharacters(in: .whitespaces), destination: destination, ids: ids) {
+        switch await model.makePlan(template: template.trimmingCharacters(in: .whitespaces), destination: destination, ids: ids, removingCopies: removesCopies) {
         case .success(let result):
             plan = result
             planned = asked

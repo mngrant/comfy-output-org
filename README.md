@@ -39,7 +39,8 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 
 ## What it promises
 - Images never leave the Mac. Ollama's cloud models and remote servers are refused.
-- Files move only after you preview the layout and press Move. The trash button moves only images you marked Reject, including ones that are only in iCloud. Both moves and Trash can be undone.
+- Files move only after you preview the layout and press Move. The Trash button moves only images you marked Reject, including ones that are only in iCloud. Both moves and Trash can be undone.
+- **Extra copies:** Organize can also move extra copies of the same image to the Trash, across all the folders you added. The preview lists each one. A copy goes only after its full contents match the one that stays, and Undo brings it back. Images that are only in iCloud are recognized as copies when Comfy Cloud named them; others are recognized once they have been downloaded.
 - Nothing is overwritten or permanently deleted.
 - iCloud originals download only when you choose Download, move them out of iCloud with Organize, or run `index --include-cloud`. See below for previews.
 - Likeness is graded when the workflow labels a face photo or uses a face swap, or when the prompt asks to keep the face of the source image.

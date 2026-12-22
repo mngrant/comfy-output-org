@@ -1220,14 +1220,15 @@ final class AppModel {
         ICloud.contains(destination + "/") ? [] : cloudOnly(ids).compactMap(item)
     }
 
-    func makePlan(template: String, destination: String, ids: [Int64]) async -> Result<OrganizePlan, PlanFailure> {
+    func makePlan(template: String, destination: String, ids: [Int64], removingCopies: Bool = false) async -> Result<OrganizePlan, PlanFailure> {
         let planFile = Self.planFile
         do {
             try? FileManager.default.removeItem(at: planFile)
             let idsFile = try Self.writeIDs(movable(ids))
             defer { try? FileManager.default.removeItem(at: idsFile) }
             switch await run("Planning folders", ["plan", "--template", template, "--dest", destination,
-                                                  "--ids-file", idsFile.path, "--out", planFile.path]) {
+                                                  "--ids-file", idsFile.path, "--out", planFile.path]
+                                                 + (removingCopies ? ["--dedupe"] : [])) {
             case .finished: return .success(try OrganizePlan.load(planFile))
             case .cancelled: return .failure(PlanFailure(text: "Planning was stopped. Nothing was moved."))
             case .failed(let message): return .failure(PlanFailure(text: message))
@@ -1282,10 +1283,11 @@ final class AppModel {
     }
 
     private static func fileNotice(_ result: JSONValue, moved key: String, verb: String) -> Notice {
-        let moved = result[key]?.int ?? 0, failed = result["failed"]?.int ?? 0
+        let moved = result[key]?.int ?? 0, failed = result["failed"]?.int ?? 0, copies = result["duplicates"]?.int ?? 0
         var text = "\(verb) \(count(moved, "image"))."
+        if copies > 0 { text += " Moved \(count(copies, "extra copy", plural: "extra copies")) to the Trash." }
         if failed > 0 { text += " \(count(failed, "image")) couldn’t be moved and stayed where they were." }
-        return Notice(text: text, undoBatch: moved > 0 ? result["batch_id"]?.int.map(Int64.init) : nil, isProblem: failed > 0)
+        return Notice(text: text, undoBatch: moved + copies > 0 ? result["batch_id"]?.int.map(Int64.init) : nil, isProblem: failed > 0)
     }
 
     func writeSidecars(_ ids: [Int64]?) {

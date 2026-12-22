@@ -70,6 +70,21 @@ struct RealEngineTests {
         await model.undoFiles(batch: try #require(model.notice?.undoBatch))
         #expect(exists(picture(2)) && model.item(two)?.review.decision == .reject, "\(model.notice?.details ?? [])")
 
+        // Organize and remove an extra copy in one pass, then put both back.
+        let copy = pictures.appending(path: "a/again.png")
+        try files.copyItem(at: picture(3), to: copy)
+        await model.index([pictures.path])
+        let three = try id(3), again = try #require(model.items.first { $0.filename == "again.png" }).id
+        let both = try await model.makePlan(template: "All", destination: sorted.path, ids: [three, again], removingCopies: true).get()
+        #expect(both.moves.count == 1 && both.copies.count == 1)
+        await model.applyPlan()
+        #expect(!exists(copy) && !exists(picture(3)) && model.notice?.text.contains("1 extra copy") == true)
+        #expect([three, again].compactMap { model.item($0) }.count == 1)
+        await model.undoFiles(batch: try #require(model.notice?.undoBatch))
+        #expect(exists(copy) && exists(picture(3)), "\(model.notice?.details ?? [])")
+        try files.removeItem(at: copy)
+        await model.index([pictures.path])
+
         // New levels change an existing verdict.
         let connection = try SQLiteConnection(path: library.database.path)
         try connection.addAnalysis(one, grade: 50, letter: "D", verdict: "review")

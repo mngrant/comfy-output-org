@@ -40,8 +40,8 @@ Every line has `event`:
 | `probe-cloud [PATH]` | `partial_read_works, workflow_in_first_part, seconds, before, after` (may download one image) |
 | `index PATH… [--source-dir D]… [--include-cloud]` | `added, updated, unchanged, moved, missing, cloud_only, regraded` (`regraded`: earlier grades changed by new rules, worked out from the saved model answers) |
 | `analyze (--all \| --ids-file F) [--force] [--model M] [--quick] [--limit N] [--follow]` | `analyzed, failed, skipped, seconds`. Without `--force`, skips images already analyzed. `--quick` = full image only, no crops. `--follow` = read the ids file again after each image, so the app can add, reorder and remove while it runs (replace the file atomically) |
-| `plan --template T --dest DIR (--all \| --ids-file F) --out PLAN.json` | `moves, unchanged, conflicts, plan` |
-| `apply --plan PLAN.json` | `batch_id, moved, failed`. Files only in iCloud are downloaded first when they move out of it, then their workflows are read |
+| `plan --template T --dest DIR (--all \| --ids-file F) --out PLAN.json [--dedupe]` | `moves, duplicates, unchanged, conflicts, plan`. With `--dedupe` the plan also lists extra copies for the Trash |
+| `apply --plan PLAN.json` | `batch_id, moved, duplicates, failed`. An extra copy goes to the Trash only when its SHA-256 matches the copy that stays. Files only in iCloud are downloaded first when they move out of it, then their workflows are read |
 | `trash --ids-file F` | `batch_id, trashed, failed` |
 | `undo [--batch ID]` (default: latest not undone) | `batch_id, restored, failed` |
 | `sidecars [--all \| --ids-file F]` | `written` |

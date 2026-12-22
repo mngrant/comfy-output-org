@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -342,6 +343,116 @@ def test_trash_and_undo(conn, tmp_path, library, monkeypatch):
     assert images_all(conn)[0]["status"] == "trashed"
     assert organize.undo(conn, None)["restored"] == 1
     assert images_all(conn)[0]["status"] == "present" and os.path.exists(images_all(conn)[0]["path"])
+
+
+# ---------- extra copies ----------
+
+@pytest.fixture
+def bin_(tmp_path, monkeypatch):
+    folder = tmp_path / "bin"
+    folder.mkdir()
+
+    def fake(p):
+        d = folder / f"{len(list(folder.iterdir()))}-{os.path.basename(p)}"
+        os.rename(p, d)
+        return str(d)
+    monkeypatch.setattr(organize, "trash_file", fake)
+    return folder
+
+
+def copies_plan(conn, tmp_path, dest, ids=None):
+    p = organize.plan(conn, "{family}", str(dest), ids or [r["id"] for r in images_all(conn)], True)
+    f = tmp_path / "plan.json"
+    f.write_text(json.dumps(p))
+    return p, str(f)
+
+
+@pytest.fixture
+def two_folders(conn, tmp_path):
+    """The same image in two output folders under different names, and one other image."""
+    make_png(tmp_path / "one/a.png", swap_graph())
+    make_png(tmp_path / "one/other.png", swap_graph(seed=99))
+    (tmp_path / "two").mkdir()
+    shutil.copy2(tmp_path / "one/a.png", tmp_path / "two/b.png")
+    scan(conn, tmp_path / "one", tmp_path / "two")
+    (tmp_path / "sorted").mkdir()
+    return {os.path.basename(r["path"]): r["id"] for r in images_all(conn)}
+
+
+def test_organize_and_remove_copies_in_one_pass(conn, tmp_path, two_folders, bin_):
+    before = sorted(p for d in ("one", "two") for p in (tmp_path / d).rglob("*") if p.is_file())
+    conn.execute("INSERT INTO reviews(image_id, decision, reviewed_at) VALUES (?, 'keep', 1)", (two_folders["b.png"],))
+    p, f = copies_plan(conn, tmp_path, tmp_path / "sorted")
+    assert [(d["image_id"], d["keep_id"]) for d in p["duplicates"]] == [(two_folders["a.png"], two_folders["b.png"])]
+    assert sorted(m["image_id"] for m in p["moves"]) == sorted([two_folders["b.png"], two_folders["other.png"]])
+    done = organize.apply(conn, f, never)
+    assert (done["moved"], done["duplicates"], done["failed"]) == (2, 1, 0)
+    assert {p.name for p in (tmp_path / "sorted").rglob("*.png")} == {"b.png", "other.png"}
+    assert conn.execute("SELECT status FROM images WHERE id=?", (two_folders["a.png"],)).fetchone()[0] == "trashed"
+    assert organize.undo(conn, None)["restored"] == 3
+    assert sorted(p for d in ("one", "two") for p in (tmp_path / d).rglob("*") if p.is_file()) == before
+    assert {r["status"] for r in images_all(conn)} == {"present"}
+
+
+def test_copy_already_in_the_destination_stays(conn, tmp_path, two_folders, bin_):
+    _, f = copies_plan(conn, tmp_path, tmp_path / "sorted", [two_folders["b.png"]])
+    organize.apply(conn, f, never)
+    p, _ = copies_plan(conn, tmp_path, tmp_path / "sorted", [two_folders["a.png"]])
+    assert not p["moves"] and p["duplicates"][0]["keep_id"] == two_folders["b.png"]
+
+
+def test_only_true_copies_go_to_the_trash(conn, tmp_path, two_folders, bin_):
+    def left_alone():
+        _, f = copies_plan(conn, tmp_path, tmp_path / "sorted")
+        plan = json.loads(open(f).read())
+        plan["moves"] = []
+        open(f, "w").write(json.dumps(plan))
+        return plan["duplicates"], organize.apply(conn, f, never)
+
+    extra = copies_plan(conn, tmp_path, tmp_path / "sorted")[0]["duplicates"][0]
+    path, keep = extra["path"], extra["keep"]
+    original = open(path, "rb").read()
+    with open(path, "ab") as f:  # edited after the last scan
+        f.write(b"x")
+    assert left_alone()[1] == {"batch_id": 1, "moved": 0, "duplicates": 0, "failed": 1}
+    os.unlink(path)
+    os.link(keep, path)          # one file with two names
+    assert left_alone()[1]["duplicates"] == 0
+    os.unlink(path)
+    open(path, "wb").write(original)
+    os.rename(keep, keep + ".away")  # the other copy is gone
+    assert left_alone()[1]["duplicates"] == 0
+    os.rename(keep + ".away", keep)
+    assert os.path.exists(path) and os.path.exists(keep) and not list(bin_.iterdir())
+    conn.execute("INSERT INTO source_dirs(path) VALUES (?)", (os.path.dirname(path),))
+    assert left_alone()[0] == []  # source photos are never extra copies
+    conn.execute("DELETE FROM source_dirs")
+    assert left_alone()[1]["duplicates"] == 1 and len(list(bin_.glob("*.png"))) == 1
+
+
+def test_copies_in_icloud_are_known_by_name_and_checked_after_download(conn, tmp_path, cloud, bin_):
+    code = "ab" * 32
+    row = {"sha256": None, "filename": f"{code}.png"}
+    assert organize._content_key(row) == code
+    for name in (f"{code} (1).png", f"{code} 2.png", f"{code} copy.png", f"{code} copy 3.png", f"{code}(1).png"):
+        assert organize._content_key({**row, "filename": name}) == code
+    for name in ("photo.png", f"{code}-upscaled.png", "ComfyUI_00001_.png"):
+        assert organize._content_key({**row, "filename": name}) is None
+
+    drive = tmp_path / "Library/Mobile Documents/com~apple~CloudDocs"
+    first = make_png(drive / f"one/{code}.png", swap_graph())
+    (drive / "two").mkdir()
+    second = Path(shutil.copy2(first, drive / f"two/{code}.png"))
+    cloud.away |= {first.stat().st_ino, second.stat().st_ino}
+    scan(conn, drive / "one", drive / "two")
+    (tmp_path / "sorted").mkdir()
+    p, f = copies_plan(conn, tmp_path, tmp_path / "sorted")
+    assert len(p["moves"]) == len(p["duplicates"]) == 1 and not cloud.asked
+    cloud.offline = True  # nothing can be compared, so nothing goes to the Trash
+    assert organize.apply(conn, f, never)["duplicates"] == 0 and first.exists() and second.exists()
+    cloud.offline = False
+    done = organize.apply(conn, copies_plan(conn, tmp_path, tmp_path / "sorted")[1], never)
+    assert (done["moved"], done["duplicates"], done["failed"]) == (1, 1, 0) and len(list(bin_.glob("*.png"))) == 1
 
 
 # ---------- the rest ----------
