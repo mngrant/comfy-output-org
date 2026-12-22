@@ -1,0 +1,197 @@
+import Foundation
+import os
+import Synchronization
+
+enum EngineFailure: Error, Equatable, LocalizedError {
+    case notInstalled(String)
+    case busy
+    case couldNotStart
+    case reported(String)
+    case stoppedUnexpectedly
+
+    var errorDescription: String? {
+        switch self {
+        case .notInstalled(let directory):
+            "The analysis engine isn’t set up at \(directory). In Terminal, go to that folder and run “uv sync”, or choose the right folder in Settings > General."
+        case .busy:
+            "Another task is still running. Wait for it to finish or press Stop, then try again."
+        case .couldNotStart:
+            "The analysis engine couldn’t be opened. Check its folder in Settings > General, then try again."
+        case .reported(let message):
+            message
+        case .stoppedUnexpectedly:
+            "The analysis engine stopped before it finished. Finished work is kept. Run the health check in Settings, then try again."
+        }
+    }
+}
+
+/// Runs the Python engine, one job at a time.
+actor EngineClient {
+    private var current: EngineRun?
+
+    var isRunning: Bool { current != nil }
+
+    /// The stream ends normally after a `result` or `cancelled` event, and throws `EngineFailure` otherwise.
+    func run(_ arguments: [String], executable: URL,
+             environment: [String: String] = ProcessInfo.processInfo.environment)
+        throws -> AsyncThrowingStream<EngineEvent, any Error> {
+        guard current == nil else { throw EngineFailure.busy }
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            let directory = executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            throw EngineFailure.notInstalled(directory.path)
+        }
+        let run = EngineRun(executable: executable, arguments: arguments, environment: environment)
+        current = run
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: EngineEvent.self)
+        do {
+            try run.start(continuation: continuation) { [weak self] in
+                await self?.finished(run)
+            }
+        } catch {
+            current = nil
+            throw EngineFailure.couldNotStart
+        }
+        return stream
+    }
+
+    /// Asks the engine to stop. It finishes the current image first, so this can take a moment.
+    func cancel() {
+        current?.cancel()
+    }
+
+    private func finished(_ run: EngineRun) {
+        if current === run { current = nil }
+    }
+}
+
+/// One engine process.
+/// @unchecked Sendable: `process` is configured before launch and afterwards only signalled; everything mutable is in `state`.
+private final class EngineRun: @unchecked Sendable {
+    private struct State {
+        var continuation: AsyncThrowingStream<EngineEvent, any Error>.Continuation?
+        var onFinish: (@Sendable () async -> Void)?
+        var exitStatus: Int32?
+        var outputEnded = false
+        var cancelRequested = false
+        var sawResult = false
+        var sawCancelled = false
+        var errorMessage: String?
+        var lastDone: Int?
+    }
+
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "imageorg", category: "engine")
+    private let process = Process()
+    private let output = Pipe()
+    private let errors = Pipe()
+    private let state = Mutex(State())
+
+    init(executable: URL, arguments: [String], environment: [String: String]) {
+        process.executableURL = executable
+        process.arguments = arguments
+        var env = environment
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        process.environment = env
+        process.standardOutput = output
+        process.standardError = errors
+        process.standardInput = FileHandle.nullDevice
+    }
+
+    func start(continuation: AsyncThrowingStream<EngineEvent, any Error>.Continuation,
+               onFinish: @escaping @Sendable () async -> Void) throws {
+        state.withLock {
+            $0.continuation = continuation
+            $0.onFinish = onFinish
+        }
+        process.terminationHandler = { [self] finished in
+            let status = finished.terminationReason == .exit ? finished.terminationStatus : -1
+            state.withLock { $0.exitStatus = status }
+            finishIfDone()
+            // A helper process could keep the pipe open after the engine exits. Don't wait for it forever.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
+                state.withLock { $0.outputEnded = true }
+                finishIfDone()
+            }
+        }
+        do {
+            try process.run()
+        } catch {
+            state.withLock { $0.continuation = nil; $0.onFinish = nil }
+            throw error
+        }
+
+        // Both pipes are drained on their own threads, so a chatty log can never block the engine.
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            var parser = JSONLParser()
+            Self.drain(output) { chunk in parser.feed(chunk).forEach(self.deliver) }
+            parser.finish().forEach(deliver)
+            state.withLock { $0.outputEnded = true }
+            finishIfDone()
+        }
+        DispatchQueue.global(qos: .utility).async { [errors] in
+            Self.drain(errors) { chunk in
+                Self.log.debug("\(String(decoding: chunk, as: UTF8.self), privacy: .private)")
+            }
+        }
+    }
+
+    func cancel() {
+        let shouldSignal = state.withLock { s in
+            guard s.exitStatus == nil else { return false }
+            s.cancelRequested = true
+            return true
+        }
+        if shouldSignal { process.terminate() }  // SIGTERM
+    }
+
+    private static func drain(_ pipe: Pipe, _ body: (Data) -> Void) {
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let count = read(fd, &buffer, buffer.count)
+            if count > 0 {
+                body(Data(buffer[0..<count]))
+            } else if count == 0 || errno != EINTR {
+                return
+            }
+        }
+    }
+
+    private func deliver(_ event: EngineEvent) {
+        state.withLock { s in
+            switch event {
+            case .result: s.sawResult = true
+            case .cancelled: s.sawCancelled = true
+            case .error(let message): s.errorMessage = message
+            case .progress(let done, _, _, _): s.lastDone = done
+            default: break
+            }
+            s.continuation?.yield(event)
+        }
+    }
+
+    private func finishIfDone() {
+        let closing: (State, AsyncThrowingStream<EngineEvent, any Error>.Continuation)? = state.withLock { s in
+            guard s.exitStatus != nil, s.outputEnded, let continuation = s.continuation else { return nil }
+            let snapshot = s
+            s.continuation = nil
+            s.onFinish = nil
+            return (snapshot, continuation)
+        }
+        guard let (s, continuation) = closing else { return }
+        // Free the engine before ending the stream, so the caller can start the next job straight away.
+        Task {
+            await s.onFinish?()
+            if let message = s.errorMessage {
+                continuation.finish(throwing: EngineFailure.reported(message))
+            } else if s.sawCancelled || (s.sawResult && s.exitStatus == 0) {
+                continuation.finish()
+            } else if s.cancelRequested {
+                continuation.yield(.cancelled(done: s.lastDone))
+                continuation.finish()
+            } else {
+                continuation.finish(throwing: EngineFailure.stoppedUnexpectedly)
+            }
+        }
+    }
+}

@@ -1,0 +1,95 @@
+-- Shared by the Python engine (creates and migrates) and the Swift app (reads; writes only `reviews`).
+-- All timestamps are Unix epoch seconds (REAL). All paths are absolute. Bounding boxes are 0..1, origin TOP-LEFT.
+CREATE TABLE IF NOT EXISTS roots (
+  id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, added_at REAL NOT NULL, last_indexed_at REAL
+);
+CREATE TABLE IF NOT EXISTS source_dirs (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS images (
+  id INTEGER PRIMARY KEY,
+  root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+  path TEXT NOT NULL UNIQUE,
+  filename TEXT NOT NULL,
+  folder TEXT NOT NULL,                 -- absolute parent directory
+  ext TEXT NOT NULL,                    -- lowercase, no dot
+  size_bytes INTEGER, width INTEGER, height INTEGER,
+  mtime REAL NOT NULL,
+  created_at REAL NOT NULL,             -- earlier of birthtime and mtime; used for date grouping
+  sha256 TEXT,                          -- NULL while cloud_only
+  status TEXT NOT NULL DEFAULT 'present' CHECK (status IN ('present','cloud_only','missing','trashed')),
+  has_workflow INTEGER NOT NULL DEFAULT 0,
+  is_composite INTEGER,                 -- 1 = comparison sheet / stitched output, 0 = no, NULL = could not tell
+  positive_prompt TEXT, negative_prompt TEXT,
+  model_name TEXT,                      -- primary diffusion model, cleaned for display
+  model_family TEXT,                    -- e.g. 'Qwen Image Edit', 'Flux 2', 'SDXL'
+  seed INTEGER, steps INTEGER, cfg REAL, sampler TEXT, scheduler TEXT,
+  has_likeness_transfer INTEGER NOT NULL DEFAULT 0,
+  likeness_method TEXT,                 -- e.g. 'bfs_head_v5', 'ReActor'
+  workflow_sig TEXT,                    -- hash of graph structure
+  prompt_group INTEGER, prompt_label TEXT,  -- similar prompts share a group id; label is short text
+  source_key TEXT, source_label TEXT,   -- same set of source images => same key
+  subject TEXT,                         -- automatic subject; reviews.subject_override wins when set
+  indexed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_images_root ON images(root_id);
+CREATE INDEX IF NOT EXISTS idx_images_sha ON images(sha256);
+CREATE INDEX IF NOT EXISTS idx_images_status ON images(status);
+CREATE TABLE IF NOT EXISTS image_models (
+  image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,                   -- 'diffusion','lora','vae','text_encoder','upscaler','controlnet','other'
+  name TEXT NOT NULL, strength REAL
+);
+CREATE INDEX IF NOT EXISTS idx_image_models ON image_models(image_id);
+CREATE TABLE IF NOT EXISTS image_sources (
+  id INTEGER PRIMARY KEY,
+  image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+  node_id TEXT, node_title TEXT,
+  role TEXT NOT NULL CHECK (role IN ('face','body','reference','unknown')),
+  filename TEXT NOT NULL,               -- exactly as stored in the workflow
+  resolved_path TEXT,                   -- vault copy when available, else original
+  sha256 TEXT,
+  match_status TEXT NOT NULL CHECK (match_status IN ('found','ambiguous','cloud_only','missing'))
+);
+CREATE INDEX IF NOT EXISTS idx_image_sources ON image_sources(image_id);
+CREATE TABLE IF NOT EXISTS analyses (
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,  -- latest run only
+  engine_version TEXT NOT NULL, model TEXT,
+  grade REAL,                           -- 0..100, NULL when error
+  letter TEXT,                          -- A,B,C,D,F
+  verdict TEXT CHECK (verdict IN ('pass','review','fail')),
+  summary TEXT,
+  likeness_score REAL,                  -- 0..100, NULL when not graded
+  likeness_cosine REAL,
+  likeness_verdict TEXT NOT NULL DEFAULT 'not_graded' CHECK (likeness_verdict IN ('pass','review','fail','not_graded')),
+  likeness_reason TEXT,                 -- plain-language reason, always set when not_graded
+  likeness_source_id INTEGER,           -- image_sources.id compared against
+  sharpness REAL, aesthetic REAL,
+  duration_s REAL, analyzed_at REAL NOT NULL, error TEXT, raw_json TEXT
+);
+CREATE TABLE IF NOT EXISTS issues (
+  id INTEGER PRIMARY KEY,
+  image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+  category TEXT NOT NULL CHECK (category IN ('face','eyes','teeth','hands','limbs','anatomy','skin','text','background','seam','blur','lighting','likeness','other')),
+  severity INTEGER NOT NULL CHECK (severity BETWEEN 1 AND 5),
+  confidence REAL NOT NULL DEFAULT 0.5,
+  description TEXT NOT NULL,
+  detector TEXT NOT NULL,               -- 'vlm:full','vlm:face','vlm:hand','vision','likeness'
+  x REAL, y REAL, w REAL, h REAL
+);
+CREATE INDEX IF NOT EXISTS idx_issues_image ON issues(image_id);
+CREATE TABLE IF NOT EXISTS reviews (    -- written by the Swift app
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  decision TEXT NOT NULL DEFAULT 'none' CHECK (decision IN ('none','keep','reject')),
+  rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5),
+  subject_override TEXT, notes TEXT, reviewed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_batches (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('organize','trash')),
+  template TEXT, dest TEXT, created_at REAL NOT NULL, undone_at REAL
+);
+CREATE TABLE IF NOT EXISTS file_ops (
+  id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL REFERENCES file_batches(id) ON DELETE CASCADE,
+  image_id INTEGER REFERENCES images(id) ON DELETE SET NULL,
+  src TEXT NOT NULL, dst TEXT,          -- for trash, dst is the path inside the Trash
+  state TEXT NOT NULL CHECK (state IN ('pending','done','failed','undone')), error TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);

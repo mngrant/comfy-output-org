@@ -1,0 +1,1411 @@
+import AppKit
+import Observation
+import SwiftUI
+
+/// A change to apply to one or more reviews. `nil` leaves a value alone.
+struct ReviewChange: Sendable {
+    var decision: Decision?
+    var rating: Int?
+    var subjectOverride: String??
+    var notes: String??
+
+    func apply(to review: Review) -> Review {
+        func clean(_ text: String?) -> String? {
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return text
+        }
+        var r = review
+        if let decision { r.decision = decision }
+        if let rating { r.rating = min(max(rating, 0), 5) }
+        if let subjectOverride { r.subjectOverride = clean(subjectOverride)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let notes { r.notes = clean(notes) }
+        return r
+    }
+}
+
+struct Notice: Identifiable, Sendable {
+    let id = UUID()
+    var text: String
+    var details: [String] = []
+    var undoBatch: Int64?
+    var isProblem = false
+}
+
+struct AlertMessage: Identifiable, Sendable {
+    let id = UUID()
+    let title: String
+    let text: String
+    /// Adds a button that opens the health check, for problems with the setup of this Mac.
+    var offersHealthCheck = false
+}
+
+struct Job: Sendable {
+    let title: String
+    /// Can be followed in the live view.
+    var isAnalysis = false
+    /// Downloads images from iCloud as it goes, so they can be queued too.
+    var usesCloud = false
+    /// What a longer job is doing right now.
+    var step: String?
+    var done = 0
+    var total: Int?
+    var isStopping = false
+}
+
+enum JobOutcome: Sendable {
+    case finished(JSONValue, warnings: [String])
+    case cancelled(done: Int?)
+    case failed(String)
+}
+
+struct HealthCheck: Identifiable, Sendable, Equatable {
+    let name: String
+    let ok: Bool
+    let detail: String
+    let fix: String?
+    var id: String { name }
+}
+
+@MainActor @Observable
+final class AppModel {
+    enum Phase: Equatable {
+        case starting, ready
+        case needsEngine(String)
+        case failed(String)
+    }
+
+    // MARK: Library
+
+    private(set) var phase = Phase.starting
+    private(set) var items: [ImageItem] = []
+    private(set) var roots: [LibraryRoot] = []
+    private(set) var settings: [String: String] = [:]
+    private(set) var latestBatch: FileBatch?
+    /// Goes up whenever stored details may have changed, so open panels reload.
+    private(set) var revision = 0
+    @ObservationIgnored private var indexOf: [Int64: Int] = [:]
+
+    // MARK: What is on screen
+
+    var query = ViewQuery() {
+        didSet {
+            guard query != oldValue else { return }
+            defaults.set(query.groups.map(\.rawValue), forKey: "groups")
+            defaults.set(query.sort.rawValue, forKey: "sort")
+            rearrange()
+        }
+    }
+    private(set) var arrangement = Arrangement()
+    private(set) var layout = GridLayout()
+    var columns = 4 { didSet { if columns != oldValue { rebuildLayout() } } }
+    private(set) var collapsed: Set<String> = []
+    var thumbnailSize: Double { didSet { defaults.set(thumbnailSize, forKey: "thumbnailSize") } }
+    var selection: Set<Int64> = []
+    /// The image the arrow keys move from, and the one the inspector shows.
+    var cursor: Int64?
+    @ObservationIgnored private var anchor: Int64?
+    @ObservationIgnored private var arrangedQuery: ViewQuery?
+
+    // MARK: Viewer
+
+    enum ViewerMode: Equatable { case closed, single, compare([Int64]), live }
+    private(set) var viewer = ViewerMode.closed
+    /// Fixed when the viewer opens, so an image leaving a list (such as Not Reviewed) doesn't upset the order.
+    private(set) var viewerOrder: [Int64] = []
+    var showIssueBoxes: Bool { didSet { defaults.set(showIssueBoxes, forKey: "showIssueBoxes") } }
+    var showSource: Bool { didSet { defaults.set(showSource, forKey: "showSource") } }
+    var autoAdvance: Bool { didSet { defaults.set(autoAdvance, forKey: "autoAdvance") } }
+    var showInspector = true
+    var highlightedIssue: Int64?
+
+    // MARK: Engine
+
+    private(set) var job: Job?
+    /// The analysis running now, or the last one.
+    private(set) var live: LiveAnalysis?
+    var notice: Notice?
+    var alert: AlertMessage?
+    private(set) var health: [HealthCheck]?
+    var quickAnalysis: Bool { didSet { defaults.set(quickAnalysis, forKey: "quickAnalysis") } }
+    var engineDirectory: URL {
+        didSet { defaults.set(engineDirectory.path, forKey: EngineLocation.defaultsKey) }
+    }
+
+    // MARK: Sheets
+
+    enum Sheet: Identifiable {
+        case organize([Int64]), subject([Int64]), health, shortcuts
+        var id: String {
+            switch self {
+            case .organize: "organize"
+            case .subject: "subject"
+            case .health: "health"
+            case .shortcuts: "shortcuts"
+            }
+        }
+    }
+    var sheet: Sheet?
+    var isConfirmingTrash = false
+    var isConfirmingFileUndo = false
+    var rootToRemove: LibraryRoot?
+
+    let location: LibraryLocation
+    @ObservationIgnored let undoManager = UndoManager()
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let engine = EngineClient()
+    @ObservationIgnored private var database: LibraryDatabase?
+    @ObservationIgnored private var arrangeTask: Task<Void, Never>?
+    @ObservationIgnored private var writeTask: Task<Void, Never>?
+    /// Reviews changed while a reload was running. They win over what the reload read.
+    @ObservationIgnored private var freshReviews: [Int64: Review] = [:]
+
+    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard) {
+        self.location = location
+        self.defaults = defaults
+        defaults.register(defaults: ["thumbnailSize": 180.0, "showIssueBoxes": true, "autoAdvance": true,
+                                     "groups": [GroupKey.subject.rawValue], "sort": SortOrder.newest.rawValue])
+        thumbnailSize = defaults.double(forKey: "thumbnailSize")
+        showIssueBoxes = defaults.bool(forKey: "showIssueBoxes")
+        showSource = defaults.bool(forKey: "showSource")
+        autoAdvance = defaults.bool(forKey: "autoAdvance")
+        needsRegrade = defaults.bool(forKey: "needsRegrade")
+        quickAnalysis = defaults.bool(forKey: "quickAnalysis")
+        engineDirectory = EngineLocation.directory(defaults)
+        query = ViewQuery(groups: (defaults.stringArray(forKey: "groups") ?? []).compactMap(GroupKey.init),
+                          sort: SortOrder(rawValue: defaults.string(forKey: "sort") ?? "") ?? .newest)
+    }
+
+    // MARK: Starting and loading
+
+    func start() async {
+        phase = .starting
+        if !FileManager.default.fileExists(atPath: location.database.path) {
+            guard await createLibrary() else { return }
+        }
+        do {
+            do {
+                database = try LibraryDatabase(path: location.database.path)
+            } catch LibraryDatabase.OpenFailure.notInitialized {
+                guard await createLibrary() else { return }
+                database = try LibraryDatabase(path: location.database.path)
+            }
+            phase = .ready
+            await CloudPreviews.shared.whenPaused { [weak self] in
+                self?.notice = Notice(text: "iCloud previews are paused until you reopen the app, because macOS was downloading full images to make them.",
+                                      isProblem: true)
+            }
+            await reload()
+            if needsRegrade { scheduleBackgroundWork() }  // levels changed just before the last quit
+            if !borrowed.isEmpty { Task { await returnLeftovers() } }  // the app quit during an iCloud analysis
+        } catch {
+            phase = .failed(Self.plain(error))
+        }
+    }
+
+    private func createLibrary() async -> Bool {
+        switch await run("Setting up the library", ["init"]) {
+        case .finished: return true
+        case .cancelled: phase = .needsEngine("Setup was stopped. Try again when you’re ready.")
+        case .failed(let message): phase = .needsEngine(message)
+        }
+        return false
+    }
+
+    func reload() async {
+        guard let database else { return }
+        await finishWrites()
+        freshReviews = [:]
+        do {
+            let snapshot = try await database.snapshot()
+            items = snapshot.items
+            indexOf = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) })
+            for (id, review) in freshReviews { indexOf[id].map { items[$0].review = review } }
+            roots = snapshot.roots
+            settings = snapshot.settings
+            latestBatch = snapshot.latestBatch
+            storedSourceDirs = snapshot.sourceDirs
+            revision += 1
+            if case .root(let id) = query.scope, !roots.contains(where: { $0.id == id }) { query.scope = .smart(.all) }
+            rearrange()
+            await arrangeTask?.value
+        } catch {
+            show("The library couldn’t be read", error)
+        }
+    }
+
+    /// Updates just these rows while an analysis is running.
+    private func refresh(_ ids: [Int64]) async {
+        guard let database, let updated = try? await database.items(ids: ids) else { return }
+        for var item in updated {
+            guard let index = indexOf[item.id] else { continue }
+            item.review = items[index].review
+            items[index] = item
+        }
+        revision += 1
+        rearrange()
+    }
+
+    func item(_ id: Int64) -> ImageItem? { indexOf[id].map { items[$0] } }
+
+    func detail(_ id: Int64) async -> ImageDetail? { try? await database?.detail(id: id) }
+
+    // MARK: Arranging
+
+    func rearrange() {
+        arrangeTask?.cancel()
+        let items = items, query = query
+        arrangeTask = Task { [weak self] in
+            let result = await Self.arrange(items, query)
+            guard !Task.isCancelled else { return }
+            self?.show(result, for: query)
+        }
+    }
+
+    /// Waits until the grid shows the latest filters and data.
+    func settle() async { await arrangeTask?.value }
+
+    @concurrent
+    private static func arrange(_ items: [ImageItem], _ query: ViewQuery) async -> Arrangement {
+        Arrangement.make(items: items, query: query)
+    }
+
+    private func show(_ result: Arrangement, for query: ViewQuery) {
+        let oldOrder = layout.order
+        let sameQuery = arrangedQuery == query
+        arrangement = result
+        arrangedQuery = query
+        rebuildLayout()
+
+        let visible = Set(result.order)
+        let hadSelection = !selection.isEmpty
+        selection.formIntersection(visible)
+        if let current = cursor, !visible.contains(current), viewer == .closed {
+            // The image just left this list (for example K in Not Reviewed): move on to the next one.
+            cursor = nil
+            if sameQuery, let position = oldOrder.firstIndex(of: current) {
+                cursor = oldOrder[position...].first(where: visible.contains) ?? oldOrder[..<position].last(where: visible.contains)
+            }
+            if hadSelection, selection.isEmpty, let cursor { selection = [cursor] }
+            anchor = cursor
+        }
+    }
+
+    private func rebuildLayout() {
+        layout = GridLayout(arrangement, columns: columns, collapsed: collapsed)
+    }
+
+    func toggleCollapsed(_ group: String) {
+        if collapsed.remove(group) == nil { collapsed.insert(group) }
+        rebuildLayout()
+    }
+
+    func setAllCollapsed(_ value: Bool) {
+        collapsed = value ? Set(arrangement.groups.map(\.id)) : []
+        rebuildLayout()
+    }
+
+    // MARK: Selecting
+
+    func click(_ id: Int64, command: Bool, shift: Bool) {
+        if shift, let anchor {
+            let range = layout.range(from: anchor, to: id)
+            selection = command ? selection.union(range) : Set(range)
+        } else if command {
+            if selection.remove(id) == nil { selection.insert(id) }
+            anchor = id
+        } else {
+            selection = [id]
+            anchor = id
+        }
+        cursor = id
+    }
+
+    func selectAll() {
+        selection = Set(arrangement.order)
+        if cursor == nil { cursor = layout.order.first }
+    }
+
+    func toggleGroupSelection(_ group: GroupNode) {
+        let ids = group.allItems
+        if selection.isSuperset(of: ids) {
+            selection.subtract(ids)
+        } else {
+            selection.formUnion(ids)
+            cursor = ids.first
+            anchor = cursor
+        }
+    }
+
+    /// Right-clicking outside the selection acts on that one image, as in Finder.
+    func targets(for id: Int64) -> [Int64] { selection.contains(id) ? orderedSelection : [id] }
+
+    var orderedSelection: [Int64] { arrangement.order.filter(selection.contains) }
+
+    /// What a review key applies to right now.
+    var reviewTargets: [Int64] {
+        switch viewer {
+        case .closed: orderedSelection
+        case .live: []  // the image on screen changes by itself, so review keys must not act on it
+        case .single, .compare: cursor.map { [$0] } ?? []
+        }
+    }
+
+    // MARK: Viewer
+
+    func openViewer(_ id: Int64? = nil) {
+        guard let id = id ?? cursor ?? layout.order.first else { return }
+        viewerOrder = layout.order.contains(id) ? layout.order : arrangement.order
+        cursor = id
+        if !selection.contains(id) { selection = [id] }
+        highlightedIssue = nil
+        viewer = .single
+    }
+
+    var canCompare: Bool { (2...4).contains(selection.count) }
+
+    func openCompare() {
+        guard canCompare else { return }
+        let ids = orderedSelection
+        cursor = ids.first
+        viewer = .compare(ids)
+    }
+
+    func openLive() {
+        guard live != nil else { return }
+        highlightedIssue = nil
+        viewer = .live
+    }
+
+    func closeViewer() {
+        guard viewer != .closed else { return }
+        if viewer == .single, let cursor {
+            selection = [cursor]
+            anchor = cursor
+        }
+        viewer = .closed
+        highlightedIssue = nil
+        rearrange()
+    }
+
+    var viewerPosition: Int? { cursor.flatMap { viewerOrder.firstIndex(of: $0) } }
+
+    func step(_ offset: Int) {
+        let order: [Int64] = if case .compare(let ids) = viewer { ids } else { viewerOrder }
+        guard let cursor, let position = order.firstIndex(of: cursor) else { return }
+        let next = min(max(position + offset, 0), order.count - 1)
+        guard next != position else { return }
+        self.cursor = order[next]
+        highlightedIssue = nil
+    }
+
+    // MARK: Keyboard
+
+    /// Returns false when the key should go on to whatever has focus.
+    func handle(_ command: KeyCommand) -> Bool {
+        // With no images, Return belongs to the Continue button on the first-run screen.
+        guard phase == .ready, !items.isEmpty else { return false }
+        let isViewing = viewer != .closed
+        if viewer == .live, command != .closeViewer { return false }
+        switch command {
+        case .move(let direction, let extend):
+            if isViewing {
+                step(direction == .left || direction == .up ? -1 : 1)
+            } else {
+                guard let next = layout.move(from: cursor, direction) else { return false }
+                if extend, let anchor {
+                    selection = Set(layout.range(from: anchor, to: next))
+                } else {
+                    selection = [next]
+                    anchor = next
+                }
+                cursor = next
+            }
+        case .toggleViewer:
+            if isViewing { closeViewer() } else { openViewer() }
+        case .closeViewer:
+            guard isViewing else { return false }
+            closeViewer()
+        case .decide(let decision):
+            guard !reviewTargets.isEmpty else { return false }
+            decide(decision)
+        case .rate(let rating):
+            guard !reviewTargets.isEmpty else { return false }
+            review(ReviewChange(rating: rating), for: reviewTargets, named: "Rating")
+        case .selectAll:
+            guard !isViewing else { return false }
+            selectAll()
+        case .compare:
+            guard canCompare, !isViewing else { return false }
+            openCompare()
+        }
+        return true
+    }
+
+    // MARK: Reviewing
+
+    func decide(_ decision: Decision) {
+        let name = switch decision {
+        case .keep: "Keep"
+        case .reject: "Reject"
+        case .none: "Clear Decision"
+        }
+        review(ReviewChange(decision: decision), for: reviewTargets, named: name)
+        if viewer == .single, autoAdvance, decision != .none { step(1) }
+    }
+
+    func review(_ change: ReviewChange, for ids: [Int64], named name: String) {
+        var updated: [Int64: Review] = [:]
+        for id in ids {
+            guard let old = item(id)?.review else { continue }
+            let new = change.apply(to: old)
+            if new != old { updated[id] = new }
+        }
+        setReviews(updated, named: name)
+    }
+
+    private func setReviews(_ updated: [Int64: Review], named name: String) {
+        // Undo can name images whose folder has since been removed.
+        let updated = updated.filter { indexOf[$0.key] != nil }
+        guard !updated.isEmpty, let database else { return }
+        let previous = put(updated)
+        undoManager.registerUndo(withTarget: self) { model in
+            MainActor.assumeIsolated { model.setReviews(previous, named: name) }
+        }
+        undoManager.setActionName(name)
+        updateUndoTitles()
+
+        // One write after another, so the last change always wins.
+        let earlier = writeTask
+        writeTask = Task {
+            await earlier?.value
+            do {
+                try await database.write(updated)
+                staleSidecars.formUnion(updated.keys)
+                scheduleBackgroundWork()
+            } catch {
+                put(previous)
+                show("That change wasn’t saved", error)
+            }
+        }
+    }
+
+    private(set) var undoTitle: String?
+    private(set) var redoTitle: String?
+
+    func undoReview() {
+        guard undoManager.canUndo else { return }
+        undoManager.undo()
+        updateUndoTitles()
+    }
+
+    func redoReview() {
+        guard undoManager.canRedo else { return }
+        undoManager.redo()
+        updateUndoTitles()
+    }
+
+    private func updateUndoTitles() {
+        undoTitle = undoManager.canUndo ? undoManager.undoMenuItemTitle : nil
+        redoTitle = undoManager.canRedo ? undoManager.redoMenuItemTitle : nil
+    }
+
+    @discardableResult
+    private func put(_ reviews: [Int64: Review]) -> [Int64: Review] {
+        var previous: [Int64: Review] = [:]
+        for (id, review) in reviews {
+            guard let index = indexOf[id] else { continue }
+            previous[id] = items[index].review
+            items[index].review = review
+            freshReviews[id] = review
+        }
+        rearrange()
+        return previous
+    }
+
+    /// Waits for every queued write, including ones added while waiting.
+    func finishWrites() async {
+        while let task = writeTask {
+            await task.value
+            if writeTask == task { writeTask = nil }
+        }
+    }
+
+    // MARK: Engine jobs
+
+    /// `offset` is set for one part of a longer job: that job's progress continues from there and it stays open afterwards.
+    private func run(_ title: String, _ arguments: [String], partFrom offset: Int? = nil) async -> JobOutcome {
+        let isPart = offset != nil
+        guard isPart == (job != nil) else { return .failed(Self.plain(EngineFailure.busy)) }
+        if !isPart {
+            let isAnalysis = arguments.first == "analyze"
+            job = Job(title: title, isAnalysis: isAnalysis)
+            if isAnalysis { live = LiveAnalysis() }
+        }
+        jobReachedAnImage = false
+        defer {
+            if !isPart {
+                job = nil
+                if queueIsOpen {  // together with the job, so a new analysis can start right away
+                    unfinishedQueue = queue
+                    closeQueue()
+                }
+                scheduleBackgroundWork()
+            }
+        }
+        await finishWrites()
+        while let task = backgroundTask { await task.value }
+        if job?.isStopping == true, arguments.first != "index" || !isPart { return .cancelled(done: 0) }
+
+        var result: JSONValue?
+        var cancelled: JobOutcome?
+        var warnings: [String] = []
+        var changed: [Int64] = []
+        var lastRefresh = ContinuousClock.now
+        do {
+            let events = try await startEngine(arguments)
+            for try await event in events {
+                switch event {
+                case .start(_, let total):
+                    if !isPart { job?.total = total }
+                case .progress(let done, let total, _, let id):
+                    jobReachedAnImage = true
+                    if let offset {
+                        if arguments.first == "analyze" { job?.done = offset + done }
+                    } else {
+                        job?.done = done
+                        if let total { job?.total = total }
+                    }
+                    if let id, arguments.first == "analyze" { changed.append(id) }
+                    if !changed.isEmpty, lastRefresh.duration(to: .now) > .seconds(2) {
+                        let ids = changed
+                        changed = []
+                        lastRefresh = .now
+                        await refresh(ids)
+                    }
+                case .warning(let message, let path):
+                    if warnings.count < 200 {
+                        warnings.append(path.map { "\(($0 as NSString).lastPathComponent): \(message)" } ?? message)
+                    }
+                case .live(let moment):
+                    live?.apply(moment)
+                    if moment["kind"]?.string == "open", let id = moment["image_id"]?.int { queue.removeAll { $0 == Int64(id) } }
+                case .result(let value):
+                    result = value
+                case .cancelled(let done):
+                    cancelled = .cancelled(done: done)
+                case .error, .unrecognized:
+                    break
+                }
+            }
+        } catch {
+            return .failed(Self.plain(error))
+        }
+        if let cancelled { return cancelled }
+        guard let result else { return .failed(Self.plain(EngineFailure.stoppedUnexpectedly)) }
+        return .finished(result, warnings: warnings)
+    }
+
+    @ObservationIgnored private var jobReachedAnImage = false
+
+    private func startEngine(_ arguments: [String]) async throws -> AsyncThrowingStream<EngineEvent, any Error> {
+        // The engine keeps models and source copies in its home folder, so it must use the same one as the app.
+        var environment = ProcessInfo.processInfo.environment
+        environment["IMAGEORG_HOME"] = location.home.path
+        return try await engine.run(["--db", location.database.path] + arguments,
+                                    executable: EngineLocation.executable(in: engineDirectory), environment: environment)
+    }
+
+    // MARK: Quiet work after edits
+
+    /// How long to wait after the last edit.
+    @ObservationIgnored var backgroundDelay = Duration.seconds(2)
+    /// Images whose sidecar no longer matches their review or grade.
+    @ObservationIgnored private var staleSidecars: Set<Int64> = []
+    /// Remembered across launches, so grades always end up matching the levels in Settings.
+    @ObservationIgnored private var needsRegrade: Bool { didSet { defaults.set(needsRegrade, forKey: "needsRegrade") } }
+    @ObservationIgnored private var backgroundTimer: Task<Void, Never>?
+    @ObservationIgnored private var backgroundTask: Task<Void, Never>?
+
+    static let levelKeys: Set<String> = ["pass_at", "fail_below", "likeness_pass_cosine", "likeness_fail_cosine"]
+
+    /// Each "fail below" has to be lower than its "pass at".
+    var levelsAreValid: Bool {
+        func value(_ key: String) -> Double { Double(setting(key)) ?? 0 }
+        return value("fail_below") < value("pass_at") && value("likeness_fail_cosine") < value("likeness_pass_cosine")
+    }
+
+    private var hasBackgroundWork: Bool { (needsRegrade && levelsAreValid) || !staleSidecars.isEmpty }
+
+    private func scheduleBackgroundWork() {
+        backgroundTimer?.cancel()
+        guard phase == .ready, hasBackgroundWork else { return }
+        backgroundTimer = Task { [weak self, backgroundDelay] in
+            try? await Task.sleep(for: backgroundDelay)
+            if !Task.isCancelled { self?.startBackgroundWork() }
+        }
+    }
+
+    /// Runs without a progress bar. Waits its turn: a running job schedules this again when it ends.
+    private func startBackgroundWork() {
+        guard job == nil, backgroundTask == nil, hasBackgroundWork else { return }
+        backgroundTask = Task {
+            await finishWrites()
+            let regraded = needsRegrade && levelsAreValid ? await regrade() : true
+            let succeeded = await refreshStaleSidecars() && regraded
+            backgroundTask = nil
+            if succeeded { scheduleBackgroundWork() }  // edits made meanwhile
+        }
+    }
+
+    /// Returns false when it failed. It stays queued and is tried again after the next job, edit or launch.
+    private func regrade() async -> Bool {
+        needsRegrade = false
+        let before = items
+        do {
+            try await runQuietly(["regrade"])
+            await reload()
+            for old in before {
+                guard let new = item(old.id) else { continue }
+                if (old.grade, old.letter, old.verdict) != (new.grade, new.letter, new.verdict) || old.likeness != new.likeness {
+                    staleSidecars.insert(old.id)
+                }
+            }
+            return true
+        } catch {
+            needsRegrade = true
+            show("The new levels weren’t applied to earlier grades", error)
+            return false
+        }
+    }
+
+    /// Returns false when the engine couldn't do it. The images stay on the list for the next edit, and nothing is shown:
+    /// the review itself is already saved.
+    private func refreshStaleSidecars() async -> Bool {
+        let ids = staleSidecars.filter { item($0)?.status == .present }.sorted()
+        staleSidecars = []
+        guard !ids.isEmpty, setting("sidecar_location") != "off" else { return true }
+        do {
+            let file = try Self.writeIDs(ids)
+            defer { try? FileManager.default.removeItem(at: file) }
+            try await runQuietly(["sidecars", "--ids-file", file.path])
+            return true
+        } catch {
+            staleSidecars.formUnion(ids)
+            return false
+        }
+    }
+
+    private func runQuietly(_ arguments: [String]) async throws {
+        for try await _ in try await startEngine(arguments) {}
+    }
+
+    func stopJob() {
+        guard job != nil else { return }
+        job?.isStopping = true
+        Task { await engine.cancel() }
+    }
+
+    /// What to ask before quitting while something runs. Nil when nothing would be interrupted.
+    var quitWarning: (title: String, text: String)? {
+        guard let job, !job.isStopping else { return nil }
+        let progress = job.total.map { $0 > 0 ? " \(job.done.formatted()) of \($0.formatted()) are done." : "" } ?? ""
+        guard job.isAnalysis else {
+            return ("Quit before this finishes?", "“\(job.title)” is still running.\(progress) Finished work is kept.")
+        }
+        var text = "Images are still being analyzed.\(progress) Finished grades are saved. To grade the rest, choose Analyze again later."
+        if !borrowed.isEmpty { text += " Copies downloaded from iCloud for this are removed the next time you open the app." }
+        return ("Quit and stop analyzing?", text)
+    }
+
+    /// Saves pending reviews and asks a running job to stop cleanly before the app quits.
+    func prepareToQuit() async {
+        if job != nil {
+            job?.isStopping = true
+            await engine.cancel()
+        }
+        await finishWrites()
+        startBackgroundWork()
+        // Usually instant. The engine finishes on its own if it needs longer.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while backgroundTask != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    /// Runs a job that changes the library, then reloads and says what happened.
+    private func perform(_ title: String, _ arguments: [String], ids: [Int64]? = nil, failure: String,
+                         summary: (JSONValue) -> Notice) async {
+        var arguments = arguments
+        var idsFile: URL?
+        if let ids {
+            do {
+                let file = try Self.writeIDs(ids)
+                idsFile = file
+                arguments += ["--ids-file", file.path]
+            } catch {
+                alert = AlertMessage(title: failure, text: "A temporary file couldn’t be written. Check that the disk isn’t full, then try again.")
+                return
+            }
+        }
+        let previousBatch = latestBatch
+        let outcome = await run(title, arguments)
+        if let idsFile { try? FileManager.default.removeItem(at: idsFile) }
+        if job == nil { await reload() }
+        switch outcome {
+        case .finished(let result, let warnings):
+            var message = summary(result)
+            message.details = warnings
+            notice = message
+        case .cancelled(let done):
+            notice = Notice(text: "Stopped. \(done.map { "\(Self.count($0, "item")) finished" } ?? "Finished work") before stopping, and nothing was lost.",
+                            undoBatch: latestBatch?.id == previousBatch?.id ? nil : latestBatch?.id)
+        case .failed(let message):
+            // Failing before the first image means something on this Mac isn't ready, such as a missing model.
+            alert = AlertMessage(title: failure, text: message,
+                                 offersHealthCheck: arguments.first == "analyze" && !jobReachedAnImage && job == nil)
+        }
+    }
+
+    static func writeIDs(_ ids: [Int64]) throws -> URL {
+        let url = URL.temporaryDirectory.appending(path: "imageorg-ids-\(UUID().uuidString).txt")
+        try write(ids, to: url)
+        return url
+    }
+
+    /// Replaces the file in one step, so the engine never reads half a list.
+    private static func write(_ ids: [Int64], to url: URL) throws {
+        try Data((ids.map(String.init).joined(separator: "\n") + "\n").utf8).write(to: url, options: .atomic)
+    }
+
+    // MARK: Adding and refreshing folders
+
+    private(set) var storedSourceDirs: [String] = []
+
+    /// Folders to search for face and reference photos: those the engine already has, then new ones waiting for a refresh.
+    /// New ones are kept in `settings`, because only the engine writes `source_dirs`.
+    var sourceDirs: [String] { storedSourceDirs + pendingSourceDirs }
+
+    var pendingSourceDirs: [String] {
+        let list = settings["app_source_dirs"].flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? []
+        return list.filter { !storedSourceDirs.contains($0) }
+    }
+
+    func setPendingSourceDirs(_ paths: [String]) {
+        guard let data = try? JSONEncoder().encode(paths) else { return }
+        setSetting("app_source_dirs", String(decoding: data, as: UTF8.self))
+    }
+
+    /// Forgets a source photo folder. No file is touched.
+    func removeSourceDir(_ path: String) async {
+        setPendingSourceDirs(pendingSourceDirs.filter { $0 != path })
+        guard storedSourceDirs.contains(path) else { return }
+        await perform("Removing the folder", ["remove-folder", path, "--source"], failure: "The folder couldn’t be removed") { _ in
+            Notice(text: "Comfy Output Org no longer looks for source photos in “\((path as NSString).lastPathComponent)”.")
+        }
+    }
+
+    /// Forgets a library folder with its grades and reviews. No file is touched.
+    func removeRoot(_ root: LibraryRoot) async {
+        await perform("Removing the folder", ["remove-folder", root.path], failure: "The folder couldn’t be removed") { result in
+            Notice(text: "Removed “\(root.name)” and \(Self.count(result["images"]?.int ?? 0, "image")) from the library. The files are still on disk.")
+        }
+    }
+
+    /// `near` opens the panel beside that folder. ComfyUI keeps “input” and “output” side by side.
+    func chooseFolders(prompt: String, message: String, multiple: Bool = true, near: String? = nil) -> [URL] {
+        let panel = NSOpenPanel()
+        if let near { panel.directoryURL = URL(fileURLWithPath: near).deletingLastPathComponent() }
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = multiple
+        panel.prompt = prompt
+        panel.message = message
+        return panel.runModal() == .OK ? panel.urls : []
+    }
+
+    func addFolder() {
+        let urls = chooseFolders(prompt: "Add Folder", message: "Choose a ComfyUI output folder. Subfolders are included. Nothing is moved.")
+        guard !urls.isEmpty else { return }
+        Task { await index(urls.map(\.path)) }
+    }
+
+    /// Image folders picked on the first-run screen. Nothing is read until Continue.
+    var setupFolders: [String] = []
+
+    func chooseSetupFolders() {
+        let paths = chooseFolders(prompt: "Choose", message: "Choose a ComfyUI output folder. Subfolders are included. Nothing is moved.").map(\.path)
+        setupFolders += paths.filter { !setupFolders.contains($0) }
+    }
+
+    /// Reads the chosen folders. The picks stay if that fails, so it can be tried again.
+    func finishSetup() async {
+        guard !setupFolders.isEmpty, job == nil else { return }
+        await index(setupFolders)
+        if !roots.isEmpty { setupFolders = [] }
+    }
+
+    func chooseSourceFolders() {
+        let urls = chooseFolders(prompt: "Choose", message: "Choose the folder with your face and reference photos, usually ComfyUI’s “input” folder.",
+                                 near: setupFolders.first ?? roots.first?.path)
+        Task { await addSourceFolders(urls.map(\.path)) }
+    }
+
+    /// With a library open, images are matched to the new photos right away. On the first-run screen that waits for Continue.
+    func addSourceFolders(_ paths: [String]) async {
+        let added = paths.filter { !sourceDirs.contains($0) }
+        guard !added.isEmpty else { return }
+        setPendingSourceDirs(pendingSourceDirs + added)
+        if !roots.isEmpty, job == nil { await index(roots.map(\.path)) }
+    }
+
+    func refreshIndex() {
+        guard !roots.isEmpty else { return addFolder() }
+        Task { await index(roots.map(\.path)) }
+    }
+
+    func index(_ paths: [String]) async {
+        await perform("Reading image folders", ["index"] + paths + sourceDirs.flatMap { ["--source-dir", $0] },
+                      failure: "The folder couldn’t be read") { result in
+            let parts: [(String, String)] = [("added", "added"), ("updated", "updated"), ("moved", "moved"), ("missing", "missing"),
+                                             ("cloud_only", "in iCloud only")]
+            let text = parts.compactMap { key, label in
+                result[key]?.int.flatMap { $0 > 0 ? "\($0.formatted()) \(label)" : nil }
+            }
+            return Notice(text: text.isEmpty ? "Everything is up to date." : "Folders read: \(text.joined(separator: ", ")).")
+        }
+        // The engine has these now, sometimes under their real path instead of a link.
+        let waiting = pendingSourceDirs.filter { !storedSourceDirs.contains(URL(fileURLWithPath: $0).resolvingSymlinksInPath().path) }
+        if settings["app_source_dirs"] != nil { setPendingSourceDirs(waiting) }
+    }
+
+    // MARK: iCloud
+
+    var cloudDownload = CloudDownload()
+    /// Waiting for the user to confirm.
+    var downloadRequest: [Int64]?
+
+    func cloudOnly(_ ids: [Int64]) -> [Int64] { ids.filter { item($0)?.status == .cloudOnly } }
+
+    func downloadSize(_ ids: [Int64]) -> Int64 { ids.reduce(0) { $0 + (item($1)?.sizeBytes ?? 0) } }
+
+    /// One image starts at once. More ask first, because they can fill the disk.
+    func requestDownload(_ ids: [Int64]) {
+        let ids = cloudOnly(ids)
+        guard !ids.isEmpty, job == nil else { return }
+        if ids.count == 1 { Task { await download(ids) } } else { downloadRequest = ids }
+    }
+
+    /// Says why these files don't fit, keeping 5 GB spare.
+    private func spaceProblem(for files: [ImageItem]) -> String? {
+        guard let folder = files.first?.folder,
+              let free = try? URL(fileURLWithPath: folder).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                  .volumeAvailableCapacityForImportantUsage else { return nil }
+        let needed = files.reduce(0) { $0 + ($1.sizeBytes ?? 0) }
+        guard free > 0, free < needed + 5_000_000_000 else { return nil }
+        return "These images need \(needed.formatted(.byteCount(style: .file))), and this disk has \(free.formatted(.byteCount(style: .file))) free. Comfy Output Org keeps 5 GB spare. Free some space or choose fewer images."
+    }
+
+    /// Downloads the originals, then reads their workflows so they can be grouped and analyzed.
+    func download(_ ids: [Int64]) async {
+        let files = cloudOnly(ids).compactMap(item)
+        guard !files.isEmpty, job == nil else { return }
+        if let problem = spaceProblem(for: files) {
+            alert = AlertMessage(title: "Not enough space", text: problem)
+            return
+        }
+        job = Job(title: "Downloading from iCloud", total: files.count)
+        borrowed = borrowed.filter { path, _ in !files.contains { $0.path == path } }  // these are to stay
+        await CloudPreviews.shared.willDownload(files.map(\.path))
+        let outcome = await cloudDownload.run(files.map(\.path), isStopped: { job?.isStopping ?? true }, progress: { job?.done = $0 })
+        let wasStopped = job?.isStopping == true
+        job = nil
+        if outcome.finished > 0 {
+            let touched = Set(files.map(\.rootID))
+            await index(roots.filter { touched.contains($0.id) }.map(\.path))
+        }
+        scheduleBackgroundWork()
+        var text = "Downloaded \(Self.count(outcome.finished, "image"))."
+        if wasStopped { text += " Stopped. A few that had already started may still arrive." }
+        if outcome.stalled { text += " iCloud stopped responding. Check your connection, then try again." }
+        if !outcome.problems.isEmpty { text += " \(Self.count(outcome.problems.count, "image")) couldn’t be downloaded." }
+        notice = Notice(text: text, details: outcome.problems, isProblem: outcome.stalled || !outcome.problems.isEmpty)
+    }
+
+    // MARK: Analyzing from iCloud
+
+    /// Images downloaded, graded and removed together. Small, so little disk space is used and stopping loses little.
+    static let cloudBatch = 10
+    /// Waiting for the user to confirm.
+    var cloudAnalysisRequest: [Int64]?
+
+    /// Local copies the app downloaded only to grade, with each file's stamp from before. Remembered across launches, so
+    /// they are removed even if the app quits partway. Nothing outside this list is ever removed.
+    @ObservationIgnored private(set) var borrowed: [String: String] {
+        get { defaults.object(forKey: "borrowedFromCloud") as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: "borrowedFromCloud") }
+    }
+
+    func cloudToAnalyze(_ ids: [Int64]) -> [Int64] { cloudOnly(ids).filter { item($0)?.isGraded == false } }
+
+    func requestCloudAnalysis(_ ids: [Int64]) {
+        let ids = cloudToAnalyze(ids)
+        guard !ids.isEmpty, job == nil else { return }
+        if ids.count == 1 { Task { await analyzeFromCloud(ids) } } else { cloudAnalysisRequest = ids }
+    }
+
+    /// Downloads a few images, grades them, removes those copies, and goes on to the next few.
+    func analyzeFromCloud(_ ids: [Int64]) async {
+        let files = cloudToAnalyze(ids).compactMap(item)
+        guard !files.isEmpty, job == nil else { return }
+        job = Job(title: "Analyzing from iCloud", isAnalysis: true, usesCloud: true, total: files.count)
+        live = LiveAnalysis()
+        var touched: Set<Int64> = []
+        var readFolders: [String] {
+            ["index"] + roots.filter { touched.contains($0.id) }.map(\.path) + sourceDirs.flatMap { ["--source-dir", $0] }
+        }
+        openQueue(files.map(\.id), again: false)
+        var analyzed = 0, notes: [String] = [], failure: String?, handled = 0, reachedAnImage = false
+
+        while job?.isStopping == false, failure == nil {
+            let batch = queue.prefix(Self.cloudBatch).compactMap(item), away = batch.filter { $0.status == .cloudOnly }
+            guard !batch.isEmpty else { break }
+            let batchIDs = Set(batch.map(\.id))
+            queueBatch = batchIDs
+            takenOut = []
+            touched.formUnion(batch.map(\.rootID))
+            var canGrade = true
+
+            if !away.isEmpty {
+                if let problem = spaceProblem(for: away) { failure = problem; break }
+                let paths = away.map(\.path)
+                job?.step = "downloading \(away.count)"
+                await CloudPreviews.shared.willDownload(paths)
+                for path in paths where !cloudDownload.isLocal(path) { borrowed[path] = cloudDownload.stamp(path) }
+                let download = await cloudDownload.run(paths, isStopped: { job?.isStopping ?? true }, progress: { _ in })
+                notes += download.problems
+                if download.stalled { failure = "iCloud stopped responding. Check your connection, then try again." }
+                canGrade = (download.finished > 0 || away.count < batch.count) && job?.isStopping == false
+                if canGrade {
+                    job?.step = "reading workflows"
+                    if case .failed(let text) = await run("", readFolders, partFrom: handled) { failure = failure ?? text }
+                    await reload()
+                }
+            }
+
+            if canGrade {
+                let ready = queue.filter { batchIDs.contains($0) && item($0)?.status == .present }
+                if !ready.isEmpty, job?.isStopping == false {
+                    job?.step = "grading"
+                    switch await analyzePart(ready, from: handled) {
+                    case .finished(let result, let warnings):
+                        analyzed += result["analyzed"]?.int ?? 0
+                        notes += warnings
+                    case .cancelled(let done): analyzed += done ?? 0
+                    case .failed(let text): failure = failure ?? text
+                    }
+                    reachedAnImage = reachedAnImage || jobReachedAnImage
+                }
+            }
+            job?.step = "removing local copies"
+            returnBorrowed()
+            handled += batchIDs.subtracting(takenOut).count
+            job?.done = handled
+            queue.removeAll(where: batchIDs.contains)
+            queueBatch = nil
+        }
+        closeQueue()
+
+        let wasStopped = job?.isStopping == true
+        job?.step = "finishing"
+        returnBorrowed()
+        _ = await run("", readFolders, partFrom: handled)  // records which files are only in iCloud again
+        job = nil
+        await reload()
+        scheduleBackgroundWork()
+        let kept = borrowed.keys.filter { cloudDownload.isLocal($0) }.count
+        if !borrowed.isEmpty { Task { await returnLeftovers(quietly: true) } }
+
+        var text = "Analyzed \(Self.count(analyzed, "image")) from iCloud."
+        if wasStopped { text += " Stopped." }
+        if !notes.isEmpty { text += " \(Self.count(notes.count, "problem"))." }
+        if kept > 0 { text += " \(Self.count(kept, "local copy", plural: "local copies")) couldn’t be removed yet. The app will try again." }
+        notice = Notice(text: text, details: notes, isProblem: failure != nil || !notes.isEmpty || kept > 0)
+        if let failure { alert = AlertMessage(title: "The analysis couldn’t finish", text: failure, offersHealthCheck: !reachedAnImage) }
+    }
+
+    private func analyzePart(_ ids: [Int64], from offset: Int) async -> JobOutcome {
+        guard let file = try? Self.writeIDs(ids) else { return .failed("A temporary file couldn’t be written. Check that the disk isn’t full.") }
+        queueFile = file
+        defer {
+            queueFile = nil
+            try? FileManager.default.removeItem(at: file)
+        }
+        return await run("", ["analyze", "--ids-file", file.path, "--follow"] + (quickAnalysis ? ["--quick"] : []), partFrom: offset)
+    }
+
+    /// Removes the borrowed copies that have arrived. Edited files are kept, and ones still downloading wait for the next try.
+    private func returnBorrowed() {
+        var left = borrowed
+        for (path, stamp) in left {
+            guard let now = cloudDownload.stamp(path), now == stamp else { left[path] = nil; continue }  // gone, moved or edited
+            guard cloudDownload.isLocal(path) else { continue }
+            if (try? cloudDownload.removeLocalCopy(path)) != nil { left[path] = nil }
+        }
+        borrowed = left
+    }
+
+    @ObservationIgnored var leftoverPause = Duration.seconds(3)
+
+    /// Tidies up copies that arrived late or were left when the app quit. Never runs beside another job.
+    private func returnLeftovers(quietly: Bool = false) async {
+        let before = borrowed.count
+        for _ in 0..<20 where !borrowed.isEmpty {
+            if job == nil { returnBorrowed() }
+            if borrowed.isEmpty { break }
+            try? await Task.sleep(for: leftoverPause)
+        }
+        if job == nil {
+            // Whatever never arrived was never on this Mac.
+            borrowed = borrowed.filter { path, _ in cloudDownload.isLocal(path) }
+            if !quietly, before > borrowed.count, !roots.isEmpty { await index(roots.map(\.path)) }
+        }
+    }
+
+    // MARK: The queue
+
+    /// Images waiting to be analyzed, next one first. The one being looked at now isn't in it.
+    private(set) var queue: [Int64] = []
+    /// True while images can be added, moved and taken out.
+    private(set) var queueIsOpen = false
+    /// The list the engine reads again before each image.
+    @ObservationIgnored private var queueFile: URL?
+    /// The images downloaded together. They always come before the rest.
+    @ObservationIgnored private var queueBatch: Set<Int64>?
+    @ObservationIgnored private var queueAgain = false
+    @ObservationIgnored private var unfinishedQueue: [Int64] = []
+    @ObservationIgnored private var takenOut: Set<Int64> = []
+
+    private func openQueue(_ ids: [Int64], again: Bool) {
+        queue = ids
+        queueAgain = again
+        queueBatch = nil
+        takenOut = []
+        queueIsOpen = true
+    }
+
+    private func closeQueue() {
+        queueIsOpen = false
+        queue = []
+        queueBatch = nil
+    }
+
+    /// Those that can join the running analysis.
+    func queueable(_ ids: [Int64]) -> [Int64] {
+        guard queueIsOpen, let job, !job.isStopping else { return [] }
+        var known = Set(queue)
+        if let live, let id = live.imageID, live.graded == nil || !queueAgain { known.insert(id) }
+        if !queueAgain { known.formUnion(live?.recent.map(\.id) ?? []) }
+        return ids.filter { id in
+            guard !known.contains(id), let item = item(id) else { return false }
+            return (item.status == .present || job.usesCloud && item.status == .cloudOnly) && (queueAgain || !item.isGraded)
+        }
+    }
+
+    func addToQueue(_ ids: [Int64]) {
+        let new = queueable(ids)
+        editQueue { $0 += new }
+    }
+
+    func analyzeNext(_ id: Int64) {
+        editQueue { list in
+            guard let index = list.firstIndex(of: id) else { return }
+            list.insert(list.remove(at: index), at: 0)
+        }
+    }
+
+    func moveInQueue(from source: IndexSet, to destination: Int) {
+        editQueue { $0.move(fromOffsets: source, toOffset: destination) }
+    }
+
+    func removeFromQueue(_ ids: [Int64]) {
+        let ids = Set(ids)
+        editQueue { $0.removeAll(where: ids.contains) }
+    }
+
+    private func editQueue(_ change: (inout [Int64]) -> Void) {
+        guard queueIsOpen, job?.isStopping == false else { return }
+        var new = queue
+        change(&new)
+        if let queueBatch { new = new.filter(queueBatch.contains) + new.filter { !queueBatch.contains($0) } }
+        guard new != queue else { return }
+        takenOut.formUnion(Set(queue).subtracting(new))
+        takenOut.subtract(new)
+        if let total = job?.total { job?.total = total + new.count - queue.count }
+        queue = new
+        guard let queueFile else { return }  // still downloading, so the list is written afterwards
+        do {
+            try Self.write(new.filter { queueBatch?.contains($0) ?? true }, to: queueFile)
+        } catch {
+            alert = AlertMessage(title: "The queue couldn’t be changed", text: "The list couldn’t be saved, so the analysis continues in the earlier order. Check that the disk isn’t full.")
+        }
+    }
+
+    // MARK: Analyzing
+
+    func analyze(_ ids: [Int64], again: Bool = false) {
+        if queueIsOpen { return addToQueue(ids) }
+        let all = ids
+        let ids = ids.filter { item($0)?.status == .present }
+        guard !ids.isEmpty else {
+            if !cloudToAnalyze(all).isEmpty { return requestCloudAnalysis(all) }
+            alert = AlertMessage(title: "Nothing to analyze", text: "These images aren’t on this Mac, or were already graded. To grade an iCloud image again, download it first.")
+            return
+        }
+        Task { await analyzeHere(ids, again: again) }
+    }
+
+    /// Images on this Mac that have no grade yet, in the whole library.
+    var notAnalyzedCount: Int { arrangement.smartCounts[.notAnalyzed] ?? 0 }
+
+    /// The first images without a grade, in the order shown.
+    func nextToAnalyze(_ limit: Int) -> [Int64] {
+        Array(arrangement.order.lazy.filter { self.item($0).map(SmartList.notAnalyzed.contains) ?? false }.prefix(limit))
+    }
+
+    /// A rough time, from about 14 seconds per image measured on an M2 Ultra.
+    static func analysisTime(_ count: Int) -> String {
+        let minutes = Double(count) * 14 / 60
+        if minutes < 1.5 { return "about a minute" }
+        if minutes < 90 { return "about \(Int(minutes.rounded())) minutes" }
+        return "about \(Int((minutes / 60).rounded())) hours"
+    }
+
+    func analyzeNew() {
+        analyze(items.filter(SmartList.notAnalyzed.contains).sorted { $0.createdAt > $1.createdAt }.map(\.id))
+    }
+
+    /// Images that are on this Mac.
+    private func analyzeHere(_ ids: [Int64], again: Bool) async {
+        guard job == nil else { return }
+        let failure = "The analysis couldn’t finish"
+        guard let file = try? Self.writeIDs(ids) else {
+            alert = AlertMessage(title: failure, text: "A temporary file couldn’t be written. Check that the disk isn’t full, then try again.")
+            return
+        }
+        openQueue(ids, again: again)
+        queueFile = file
+        var finished = false
+        await perform("Analyzing images", ["analyze", "--ids-file", file.path, "--follow"] + (again ? ["--force"] : []) + (quickAnalysis ? ["--quick"] : []),
+                      failure: failure) { result in
+            finished = true
+            let analyzed = result["analyzed"]?.int ?? 0, failed = result["failed"]?.int ?? 0, skipped = result["skipped"]?.int ?? 0
+            var text = "Analyzed \(Self.count(analyzed, "image"))."
+            if failed > 0 { text += " \(Self.count(failed, "image")) couldn’t be analyzed." }
+            if skipped > 0 { text += " \(skipped.formatted()) already done or not available." }
+            return Notice(text: text, isProblem: failed > 0)
+        }
+        // Added in the moment the engine was finishing.
+        let original = Set(ids), late = finished && job == nil ? unfinishedQueue.filter { !original.contains($0) } : []
+        if queueFile == file { queueFile = nil }
+        try? FileManager.default.removeItem(at: file)
+        if !late.isEmpty { await analyzeHere(late, again: again) }
+    }
+
+    // MARK: Organizing, Trash and undo
+
+    /// Only files that are on this Mac. Moving iCloud-only files could download them.
+    func movable(_ ids: [Int64]) -> [Int64] { ids.filter { item($0)?.status == .present } }
+
+    func makePlan(template: String, destination: String, ids: [Int64]) async -> Result<OrganizePlan, PlanFailure> {
+        let planFile = Self.planFile
+        do {
+            try? FileManager.default.removeItem(at: planFile)
+            let idsFile = try Self.writeIDs(movable(ids))
+            defer { try? FileManager.default.removeItem(at: idsFile) }
+            switch await run("Planning folders", ["plan", "--template", template, "--dest", destination,
+                                                  "--ids-file", idsFile.path, "--out", planFile.path]) {
+            case .finished: return .success(try OrganizePlan.load(planFile))
+            case .cancelled: return .failure(PlanFailure(text: "Planning was stopped. Nothing was moved."))
+            case .failed(let message): return .failure(PlanFailure(text: message))
+            }
+        } catch {
+            return .failure(PlanFailure(text: "The plan couldn’t be read. Nothing was moved. Try the preview again."))
+        }
+    }
+
+    struct PlanFailure: Error { let text: String }
+
+    static let planFile = URL.temporaryDirectory.appending(path: "imageorg-plan-\(ProcessInfo.processInfo.processIdentifier).json")
+
+    func applyPlan() async {
+        await perform("Moving images", ["apply", "--plan", Self.planFile.path], failure: "The images couldn’t be moved") { result in
+            Self.fileNotice(result, moved: "moved", verb: "Moved")
+        }
+        try? FileManager.default.removeItem(at: Self.planFile)
+    }
+
+    /// Rejected images in the current list that are on this Mac.
+    var trashable: [Int64] {
+        arrangement.order.filter { id in
+            guard let item = item(id) else { return false }
+            return item.review.decision == .reject && item.status == .present
+        }
+    }
+
+    func trash(_ ids: [Int64]) async {
+        // Check again: only images still marked Reject ever go to the Trash.
+        let ids = ids.filter { item($0)?.review.decision == .reject && item($0)?.status == .present }
+        guard !ids.isEmpty else { return }
+        await perform("Moving rejects to the Trash", ["trash"], ids: ids, failure: "The images couldn’t be moved to the Trash") { result in
+            Self.fileNotice(result, moved: "trashed", verb: "Moved to the Trash:")
+        }
+    }
+
+    func undoFiles(batch: Int64) async {
+        await perform("Putting files back", ["undo", "--batch", String(batch)], failure: "The files couldn’t be put back") { result in
+            var notice = Self.fileNotice(result, moved: "restored", verb: "Put back")
+            notice.undoBatch = nil
+            return notice
+        }
+    }
+
+    private static func fileNotice(_ result: JSONValue, moved key: String, verb: String) -> Notice {
+        let moved = result[key]?.int ?? 0, failed = result["failed"]?.int ?? 0
+        var text = "\(verb) \(count(moved, "image"))."
+        if failed > 0 { text += " \(count(failed, "image")) couldn’t be moved and stayed where they were." }
+        return Notice(text: text, undoBatch: moved > 0 ? result["batch_id"]?.int.map(Int64.init) : nil, isProblem: failed > 0)
+    }
+
+    func writeSidecars(_ ids: [Int64]?) {
+        Task {
+            await perform("Writing sidecar files", ["sidecars"] + (ids == nil ? ["--all"] : []), ids: ids,
+                          failure: "The sidecar files couldn’t be written") { result in
+                Notice(text: "Wrote \(Self.count(result["written"]?.int ?? 0, "sidecar file")).")
+            }
+        }
+    }
+
+    // MARK: Settings and health
+
+    func setting(_ key: String) -> String { settings[key] ?? Self.settingDefaults[key] ?? "" }
+
+    static let settingDefaults = [
+        "vision_model": "qwen3.8:27b-mxfp8", "pass_at": "80", "fail_below": "55",
+        "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
+    ]
+
+    func setSetting(_ key: String, _ value: String) {
+        guard let database, settings[key] != value else { return }
+        let previous = settings[key]
+        settings[key] = value
+        if Self.levelKeys.contains(key) { needsRegrade = true }
+        let earlier = writeTask
+        writeTask = Task {
+            await earlier?.value
+            do {
+                try await database.writeSetting(key, value)
+                if Self.levelKeys.contains(key) { scheduleBackgroundWork() }
+            } catch {
+                settings[key] = previous
+                show("That setting wasn’t saved", error)
+            }
+        }
+    }
+
+    func openHealthCheck() {
+        sheet = .health
+        Task { await checkHealth() }
+    }
+
+    func checkHealth() async {
+        switch await run("Checking this Mac", ["doctor"]) {
+        case .finished(let result, _):
+            health = (result["checks"]?.array ?? []).map {
+                HealthCheck(name: $0["name"]?.string ?? "Check", ok: $0["ok"]?.bool ?? false,
+                            detail: $0["detail"]?.string ?? "", fix: $0["fix"]?.string.flatMap { $0.isEmpty ? nil : $0 })
+            }
+        case .cancelled: break
+        case .failed(let message):
+            health = [HealthCheck(name: "Analysis engine", ok: false, detail: message, fix: nil)]
+        }
+    }
+
+    func downloadFaceModels() async {
+        switch await run("Downloading face models", ["setup"]) {
+        case .finished:
+            notice = Notice(text: "Face models are ready.")
+            await checkHealth()
+        case .cancelled: notice = Notice(text: "The download was stopped.")
+        case .failed(let message): alert = AlertMessage(title: "The face models couldn’t be downloaded", text: message)
+        }
+    }
+
+    struct VisionModel: Identifiable, Sendable, Hashable {
+        let name: String
+        let bytes: Int64?
+        var id: String { name }
+    }
+
+    func visionModels() async -> Result<[VisionModel], PlanFailure> {
+        switch await run("Finding vision models", ["models"]) {
+        case .finished(let result, _):
+            .success((result["models"]?.array ?? []).compactMap { model in
+                guard let name = model["name"]?.string, model["vision"]?.bool != false else { return nil }
+                return VisionModel(name: name, bytes: model["size_bytes"]?.int.map(Int64.init))
+            })
+        case .cancelled: .failure(PlanFailure(text: "Stopped."))
+        case .failed(let message): .failure(PlanFailure(text: message))
+        }
+    }
+
+    struct Calibration: Sendable {
+        let reviewed: Int
+        let agreement: Double?
+        let failBelow: Double?
+        let passAt: Double?
+        let note: String
+    }
+
+    func calibrate() async -> Result<Calibration, PlanFailure> {
+        switch await run("Comparing grades with your decisions", ["calibrate"]) {
+        case .finished(let r, _):
+            .success(Calibration(reviewed: r["reviewed"]?.int ?? 0, agreement: r["agreement"]?.double,
+                                 failBelow: r["suggested_fail_below"]?.double, passAt: r["suggested_pass_at"]?.double,
+                                 note: r["note"]?.string ?? ""))
+        case .cancelled: .failure(PlanFailure(text: "Stopped."))
+        case .failed(let message): .failure(PlanFailure(text: message))
+        }
+    }
+
+    // MARK: Finder and clipboard
+
+    func revealInFinder(_ ids: [Int64]) {
+        NSWorkspace.shared.activateFileViewerSelecting(ids.compactMap { item($0).map { URL(fileURLWithPath: $0.path) } })
+    }
+
+    func openInDefaultApp(_ ids: [Int64]) {
+        // Opening an iCloud-only file would download it.
+        for item in ids.prefix(20).compactMap(item) where LocalFile.check(path: item.path, status: item.status) == nil {
+            NSWorkspace.shared.open(URL(fileURLWithPath: item.path))
+        }
+    }
+
+    func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    // MARK: Messages
+
+    private func show(_ title: String, _ error: any Error) {
+        alert = AlertMessage(title: title, text: Self.plain(error))
+    }
+
+    nonisolated static func plain(_ error: any Error) -> String {
+        (error as? any LocalizedError)?.errorDescription
+            ?? "Something unexpected went wrong. Try again, and run the health check in Settings if it keeps happening."
+    }
+
+    nonisolated static func count(_ n: Int, _ noun: String, plural: String? = nil) -> String {
+        "\(n.formatted()) \(n == 1 ? noun : plural ?? noun + "s")"
+    }
+}

@@ -1,0 +1,86 @@
+# Comfy Output Org
+
+A Mac app for reviewing, grading, grouping, and organizing ComfyUI outputs. All analysis runs on this Mac.
+
+## Set up
+You need a Mac with macOS 15 or later, Xcode, [uv](https://docs.astral.sh/uv/) and [Ollama](https://ollama.com).
+
+```sh
+ollama pull qwen3.8:27b-mxfp8        # the default vision model; choose another in Settings
+cd engine
+uv sync --python 3.12
+.venv/bin/imageorg setup             # downloads the face models once
+```
+
+## Start here
+1. Open `app/ComfyOutputOrg.xcodeproj` in Xcode and press Run. If the project is in a protected folder such as your Desktop, macOS asks for access, because the engine lives there. Choose **Allow**. It asks again after every rebuild unless you [sign the app](#stop-repeated-permission-questions).
+2. Choose your image folder (ComfyUI's output) and, for face swaps, your source photos (usually ComfyUI's input). Run the **Health Check** on the same screen, then press **Continue**.
+3. Press **Analyze All** or **Try 50 First** in the bar above your images. Try a small batch first and compare the grades with your own judgment.
+
+   While it works, press **Watch Live** to see each image as the vision model checks it: what it is looking at, what it says, and the grade. The queue there shows what comes next. Drag to reorder, or add more images from the grid with **Add to Analysis Queue**.
+4. Mark images Keep (K) or Reject (X). After 20 or more, use **Calibrate** in Settings to tune the pass marks to your taste.
+
+Grades are a sorting aid and accuracy varies by style, so look before you delete.
+
+Expect about 14 seconds per image on an M2 Ultra, so run large folders overnight. The quick option skips face and hand close-ups. You can stop at any time and continue later.
+
+## Stop repeated permission questions
+macOS ties folder permissions to an app's signature. By default the app is signed only for this Mac, so each rebuild counts as a new app. A free Apple account fixes that:
+
+1. Add your account in Xcode > Settings > Accounts.
+2. Create `app/Config/Local.xcconfig`, which Git ignores, with your own team ID:
+
+   ```
+   CODE_SIGN_IDENTITY = Apple Development
+   DEVELOPMENT_TEAM = YOURTEAMID
+   ```
+
+Don't choose a team in Xcode's Signing settings, because that writes it into the project file.
+
+## What it promises
+- Images never leave the Mac. Ollama's cloud models and remote servers are refused.
+- Files move only after you preview the layout and press Apply. Both moves and Trash can be undone.
+- Nothing is overwritten or permanently deleted.
+- iCloud originals download only when you choose Download (or run `index --include-cloud`). See below for previews.
+- Likeness is graded only when the source photo is a certain match. Otherwise the app says why it was not graded.
+- Face embeddings are used in memory and never saved.
+
+## Improving likeness coverage
+ComfyUI saves only the *filename* of each source photo. Add the folders holding your source photos under **Source Photos** in the sidebar; images are matched right away. Images analyzed before that need Analyze > Analyze Selection Again to get a likeness grade. Matched photos are copied to `~/Library/Application Support/ImageOrg/sources`, so later cleanups do not break the match.
+
+## Images in iCloud
+- **Previews:** iCloud keeps a thumbnail of files over 1 MB, and the app shows that without downloading the original. For smaller files, macOS may download the file itself. If larger files start arriving because of previews, the app pauses previews and says so.
+- **Analyzing:** open **In iCloud Only** and press Analyze. The app downloads 10 images at a time, grades them, and removes those local copies. Originals stay in iCloud. Only copies the app downloaded for this are removed, and never one that was edited in the meantime. If the app quits partway, it finishes tidying up at the next launch.
+- **Keeping originals on this Mac:** choose Download from iCloud and Keep. The app checks free space first and keeps 5 GB spare.
+- **Reading only the workflow:** Apple documents no way to do this for iCloud Drive. `engine/.venv/bin/imageorg probe-cloud` tests it on one image from your library, and may download that image.
+- **Freeing space:** use Remove Download in Finder. Grades and reviews stay in the library.
+
+## How subjects are chosen
+The first of these that gives a readable name. No face recognition or image analysis is involved.
+1. A name you typed in the Subject field.
+2. The filename of the face photo in the workflow, tidied up: `jane_doe_face_02.png` becomes "Jane Doe".
+3. The filename of a reference photo, then of any other source image. Names such as `image.png` or `ComfyUI_00012_.png` are skipped.
+4. What the prompt says the picture is of: "…photo of a badger" becomes "Badger". Quality words, artist credits, and instructions to a prompt-writing model are skipped.
+5. The first descriptive words of the prompt, shared by all images with similar prompts.
+
+## Where things are
+| | |
+|---|---|
+| Library | `~/Library/Application Support/ImageOrg/library.sqlite` |
+| Face models | `~/Library/Application Support/ImageOrg/models` |
+| Sidecars | `IMAGE.png.imageorg.json` beside each image (Settings can hide or turn these off) |
+| Design and contract | `docs/CONTRACT.md` |
+| Public test images | `samples/` (from ComfyUI's official examples; not checked in) |
+
+## Tests
+```sh
+cd engine && .venv/bin/python -m pytest -n 6 -m "not live"   # fast
+cd engine && .venv/bin/python -m pytest -m live              # uses Ollama and the face models
+```
+In Xcode, press Command-U for the app tests.
+
+## License
+The code is under the [MIT License](LICENSE). The models are separate downloads with their own licenses.
+
+## Model licenses
+AuraFace (face matching) is Apache 2.0. YuNet (face detection) is MIT. InsightFace's own models are non-commercial, so they are not used.

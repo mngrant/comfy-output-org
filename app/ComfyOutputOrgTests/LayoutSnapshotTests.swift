@@ -1,0 +1,144 @@
+import AppKit
+import SwiftUI
+import Testing
+@testable import ComfyOutputOrg
+
+private struct ArrangedNarrow: View { var body: some View { GridView() } }
+
+/// Draws the main screens to PNG files for a layout check, using made-up color blocks only.
+/// Runs only when asked: TEST_RUNNER_IMAGEORG_SNAPSHOT_DIR=/some/folder xcodebuild test …
+@MainActor
+struct LayoutSnapshotTests {
+    private nonisolated static let directory = ProcessInfo.processInfo.environment["IMAGEORG_SNAPSHOT_DIR"]
+
+    @Test(.enabled(if: directory != nil)) func drawScreens() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        try library.create { db in
+            let subjects = ["Subject One", "Subject Two", nil], letters = ["A", "B", "C", "D", "F"]
+            for id in 1...30 {
+                let hue = Double(id) / 30, file = library.folder.appending(path: "ComfyUI_\(String(format: "%05d", id))_.png")
+                try Synthetic.write(file, width: id % 3 == 0 ? 640 : 480, height: id % 3 == 0 ? 400 : 640,
+                                    left: CGColor(red: hue, green: 0.5, blue: 1 - hue, alpha: 1),
+                                    right: CGColor(red: 1 - hue, green: hue, blue: 0.5, alpha: 1))
+                try db.addImage(Int64(id), path: file.path, status: id == 7 ? "cloud_only" : "present", created: 1_766_000_000 + Double(id) * 9000,
+                                model: id % 2 == 0 ? "Flux 2 dev" : "Qwen Image Edit 2511", subject: subjects[id % 3],
+                                prompt: "Studio portrait, soft window light, 85mm lens, neutral background, test \(id)", likenessTransfer: true)
+                if id % 6 != 0, id != 7 {
+                    let letter = letters[id % 5]
+                    try db.addAnalysis(Int64(id), grade: 95 - Double(id % 5) * 14, letter: letter, verdict: id % 5 < 2 ? "pass" : id % 5 == 4 ? "fail" : "review",
+                                       likeness: ["pass", "review", "fail", "not_graded"][id % 4], summary: "The left hand has six fingers and the text on the sign can’t be read.")
+                    try db.addIssue(Int64(id), severity: 5, category: "hands", text: "The left hand has six fingers.", box: (0.12, 0.5, 0.3, 0.25))
+                    try db.addIssue(Int64(id), severity: 2, category: "text", text: "The sign behind the subject can’t be read.", box: (0.55, 0.08, 0.35, 0.15))
+                }
+            }
+            try db.execute("""
+                INSERT INTO reviews (image_id, decision, rating, reviewed_at) VALUES (2, 'keep', 4, 0), (4, 'reject', 1, 0), (8, 'keep', 5, 0);
+                INSERT INTO image_models SELECT id, 'lora', 'film_grain_v3', 0.8 FROM images WHERE id % 2 = 0;
+                UPDATE images SET seed = 123456789, steps = 28, cfg = 3.5, sampler = 'euler', scheduler = 'simple', width = 480, height = 640;
+                """)
+        }
+        let model = library.model()
+        await model.start()
+        model.query = ViewQuery(groups: [.subject, .model], sort: .worst)
+        await model.settle()
+        let first: Int64 = 9
+        model.click(first, command: false, shift: false)
+
+        try await draw(RootView().environment(model), "grid-light", dark: false)
+        try await draw(RootView().environment(model), "grid-dark", dark: true)
+        model.query.scope = .smart(.cloudOnly)
+        await model.settle()
+        try await draw(RootView().environment(model), "cloud", dark: false)
+        model.query.scope = .smart(.all)
+        await model.settle()
+        model.showSource = false
+        // Panels with see-through backgrounds don't draw inside the full window, so they are drawn alone too.
+        try await draw(InspectorView().environment(model), "inspector", dark: false, size: CGSize(width: 310, height: 1000))
+        try await draw(SidebarView().environment(model), "sidebar", dark: false, size: CGSize(width: 230, height: 620))
+        try await draw(ArrangedNarrow().environment(model), "narrow", dark: false, size: CGSize(width: 440, height: 400))
+        model.openViewer(first)
+        try await draw(RootView().environment(model), "viewer", dark: true)
+        model.closeViewer()
+        await model.settle()
+        model.selection = Set(model.arrangement.order.prefix(3))
+        model.openCompare()
+        try await draw(RootView().environment(model), "compare", dark: false)
+        model.closeViewer()
+        let watched = try #require(model.item(9))
+        func event(_ kind: String, _ rest: String) -> String { #"echo '{"event":"live","image_id":9,"path":"\#(watched.path)","kind":"\#(kind)"\#(rest)}'"# }
+        let looking = [
+            event("open", #","model":"qwen3.8:27b-mxfp8""#),
+            event("plan", #","faces":[[0.3,0.1,0.2,0.25]],"hands":[[0.15,0.55,0.12,0.15],[0.7,0.6,0.12,0.15]],"crops":[{"part":"face","box":[0.2,0.02,0.4,0.5]},{"part":"hand","box":[0.1,0.5,0.25,0.3]},{"part":"hand","box":[0.6,0.5,0.25,0.3]}]"#),
+            event("look", #","step":1"#), event("note", #","text":"Main subject: Color blocks""#), event("note", #","text":"Figure on the left: 1 head, 2 arms, 0 legs""#),
+            event("found", #","issue":{"category":"text","severity":2,"confidence":0.8,"description":"The sign in the corner can not be read.","x":0.62,"y":0.08,"w":0.3,"h":0.15}"#),
+            event("look", #","step":3"#), event("note", #","text":"Hand: 6 fingers visible""#),
+            event("found", #","issue":{"category":"hands","severity":5,"confidence":0.9,"description":"The left hand has six fingers.","x":0.14,"y":0.56,"w":0.14,"h":0.15}"#),
+        ].joined(separator: "\n")
+        try library.writeEngine("echo '{\"event\":\"start\",\"total\":8}'\n\(looking)\nsleep 6\necho '{\"event\":\"result\",\"analyzed\":1}'")
+        model.analyze([9, 10, 12, 3, 14, 5, 16, 18], again: true)
+        while model.live?.issues.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
+        try await draw(RootView().environment(model), "live-button", dark: false)
+        model.openLive()
+        try await draw(RootView().environment(model), "live", dark: true)
+        while model.job != nil { try await Task.sleep(for: .milliseconds(50)) }
+        try library.writeEngine("\(looking)\n\(event("graded", #","grade":34,"letter":"F","verdict":"fail","summary":"The left hand has six fingers, plus 1 other issue.","issues":[]"#))\necho '{\"event\":\"result\",\"analyzed\":1}'")
+        model.analyze([9], again: true)
+        while model.live?.graded == nil || model.job != nil { try await Task.sleep(for: .milliseconds(50)) }
+        try await draw(RootView().environment(model), "live-graded", dark: false)
+        model.closeViewer()
+        try await draw(OrganizeSheet(ids: model.arrangement.order).environment(model), "organize", dark: false, size: CGSize(width: 760, height: 640))
+        try library.writeEngine(#"""
+        cat > "$OUT" <<END
+        {"version":1,"template":"x","dest":"/Pictures/Sorted","moves":[
+        {"image_id":1,"src":"/Pictures/output/a/1.png","dst":"/Pictures/Sorted/Subject One/Flux 2/1.png","renamed":false},
+        {"image_id":2,"src":"/Pictures/output/b/1.png","dst":"/Pictures/Sorted/Subject One/Flux 2/1 (2).png","renamed":true},
+        {"image_id":3,"src":"/Pictures/output/b/3.png","dst":"/Pictures/Sorted/Subject Two/Qwen/3.png","renamed":false}]}
+        END
+        echo '{"event":"result","moves":3}'
+        """#)
+        UserDefaults.standard.setVolatileDomain(["organizeDestination": "/Pictures/Sorted"], forName: UserDefaults.argumentDomain)
+        try await draw(OrganizeSheet(ids: [1, 2, 3], previewsAtOnce: true).environment(model), "organize-preview", dark: false, size: CGSize(width: 760, height: 640))
+        try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
+
+        let empty = try TestLibrary()
+        defer { empty.remove() }
+        try empty.create { try $0.execute("DELETE FROM roots") }
+        let fresh = empty.model()
+        await fresh.start()
+        try await draw(WelcomeView().environment(fresh), "welcome", dark: false, size: CGSize(width: 900, height: 760))
+        let away = try TestLibrary()
+        defer { away.remove() }
+        try away.create { db in
+            for id in 1...30 { try db.addImage(Int64(id), path: "/cloud/\(id).png", status: "cloud_only") }
+            try db.addImage(31)
+            try db.addAnalysis(31, grade: 95, letter: "A", verdict: "pass")
+        }
+        let cloudy = away.model()
+        await cloudy.start()
+        cloudy.query.scope = .smart(.notAnalyzed)
+        cloudy.notice = Notice(text: "Analyzed 11 images.")
+        await cloudy.settle()
+        try await draw(RootView().environment(cloudy), "empty-list", dark: false)
+        fresh.setupFolders = ["/Volumes/Example/ComfyUI/output"]
+        await fresh.addSourceFolders(["/Volumes/Example/ComfyUI/input"])
+        try await draw(WelcomeView().environment(fresh), "welcome-chosen", dark: false, size: CGSize(width: 900, height: 760))
+    }
+
+    private func draw(_ view: some View, _ name: String, dark: Bool, size: CGSize = CGSize(width: 1360, height: 860)) async throws {
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -4000, y: -4000), size: size),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.contentView = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        window.orderFrontRegardless()
+        try await Task.sleep(for: .seconds(1.5))
+        let content = try #require(window.contentView?.superview ?? window.contentView)
+        let bitmap = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+        content.cacheDisplay(in: content.bounds, to: bitmap)
+        let folder = URL(fileURLWithPath: try #require(Self.directory))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try #require(bitmap.representation(using: .png, properties: [:])).write(to: folder.appending(path: "\(name).png"))
+        window.close()
+    }
+}

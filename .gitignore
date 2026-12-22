@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+samples/
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# Never commit a library, its sidecars, model files or secrets
+*.sqlite*
+*.imageorg.json
+.imageorg/
+*.onnx
+.env*
+
+# Your own signing team
+Local.xcconfig

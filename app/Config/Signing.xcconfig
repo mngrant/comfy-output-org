@@ -1,0 +1,12 @@
+// Without a team, the app is signed only for this Mac, and macOS asks for folder access after every rebuild.
+// To make those permissions last, create Config/Local.xcconfig (ignored by Git) with these two lines:
+//
+//     CODE_SIGN_IDENTITY = Apple Development
+//     DEVELOPMENT_TEAM = YOURTEAMID
+//
+// Don't choose a team in Xcode's Signing settings: that writes it into the project file.
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = -
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"

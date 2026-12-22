@@ -1,0 +1,268 @@
+"""Command line for the Comfy Output Org engine. Stdout carries JSON Lines only; see docs/CONTRACT.md."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+import traceback
+from pathlib import Path
+
+from . import __version__, calibrate, db, indexer, organize, sidecar
+from .common import EngineError, emit
+
+_stop = False
+
+
+def _on_signal(*_):
+    global _stop
+    _stop = True
+
+
+def stopped() -> bool:
+    return _stop
+
+
+ANALYSIS_COLUMNS = ("engine_version model grade letter verdict summary likeness_score likeness_cosine likeness_verdict likeness_reason "
+                    "likeness_source_id sharpness aesthetic duration_s analyzed_at error raw_json").split()
+
+
+def save_analysis(conn, image_id: int, result: dict) -> None:
+    a = {"engine_version": __version__, "analyzed_at": time.time(), "likeness_verdict": "not_graded", **result["analysis"]}
+    cols = [c for c in ANALYSIS_COLUMNS if c in a]
+    with db.transaction(conn):
+        conn.execute("DELETE FROM issues WHERE image_id=?", (image_id,))
+        conn.execute(f"INSERT OR REPLACE INTO analyses(image_id,{','.join(cols)}) VALUES (?{',?' * len(cols)})", (image_id, *(a[c] for c in cols)))
+        for x in result["issues"]:
+            conn.execute("INSERT INTO issues(image_id,category,severity,confidence,description,detector,x,y,w,h) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (image_id, *(x.get(k) for k in ("category", "severity", "confidence", "description", "detector", "x", "y", "w", "h"))))
+
+
+def _live(image_id: int, path: str):
+    """Reports each part of one analysis. The grade matters more, so a closed app never stops it."""
+    def tell(**fields) -> None:
+        try:
+            emit("live", image_id=image_id, path=path, **fields)
+        except OSError:
+            pass
+    return tell
+
+
+def cmd_analyze(conn, a) -> dict | None:
+    from . import analysis
+
+    settings = db.settings(conn)
+    if a.model:
+        settings["vision_model"] = a.model
+    started = time.time()
+    usable: dict[int, bool] = {}
+
+    def waiting() -> list[int]:
+        ids = db.read_ids(conn, a.ids_file)
+        for iid in ids:
+            if iid not in usable:
+                r = conn.execute("SELECT i.status, a.image_id AS has, a.error FROM images i LEFT JOIN analyses a ON a.image_id=i.id WHERE i.id=?", (iid,)).fetchone()
+                usable[iid] = bool(r and r["status"] == "present" and (a.force or not r["has"] or r["error"]))
+        return [iid for iid in ids if usable[iid]]
+
+    todo = waiting()
+    if a.limit:
+        todo = todo[: a.limit]
+    emit("start", command="analyze", total=len(todo))
+    if todo:
+        analysis.preflight(settings)
+    handled: set[int] = set()
+    good = failed = 0
+    while todo:
+        if stopped():
+            emit("cancelled", done=len(handled))
+            return None
+        iid = todo.pop(0)
+        handled.add(iid)
+        row = conn.execute("SELECT * FROM images WHERE id=?", (iid,)).fetchone()
+        result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]))
+        save_analysis(conn, iid, result)
+        if err := result["analysis"].get("error"):
+            failed += 1
+            emit("warning", message=err, path=row["path"])
+        else:
+            good += 1
+        try:
+            sidecar.write(conn, iid, settings["sidecar_location"])
+        except OSError as e:
+            emit("warning", message=f"Could not write the sidecar file: {e.strerror}", path=row["path"])
+        if a.follow:
+            try:
+                todo = [i for i in waiting() if i not in handled]
+            except EngineError:
+                pass  # keep going with the list from before
+        emit("progress", done=len(handled), total=len(handled) + len(todo), path=row["path"], image_id=iid)
+    return {"analyzed": good, "failed": failed, "skipped": sum(not ok for ok in usable.values()), "seconds": round(time.time() - started, 1)}
+
+
+def cmd_remove_folder(conn, a) -> dict:
+    """Forget a folder. Files on disk, and their sidecars, are left alone."""
+    path = os.path.realpath(os.path.expanduser(a.path))
+    if a.source:
+        n = conn.execute("DELETE FROM source_dirs WHERE path IN (?,?)", (path, a.path)).rowcount
+        images = 0
+    else:
+        images = conn.execute("SELECT COUNT(*) FROM images i JOIN roots r ON r.id=i.root_id WHERE r.path IN (?,?)", (path, a.path)).fetchone()[0]
+        n = conn.execute("DELETE FROM roots WHERE path IN (?,?)", (path, a.path)).rowcount
+    if not n:
+        raise EngineError(f"This folder is not in the library: {a.path}")
+    return {"removed": path, "images": images}
+
+
+def cmd_regrade(conn, a) -> dict:
+    """Apply the current pass marks to finished analyses without looking at any image again."""
+    from .analysis import grading, likeness
+
+    s = db.settings(conn)
+    pass_at, fail_below = float(s["pass_at"]), float(s["fail_below"])
+    like_pass, like_fail = float(s["likeness_pass_cosine"]), float(s["likeness_fail_cosine"])
+    with db.transaction(conn):
+        for r in conn.execute("SELECT * FROM analyses WHERE grade IS NOT NULL").fetchall():
+            like = r["likeness_verdict"]
+            if like != "not_graded" and r["likeness_cosine"] is not None:
+                like = "pass" if r["likeness_cosine"] >= like_pass else "fail" if r["likeness_cosine"] < like_fail else "review"
+            if (like == "fail") != (r["likeness_verdict"] == "fail"):
+                # a likeness failure is also an issue that lowers the grade
+                if like == "fail":
+                    conn.execute("INSERT INTO issues(image_id,category,severity,confidence,description,detector) VALUES (?,'likeness',4,0.8,'The face does not match the source photo.','likeness')", (r["image_id"],))
+                else:
+                    conn.execute("DELETE FROM issues WHERE image_id=? AND detector='likeness'", (r["image_id"],))
+            issues = [dict(x) for x in conn.execute("SELECT * FROM issues WHERE image_id=?", (r["image_id"],))]
+            g = grading.grade(issues, s, like)
+            if (g["verdict"], g["grade"], like) != (r["verdict"], r["grade"], r["likeness_verdict"]):
+                score = likeness.to_score(r["likeness_cosine"], like_pass, like_fail) if r["likeness_cosine"] is not None else r["likeness_score"]
+                conn.execute("UPDATE analyses SET grade=?, letter=?, verdict=?, summary=?, likeness_verdict=?, likeness_score=? WHERE image_id=?",
+                             (g["grade"], g["letter"], g["verdict"], g["summary"], like, score, r["image_id"]))
+    return {"regraded": conn.execute("SELECT COUNT(*) FROM analyses WHERE grade IS NOT NULL").fetchone()[0], "pass_at": pass_at, "fail_below": fail_below}
+
+
+def cmd_sidecars(conn, a) -> dict:
+    ids, loc, n = db.read_ids(conn, a.ids_file), db.settings(conn)["sidecar_location"], 0
+    emit("start", command="sidecars", total=len(ids))
+    for iid in ids:
+        n += sidecar.write(conn, iid, loc)
+    return {"written": n}
+
+
+def cmd_plan(conn, a) -> dict:
+    p = organize.plan(conn, a.template, a.dest, db.read_ids(conn, a.ids_file))
+    Path(a.out).write_text(json.dumps({k: p[k] for k in ("version", "template", "dest", "moves")}, ensure_ascii=False))
+    return {"moves": len(p["moves"]), "unchanged": p["unchanged"], "conflicts": p["conflicts"], "plan": os.path.abspath(a.out)}
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="imageorg", description=__doc__)
+    p.add_argument("--db", default=os.environ.get("IMAGEORG_DB"))
+    p.add_argument("--version", action="version", version=__version__)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add(name, **kw):
+        return sub.add_parser(name, **kw)
+
+    def scope(q, required=True):
+        g = q.add_mutually_exclusive_group(required=required)
+        g.add_argument("--all", action="store_true")
+        g.add_argument("--ids-file")
+
+    for name in ("init", "doctor", "setup", "calibrate", "models", "regrade"):
+        add(name)
+    q = add("index")
+    q.add_argument("paths", nargs="+")
+    q.add_argument("--source-dir", action="append", default=[])
+    q.add_argument("--include-cloud", action="store_true", help="also read iCloud-only files, which downloads them")
+    q = add("analyze")
+    scope(q)
+    q.add_argument("--force", action="store_true")
+    q.add_argument("--quick", action="store_true", help="full image only, no face and hand close-ups")
+    q.add_argument("--follow", action="store_true", help="read the ids file again before each image, so it can be edited while this runs")
+    q.add_argument("--model")
+    q.add_argument("--limit", type=int)
+    q = add("plan")
+    q.add_argument("--template", required=True)
+    q.add_argument("--dest", required=True)
+    q.add_argument("--out", required=True)
+    scope(q)
+    add("apply").add_argument("--plan", required=True)
+    add("trash").add_argument("--ids-file", required=True)
+    add("undo").add_argument("--batch", type=int)
+    q = add("remove-folder")
+    q.add_argument("path")
+    q.add_argument("--source", action="store_true", help="remove a source photo folder instead of a library folder")
+    scope(add("sidecars"), required=False)
+    add("probe-cloud", help="read the start of one iCloud-only image and report whether the whole file was downloaded").add_argument("path", nargs="?")
+    return p
+
+
+def run(a) -> dict | None:
+    if a.command == "setup":
+        from . import analysis
+        return {"models_dir": str(analysis.setup_models(emit))}
+    if a.command == "models":
+        from . import analysis
+        return {"models": analysis.list_vision_models()}
+    conn = db.connect(a.db)
+    try:
+        match a.command:
+            case "init":
+                return {"db": os.path.abspath(a.db or db.default_path())}
+            case "doctor":
+                from . import analysis
+                checks = analysis.doctor_checks(db.settings(conn))
+                return {"checks": checks, "ok": all(c["ok"] for c in checks)}
+            case "index":
+                return indexer.index(conn, a.paths, a.source_dir, a.include_cloud, stopped)
+            case "analyze":
+                return cmd_analyze(conn, a)
+            case "plan":
+                return cmd_plan(conn, a)
+            case "apply":
+                return organize.apply(conn, a.plan, stopped)
+            case "trash":
+                return organize.trash(conn, db.read_ids(conn, a.ids_file), stopped)
+            case "undo":
+                return organize.undo(conn, a.batch)
+            case "sidecars":
+                return cmd_sidecars(conn, a)
+            case "remove-folder":
+                return cmd_remove_folder(conn, a)
+            case "regrade":
+                return cmd_regrade(conn, a)
+            case "probe-cloud":
+                from . import cloudprobe
+                return cloudprobe.probe(conn, a.path)
+            case "calibrate":
+                return calibrate.calibrate(conn)
+    finally:
+        conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    global _stop
+    _stop = False
+    a = parser().parse_args(argv)
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    try:
+        result = run(a)
+        if result is not None:
+            emit("result", **result)
+        return 0
+    except EngineError as e:
+        emit("error", message=str(e))
+    except BrokenPipeError:
+        os._exit(1)
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        emit("error", message=f"Something unexpected went wrong ({type(e).__name__}). Details are in the log.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

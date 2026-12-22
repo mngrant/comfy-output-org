@@ -1,0 +1,222 @@
+import Foundation
+
+enum FileStatus: String, Sendable {
+    case present, cloudOnly = "cloud_only", missing, trashed
+}
+
+enum Verdict: String, Sendable, CaseIterable {
+    case fail, review, pass
+
+    var label: String {
+        switch self {
+        case .pass: "Passed"
+        case .review: "Needs a look"
+        case .fail: "Failed"
+        }
+    }
+}
+
+enum LikenessVerdict: String, Sendable {
+    case pass, review, fail, notGraded = "not_graded"
+
+    var label: String {
+        switch self {
+        case .pass: "Likeness passed"
+        case .review: "Likeness needs a look"
+        case .fail: "Likeness failed"
+        case .notGraded: "Likeness not graded"
+        }
+    }
+}
+
+enum Decision: String, Sendable {
+    case none, keep, reject
+
+    var label: String {
+        switch self {
+        case .none: "Not reviewed"
+        case .keep: "Keep"
+        case .reject: "Reject"
+        }
+    }
+}
+
+/// What a person decided about an image. The only per-image data the app writes.
+struct Review: Sendable, Equatable {
+    var decision: Decision = .none
+    var rating = 0
+    var subjectOverride: String?
+    var notes: String?
+
+    var isEmpty: Bool { self == Review() }
+}
+
+/// One library row, light enough to keep 10,000 or more in memory.
+struct ImageItem: Identifiable, Sendable, Equatable {
+    let id: Int64
+    var rootID: Int64 = 0
+    var path = ""
+    var filename = ""
+    var folder = ""
+    var sizeBytes: Int64?
+    var width: Int?
+    var height: Int?
+    var modifiedAt = 0.0
+    var createdAt = 0.0
+    var status = FileStatus.present
+    var isComposite = false
+    var prompt: String?
+    var model: String?
+    var family: String?
+    var hasLikenessTransfer = false
+    var workflowSignature: String?
+    var promptGroup: Int64?
+    var promptLabel: String?
+    var sourceKey: String?
+    var sourceLabel: String?
+    var subject: String?
+    var loras: [String] = []
+
+    var hasAnalysis = false
+    var analysisFailed = false
+    var grade: Double?
+    var letter: String?
+    var verdict: Verdict?
+    var likenessScore: Double?
+    var likeness: LikenessVerdict?
+    var issueCount = 0
+
+    var review = Review()
+
+    /// `2026-12-22` in local time.
+    var day = ""
+    /// Lowercased bytes of everything the search field covers except the subject, which can be edited.
+    var searchBytes: [UInt8] = []
+
+    var effectiveSubject: String? {
+        if let override = review.subjectOverride, !override.isEmpty { return override }
+        return subject
+    }
+    var month: String { String(day.prefix(7)) }
+    var isGraded: Bool { hasAnalysis && !analysisFailed }
+
+    mutating func finalize() {
+        day = LocalDay.string(createdAt)
+        let text = [filename, prompt ?? "", model ?? "", family ?? "", loras.joined(separator: "\n")]
+            .joined(separator: "\n")
+        searchBytes = SearchText.bytes(text)
+    }
+}
+
+enum LocalDay {
+    static func string(_ epoch: Double) -> String {
+        var seconds = time_t(epoch)
+        var parts = tm()
+        localtime_r(&seconds, &parts)
+        func pad(_ n: Int32) -> String { n < 10 ? "0\(n)" : "\(n)" }
+        return "\(parts.tm_year + 1900)-\(pad(parts.tm_mon + 1))-\(pad(parts.tm_mday))"
+    }
+}
+
+struct LibraryRoot: Identifiable, Sendable, Equatable {
+    let id: Int64
+    let path: String
+    let lastIndexedAt: Double?
+    var name: String { (path as NSString).lastPathComponent }
+}
+
+struct ImageSource: Identifiable, Sendable, Equatable {
+    enum Role: String, Sendable {
+        case face, body, reference, unknown
+        var label: String {
+            switch self {
+            case .face: "Face source"
+            case .body: "Body source"
+            case .reference: "Reference"
+            case .unknown: "Input image"
+            }
+        }
+    }
+    enum Match: String, Sendable {
+        case found, ambiguous, cloudOnly = "cloud_only", missing
+        var label: String {
+            switch self {
+            case .found: "Found"
+            case .ambiguous: "Several files have this name"
+            case .cloudOnly: "In iCloud only"
+            case .missing: "File not found"
+            }
+        }
+    }
+    let id: Int64
+    let role: Role
+    let filename: String
+    let resolvedPath: String?
+    let match: Match
+}
+
+struct Issue: Identifiable, Sendable, Equatable {
+    let id: Int64
+    let category: String
+    let severity: Int
+    let confidence: Double
+    let text: String
+    let detector: String
+    let box: NormalizedBox?
+
+    var categoryLabel: String { category == "other" ? "Other issue" : category.capitalized }
+}
+
+struct NamedModel: Identifiable, Sendable, Equatable {
+    let id: Int
+    let kind: String
+    let name: String
+    let strength: Double?
+}
+
+/// Everything the inspector and viewer show, loaded only for the image in focus.
+struct ImageDetail: Sendable, Equatable {
+    let id: Int64
+    var negativePrompt: String?
+    var seed: Int64?
+    var steps: Int64?
+    var cfg: Double?
+    var sampler: String?
+    var scheduler: String?
+    var likenessMethod: String?
+    var models: [NamedModel] = []
+    var sources: [ImageSource] = []
+    var issues: [Issue] = []
+    var summary: String?
+    var analysisModel: String?
+    var analyzedAt: Double?
+    var analysisError: String?
+    var likenessCosine: Double?
+    var likenessReason: String?
+    var likenessSourceID: Int64?
+
+    /// The image to show beside this one: what likeness was compared to, else a face, reference, then any input.
+    var bestSource: ImageSource? {
+        let usable = sources.filter { $0.match == .found && $0.resolvedPath != nil }
+        if let compared = usable.first(where: { $0.id == likenessSourceID }) { return compared }
+        for role in [ImageSource.Role.face, .reference, .unknown, .body] {
+            if let match = usable.first(where: { $0.role == role }) { return match }
+        }
+        return nil
+    }
+}
+
+struct FileBatch: Sendable, Equatable {
+    let id: Int64
+    let isTrash: Bool
+    let createdAt: Double
+    let count: Int
+}
+
+struct LibrarySnapshot: Sendable {
+    var items: [ImageItem] = []
+    var roots: [LibraryRoot] = []
+    var sourceDirs: [String] = []
+    var settings: [String: String] = [:]
+    var latestBatch: FileBatch?
+}
