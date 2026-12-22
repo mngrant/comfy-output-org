@@ -234,7 +234,7 @@ struct LibraryToolbar: ToolbarContent {
             .help("Move the selection, or everything in this list, into folders. You see a preview first.")
             .disabled(isBusy || model.arrangement.count == 0)
             Button("Move Rejects to Trash", systemImage: "trash") { model.isConfirmingTrash = true }
-                .help("Move images marked Reject in this list to the Trash")
+                .help(isBusy ? "Available when the current job finishes or is stopped" : "Move images marked Reject in this list to the Trash")
                 .disabled(isBusy || model.trashable.isEmpty)
             Button("Inspector", systemImage: "sidebar.trailing") { model.showInspector.toggle() }
                 .help("Show or hide details")

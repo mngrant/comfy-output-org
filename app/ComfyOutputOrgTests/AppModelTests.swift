@@ -450,7 +450,7 @@ struct AppModelTests {
         #expect(AppModel.analysisTime(1800) == "about 7 hours")
     }
 
-    @Test func onlyRejectsOnThisMacGoToTheTrash() async throws {
+    @Test func onlyRejectsGoToTheTrash() async throws {
         let library = try TestLibrary()
         defer { library.remove() }
         let model = try await ready(library) { db in
@@ -459,10 +459,10 @@ struct AppModelTests {
             try db.addImage(5, status: "missing")
             try db.execute("INSERT INTO reviews (image_id, decision, reviewed_at) VALUES (1, 'reject', 0), (2, 'keep', 0), (4, 'reject', 0), (5, 'reject', 0)")
         }
-        #expect(model.trashable == [1])
+        #expect(Set(model.trashable) == [1, 4])
         try library.writeEngine(#"echo '{"event":"result","batch_id":9,"trashed":1,"failed":0}'"#)
         await model.trash([1, 2, 3, 4, 5])
-        #expect(library.text("ids-trash.txt") == "1\n")
+        #expect(library.text("ids-trash.txt") == "1\n4\n")
         #expect(model.notice?.undoBatch == 9)
         await model.trash([2])
         #expect(library.text("calls.txt").split(separator: "\n").count == 1)  // nothing to do, so nothing ran

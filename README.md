@@ -39,7 +39,7 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 
 ## What it promises
 - Images never leave the Mac. Ollama's cloud models and remote servers are refused.
-- Files move only after you preview the layout and press Apply. Both moves and Trash can be undone.
+- Files move only after you preview the layout and press Move. The trash button moves only images you marked Reject, including ones that are only in iCloud. Both moves and Trash can be undone.
 - Nothing is overwritten or permanently deleted.
 - iCloud originals download only when you choose Download, move them out of iCloud with Organize, or run `index --include-cloud`. See below for previews.
 - Likeness is graded only when the source photo is a certain match. Otherwise the app says why it was not graded.

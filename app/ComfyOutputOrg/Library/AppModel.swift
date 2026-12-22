@@ -1256,17 +1256,17 @@ final class AppModel {
         try? FileManager.default.removeItem(at: Self.planFile)
     }
 
-    /// Rejected images in the current list that are on this Mac.
-    var trashable: [Int64] {
-        arrangement.order.filter { id in
-            guard let item = item(id) else { return false }
-            return item.review.decision == .reject && item.status == .present
-        }
+    /// Rejected images in the current list, on this Mac or only in iCloud. macOS moves those without a download.
+    var trashable: [Int64] { arrangement.order.filter(canTrash) }
+
+    private func canTrash(_ id: Int64) -> Bool {
+        guard let item = item(id) else { return false }
+        return item.review.decision == .reject && [.present, .cloudOnly].contains(item.status)
     }
 
     func trash(_ ids: [Int64]) async {
         // Check again: only images still marked Reject ever go to the Trash.
-        let ids = ids.filter { item($0)?.review.decision == .reject && item($0)?.status == .present }
+        let ids = ids.filter(canTrash)
         guard !ids.isEmpty else { return }
         await perform("Moving rejects to the Trash", ["trash"], ids: ids, failure: "The images couldn’t be moved to the Trash") { result in
             Self.fileNotice(result, moved: "trashed", verb: "Moved to the Trash:")
