@@ -150,9 +150,30 @@ struct ImageSource: Identifiable, Sendable, Equatable {
     }
     let id: Int64
     let role: Role
+    /// As the workflow has it. Comfy Cloud uses a fingerprint of the contents instead of the file's name.
     let filename: String
+    /// The app's saved copy when there is one, otherwise the photo itself.
     let resolvedPath: String?
     let match: Match
+    /// Where the photo itself is.
+    var originalPath: String?
+
+    var finderPath: String? { originalPath ?? resolvedPath }
+    var name: String { originalPath.map { ($0 as NSString).lastPathComponent } ?? filename }
+
+    /// Why there is no photo to show.
+    var problem: String {
+        switch match {
+        case .cloudOnly: return "“\(filename)” is in iCloud only. Download it in Finder, then choose Refresh."
+        case .ambiguous: return "More than one file is named “\(filename)”, so Comfy Output Org can’t tell which was used."
+        case .missing, .found:
+            let stem = (filename as NSString).deletingPathExtension
+            if stem.count == 64, stem.allSatisfy(\.isHexDigit) {
+                return "Not found. Comfy Cloud renames source photos, so the original is found by its contents. Add the folder that holds it with Add Source Photos, then choose Refresh."
+            }
+            return "Not found. Add the folder that holds “\(filename)” with Add Source Photos, then choose Refresh."
+        }
+    }
 }
 
 struct Issue: Identifiable, Sendable, Equatable {

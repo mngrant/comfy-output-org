@@ -143,6 +143,14 @@ actor LibraryDatabase {
                         filename: $0.text(2) ?? "", resolvedPath: $0.text(3),
                         match: $0.text(4).flatMap(ImageSource.Match.init) ?? .missing)
         }
+        // Where each photo really is, when the path above is a saved copy. An older library has no such table yet.
+        for index in detail.sources.indices {
+            detail.sources[index].originalPath = try? connection.query("""
+                SELECT f.path FROM image_sources s JOIN source_files f ON f.sha256 = s.sha256 WHERE s.id = ?1
+                UNION ALL
+                SELECT i.path FROM image_sources s JOIN images i ON i.sha256 = s.sha256 WHERE s.id = ?1 AND i.status IN ('present', 'cloud_only')
+                """, [.int(detail.sources[index].id)]) { $0.text(0) ?? "" }.first { FileManager.default.fileExists(atPath: $0) }
+        }
         detail.issues = try connection.query("""
             SELECT id, category, severity, confidence, description, detector, x, y, w, h
             FROM issues WHERE image_id = ? ORDER BY severity DESC, confidence DESC, id

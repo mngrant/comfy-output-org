@@ -24,7 +24,9 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > SCHEMA_VERSION:
         raise EngineError("This library was made by a newer version of Comfy Output Org. Update the app to open it.")
-    if version < SCHEMA_VERSION:
+    # Tables added since version 1 only need creating, and everything in the script is "IF NOT EXISTS".
+    complete = version and conn.execute("SELECT 1 FROM sqlite_master WHERE name='source_files'").fetchone()
+    if not complete:
         conn.executescript(Path(__file__).with_name("schema.sql").read_text())
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return conn

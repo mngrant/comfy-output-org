@@ -34,6 +34,8 @@ struct LiveAnalysis: Sendable, Equatable {
     private(set) var hands: [NormalizedBox] = []
     /// While looking: what the model has reported so far. Once graded: what counted.
     private(set) var issues: [Issue] = []
+    /// Complaints from the first look that a close-up didn’t confirm.
+    private(set) var ruledOut: Set<String> = []
     private(set) var graded: Graded?
     private(set) var summary: String?
     /// Newest first.
@@ -85,6 +87,7 @@ struct LiveAnalysis: Sendable, Equatable {
             go(to: steps.count)
             issues = (event["issues"]?.array ?? []).enumerated().compactMap { Self.issue($1, id: -Int64($0) - 1) }
             summary = event["summary"]?.string
+            ruledOut = Set((event["ruled_out"]?.array ?? []).compactMap(\.string))
             guard let imageID else { return }
             let result = Graded(id: imageID, path: path, letter: event["letter"]?.string, grade: event["grade"]?.double)
             graded = result

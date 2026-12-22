@@ -188,7 +188,8 @@ struct AppModelTests {
         #expect(live.steps[0].lines == [.note("1 face and 0 hands found")])
         #expect(live.current?.id == 3 && live.current?.box == NormalizedBox(x: 0.5, y: 0.5, width: 0.2, height: 0.2))
         #expect(live.issues.map(\.text) == ["Unreadable sign."] && live.steps[1].lines.count == 2)  // the unreadable answer was dropped
-        feed(#"{"event":"live","kind":"graded","image_id":1,"grade":91.4,"letter":"A","summary":"Fine.","issues":[]}"#)
+        feed(#"{"event":"live","kind":"graded","image_id":1,"grade":91.4,"letter":"A","summary":"Fine.","issues":[],"ruled_out":["Unreadable sign."]}"#)
+        #expect(live.ruledOut == ["Unreadable sign."])
         #expect(live.current == nil && live.issues.isEmpty && live.graded?.letter == "A" && live.summary == "Fine.")
         feed(#"{"event":"live","kind":"open","image_id":2,"path":"/nowhere/2.png","model":"test-model"}"#)
         #expect(live.graded == nil && live.recent.map(\.id) == [1] && live.steps.count == 1)

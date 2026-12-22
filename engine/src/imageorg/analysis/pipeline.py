@@ -116,7 +116,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         "subject": subject, "quick": bool(quick), "full": answer, "crops": [], "vision": seen.as_dict(), "likeness": None,
     }
 
-    crops = []
+    crops, hands = [], []
     for step, (kind, frame) in enumerate(frames, 2):
         say(kind="look", step=step)
         record = {"kind": kind, "box": [round(v, 5) for v in frame]}
@@ -128,7 +128,10 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
             say(kind="note", text="No usable answer, so this close-up doesn’t count.")
         else:
             crops.append((kind, frame, found))
-    issues = findings.reconcile(full, crops)
+            if kind == "hand" and findings.shows_hand(record["answer"]):
+                hands.append(frame)
+    dropped = findings.ruled_out(full, crops, hands)
+    issues = findings.reconcile([i for i in full if i not in dropped], crops)
 
     if analysis["sharpness"] is not None and analysis["sharpness"] < _BLURRY and not any(
         i["category"] == "blur" for i in issues
@@ -148,7 +151,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         likeness_cosine=match.cosine, likeness_source_id=match.source_id,
         raw_json=json.dumps(raw, ensure_ascii=False), **grading.grade(issues, settings, match.verdict),
     )
-    say(kind="graded", issues=issues, likeness=match.verdict, **{k: analysis[k] for k in ("grade", "letter", "verdict", "summary")})
+    say(kind="graded", issues=issues, ruled_out=[i["description"] for i in dropped], likeness=match.verdict, **{k: analysis[k] for k in ("grade", "letter", "verdict", "summary")})
     return issues
 
 

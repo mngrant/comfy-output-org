@@ -226,6 +226,7 @@ private struct LiveSteps: View {
         case .note(let text):
             Text(text).font(.callout).foregroundStyle(.secondary)
         case .issue(let issue):
+            let isRuledOut = live.ruledOut.contains(issue.text)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(issue.categoryLabel) \(issue.severity)")
                     .font(.caption2.weight(.semibold))
@@ -235,8 +236,13 @@ private struct LiveSteps: View {
                     .background(SeverityStyle.color(issue.severity), in: .rect(cornerRadius: 3))
                     .fixedSize()
                     .accessibilityLabel("\(issue.categoryLabel), \(SeverityStyle.label(issue.severity))")
-                Text(issue.text).font(.callout)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(issue.text).strikethrough(isRuledOut)
+                    if isRuledOut { Text("Ruled out by the close-up").foregroundStyle(.secondary) }
+                }
+                .font(.callout)
             }
+            .opacity(isRuledOut ? 0.6 : 1)
         }
     }
 }

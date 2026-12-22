@@ -46,7 +46,11 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 - Face embeddings are used in memory and never saved.
 
 ## Improving likeness coverage
-ComfyUI saves only the *filename* of each source photo. Add the folders holding your source photos under **Source Photos** in the sidebar; images are matched right away. Images analyzed before that need Analyze > Analyze Selection Again to get a likeness grade. Matched photos are copied to `~/Library/Application Support/ImageOrg/sources`, so later cleanups do not break the match.
+ComfyUI saves only the *filename* of each source photo. Add the folders holding your source photos under **Source Photos** in the sidebar; images are matched right away. Images analyzed before that need Analyze > Analyze Selection Again to get a likeness grade. Comfy Cloud renames source photos to a fingerprint of their contents (64 letters and numbers). The app recognizes those photos by their contents, whatever they are called on your Mac, so the first Refresh after adding a folder reads every photo in it once. Photos that are only in iCloud, or that were edited since, can't be matched this way.
+
+To see a source photo, select an image, or group by Source Image. **Show in Finder** opens the original.
+
+Matched photos are copied to `~/Library/Application Support/ImageOrg/sources`, so later cleanups do not break the match.
 
 ## Images in iCloud
 - **Previews:** iCloud keeps a thumbnail of files over 1 MB, and the app shows that without downloading the original. For smaller files, macOS may download the file itself. If larger files start arriving because of previews, the app pauses previews and says so.

@@ -77,6 +77,7 @@ _MISSING_DIGIT = re.compile(
     r"\b(?:missing|lacks?|lacking|without|absent)\b[^.]*\b(?:fingers?|thumbs?|digits?|pinky)\b"
     r"|\b(?:fingers?|thumbs?|digits?|pinky)\b[^.]*\b(?:missing|absent)\b"
     r"|\bonly (?:one|two|three|four|[1-4]) (?:visible )?(?:fingers?|digits?)\b", re.I)
+_EITHER_OR = re.compile(r"\bmissing or (?:fused|merged|malformed|deformed) ", re.I)
 _OTHER_DEFECT = re.compile(
     r"fus|melt|merg|split|extra|deform|malform|distort|stump|sever|bent|twist|float|detach|joint|webbed|blend", re.I)
 
@@ -107,6 +108,26 @@ def finger_count_issue(answer: dict, found: list[Issue], frame: Box) -> Issue | 
     if not extra:
         return None
     return make_issue("hands", 4, 0.55, f"A hand appears to have {max(extra)} fingers.", "vlm:hand", frame)
+
+
+def shows_hand(answer: dict) -> bool:
+    hands = answer.get("hands")
+    return isinstance(hands, list) and any(isinstance(h, dict) and (_finite(h.get("fingers_visible")) or 0) > 0 for h in hands)
+
+
+def ruled_out(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]], hands: Iterable[Box]) -> list[Issue]:
+    """Missing fingers reported from the wide view, where hands are small, that a clean close-up of the hand didn't confirm.
+
+    `hands` are the close-ups that clearly show a hand. Any other complaint stands, with less confidence."""
+    clean = [frame for kind, frame, found in crops if kind == "hand" and frame in set(hands)
+             and not any(f["category"] in _BODY for f in found)]
+
+    def missing_digit(issue: Issue) -> bool:
+        text = _EITHER_OR.sub("missing ", issue["description"])
+        return bool(_MISSING_DIGIT.search(text) and not _OTHER_DEFECT.search(text))
+
+    return [i for i in full if i["category"] in _BODY and (box := box_of(i)) and missing_digit(i)
+            and any(covered(box, frame) > 0.6 for frame in clean)]
 
 
 def reconcile(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]]) -> list[Issue]:

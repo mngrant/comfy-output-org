@@ -79,19 +79,40 @@ actor CloudPreviews {
         let request = Request(value: QLThumbnailGenerator.Request(
             fileAt: URL(fileURLWithPath: path), size: CGSize(width: pixels, height: pixels), scale: 1,
             representationTypes: [.lowQualityThumbnail, .thumbnail]))
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                QLThumbnailGenerator.shared.generateBestRepresentation(for: request.value) { thumbnail, error in
-                    if let thumbnail, thumbnail.type != .icon {
-                        continuation.resume(returning: DecodedImage(cgImage: thumbnail.cgImage))
-                    } else {
-                        continuation.resume(throwing: error ?? LocalFile.Failure.cloudOnly)
-                    }
+        return try await firstAnswer(within: .seconds(30)) { answer in
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request.value) { thumbnail, error in
+                if let thumbnail, thumbnail.type != .icon {
+                    answer(.success(DecodedImage(cgImage: thumbnail.cgImage)))
+                } else {
+                    answer(.failure(error ?? LocalFile.Failure.cloudOnly))
                 }
             }
-        } onCancel: {
+        } giveUp: {
             QLThumbnailGenerator.shared.cancel(request.value)
         }
+    }
+
+    /// Waits for `start` to answer, but never past cancellation or the time limit. Quick Look sometimes doesn't answer a
+    /// request that was cancelled while its thumbnail was queued, and waiting for it would hold a preview slot forever.
+    static func firstAnswer<Value: Sendable>(
+        within limit: Duration,
+        start: @Sendable (_ answer: @escaping @Sendable (Result<Value, any Error>) -> Void) -> Void,
+        giveUp: @escaping @Sendable () -> Void
+    ) async throws -> Value {
+        let (answers, answer) = AsyncStream.makeStream(of: Result<Value, any Error>.self, bufferingPolicy: .bufferingOldest(1))
+        try Task.checkCancellation()
+        start { answer.yield($0); answer.finish() }
+        let timer = Task {
+            try await Task.sleep(for: limit)
+            answer.yield(.failure(LocalFile.Failure.cloudOnly))
+            answer.finish()
+            giveUp()
+        }
+        defer { timer.cancel() }
+        // Cancelling this task ends the loop at once, whether or not an answer ever comes.
+        for await result in answers { return try result.get() }
+        giveUp()
+        throw CancellationError()
     }
 }
 

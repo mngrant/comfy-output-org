@@ -164,6 +164,7 @@ private struct GroupHeader: View {
             .accessibilityLabel("\(node.key.label): \(node.title), \(AppModel.count(node.count, "image"))")
             .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
             .help(node.key == .folder ? node.id.components(separatedBy: "folder=").last ?? node.title : node.title)
+            if node.key == .source, let first = node.allItems.first { GroupSources(imageID: first) }
             Spacer()
             Button("Select Group") { model.toggleGroupSelection(node) }
                 .buttonStyle(.borderless)
@@ -173,6 +174,62 @@ private struct GroupHeader: View {
         .padding(.leading, CGFloat(node.depth) * 16)
         .padding(.top, node.depth == 0 ? 10 : 4)
         .padding(.bottom, 8)
+    }
+}
+
+/// The source photos a group was made from. Every image in the group has the same ones, so any of them will do.
+private struct GroupSources: View {
+    @Environment(AppModel.self) private var model
+    let imageID: Int64
+    @State private var sources: [ImageSource] = []
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(sources.prefix(4)) { source in
+                if let path = source.resolvedPath {
+                    Button { source.showInFinder() } label: { SourceThumbnail(path: path, size: 40) }
+                        .buttonStyle(.plain)
+                        .help("Show “\(source.name)” in Finder")
+                        .accessibilityLabel("Show source image \(source.name) in Finder")
+                }
+            }
+        }
+        .frame(height: 40)
+        .task(id: DetailKey(id: imageID, revision: model.revision)) {
+            var seen: Set<String> = []
+            sources = (await model.detail(imageID)?.sources ?? []).filter { $0.resolvedPath != nil && seen.insert($0.filename).inserted }
+        }
+    }
+}
+
+extension ImageSource {
+    @MainActor func showInFinder() {
+        if let finderPath { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: finderPath)]) }
+    }
+}
+
+/// A source photo on this Mac.
+struct SourceThumbnail: View {
+    @Environment(\.displayScale) private var displayScale
+    let path: String
+    let size: Double
+    @State private var image: DecodedImage?
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(.quaternary.opacity(0.5))
+            if let image {
+                Image(decorative: image.cgImage, scale: 1).resizable().scaledToFit()
+            } else {
+                Image(systemName: "photo").foregroundStyle(.tertiary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(.rect(cornerRadius: 5))
+        .task(id: path) {
+            image = nil
+            image = try? await ImageStore.shared.thumbnail(path: path, status: .present, version: 0, pixels: ImageStore.bucket(size * displayScale))
+        }
     }
 }
 

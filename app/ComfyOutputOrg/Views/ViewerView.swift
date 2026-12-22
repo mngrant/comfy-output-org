@@ -106,9 +106,10 @@ struct ViewerView: View {
     @ViewBuilder private func sourcePane(_ detail: ImageDetail?) -> some View {
         if let detail {
             if let source = detail.bestSource, let path = source.resolvedPath {
-                ImagePane(path: path, status: .present, version: 0, name: "\(source.role.label), \(source.filename)",
+                ImagePane(path: path, status: .present, version: 0, name: "\(source.role.label), \(source.name)",
                           issues: [], zoom: .constant(ZoomState()))
-                    .overlay(alignment: .bottomLeading) { PaneCaption(text: "\(source.role.label): \(source.filename)") }
+                    .overlay(alignment: .bottomLeading) { PaneCaption(text: "\(source.role.label): \(source.name)") }
+                    .contextMenu { Button("Show in Finder") { source.showInFinder() } }
             } else {
                 ContentUnavailableView("No source photo to show", systemImage: "person.crop.square.badge.questionmark",
                                        description: Text(sourceProblem(detail)))
@@ -120,12 +121,7 @@ struct ViewerView: View {
     }
 
     private func sourceProblem(_ detail: ImageDetail) -> String {
-        guard let source = detail.sources.first else { return "This image’s workflow doesn’t name a source photo." }
-        switch source.match {
-        case .cloudOnly: return "“\(source.filename)” is in iCloud only. Download it in Finder, then choose Refresh."
-        case .ambiguous: return "More than one file is named “\(source.filename)”, so Comfy Output Org can’t tell which was used."
-        case .missing, .found: return "“\(source.filename)” wasn’t found. Add the folder that holds it in Settings > Source Photos, then choose Refresh."
-        }
+        detail.sources.first?.problem ?? "This image’s workflow doesn’t name a source photo."
     }
 
     private func preloadNeighbors() async {

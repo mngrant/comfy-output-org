@@ -33,5 +33,9 @@ def emit(event: str, **fields) -> None:
     sys.stdout.flush()
 
 
+# The only decoders image files may reach. Pillow can otherwise pass a file that is really PostScript to another program.
+IMAGE_FORMATS = ("PNG", "JPEG", "WEBP")  # JPEG includes the multi-picture files some phones make
+
+
 def is_dataless(st: os.stat_result) -> bool:
     return bool(getattr(st, "st_flags", 0) & SF_DATALESS)

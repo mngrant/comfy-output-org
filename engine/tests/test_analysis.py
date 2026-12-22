@@ -329,6 +329,22 @@ def test_clean_close_up_lowers_confidence_of_the_wide_view():
     assert findings.reconcile([full], [("face", frame, [])])[0]["confidence"] == 0.9
 
 
+def test_clean_close_up_rules_out_a_missing_finger():
+    frame = (0.05, 0.05, 0.3, 0.3)
+
+    def dropped(text, found=(), hands=(frame,), box=(0.1, 0.1, 0.1, 0.1)):
+        full = findings.make_issue("hands", 3, 0.85, text, "vlm:full", box)
+        return findings.ruled_out([full], [("hand", frame, list(found))], hands) == [full]
+
+    missing = "Left hand: missing or fused finger, only 4 digits."
+    assert dropped(missing) and dropped("Right hand: missing or malformed finger.")
+    assert not dropped("Thumb and pinky are fused.") and not dropped("The hand has six fingers.")
+    assert not dropped(missing, hands=()) and not dropped(missing, box=(0.6, 0.6, 0.1, 0.1)) and not dropped(missing, box=None)
+    assert not dropped(missing, [findings.make_issue("anatomy", 4, 0.9, "A finger bends backward.", "vlm:hand", frame)])
+    assert findings.shows_hand({"hands": [{"fingers_visible": 4}]})
+    assert not any(findings.shows_hand(a) for a in ({}, {"hands": []}, {"hands": [{"fingers_visible": 0}]}, {"hands": "x"}))
+
+
 def test_counted_but_unreported_extra_finger():
     six = {"hands": [{"fingers_visible": 6, "partly_hidden": False}]}
     assert findings.finger_count_issue(six, [], (0, 0, 1, 1))["category"] == "hands"
@@ -545,3 +561,15 @@ def test_doctor_gives_a_fix_for_every_failure(fake, monkeypatch):
     assert all(bool(c["fix"]) != c["ok"] and c["detail"] for c in checks)
     with pytest.raises(EngineError, match="not running"):
         preflight(SETTINGS)
+
+
+@pytest.mark.parametrize("kind", ["EPS", "TIFF", "GIF"])
+def test_other_formats_are_refused_whatever_the_name_says(tmp_path, kind):
+    from imageorg import workflow
+
+    path = tmp_path / "a.png"
+    Image.new("RGB", (8, 8)).save(path, kind)
+    with pytest.raises(ImageProblem):
+        load_rgb(path)
+    with pytest.raises(OSError):
+        workflow.read_embedded(path)

@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from ..common import is_dataless
+from ..common import IMAGE_FORMATS, is_dataless
 
 Box = tuple[float, float, float, float]  # x, y, w, h in 0..1, origin top-left
 
@@ -29,7 +29,7 @@ def load_rgb(path: str | Path) -> Image.Image:
     if is_dataless(st):
         raise ImageProblem("The file is only in iCloud. Download it in Finder first.")
     try:
-        with Image.open(path) as im:
+        with Image.open(path, formats=IMAGE_FORMATS) as im:
             im = ImageOps.exif_transpose(im)
             if im.has_transparency_data:
                 im = im.convert("RGBA")

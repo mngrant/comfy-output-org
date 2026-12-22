@@ -38,6 +38,18 @@ struct LayoutSnapshotTests {
                 UPDATE images SET seed = 123456789, steps = 28, cfg = 3.5, sampler = 'euler', scheduler = 'simple', width = 480, height = 640;
                 """)
         }
+        let photo = library.folder.appending(path: "Teal and orange.png"), code = String(repeating: "ab12", count: 16)
+        try Synthetic.write(photo, width: 400, height: 500, left: CGColor(red: 0, green: 0.6, blue: 0.6, alpha: 1), right: CGColor(red: 1, green: 0.6, blue: 0.2, alpha: 1))
+        do {
+            let db = try SQLiteConnection(path: library.database.path, create: true)
+            try db.execute("""
+                INSERT INTO source_files VALUES ('\(photo.path)', 1, 1, '\(code)');
+                INSERT INTO image_sources (image_id, role, filename, resolved_path, sha256, match_status)
+                    SELECT id, 'face', '\(code).jpg', '\(photo.path)', '\(code)', 'found' FROM images WHERE id % 2 = 1;
+                INSERT INTO image_sources (image_id, role, filename, match_status) SELECT id, 'unknown', '\(String(repeating: "0", count: 64)).jpg', 'missing' FROM images WHERE id = 9;
+                UPDATE images SET source_key = 'a', source_label = 'Teal And Orange' WHERE id % 2 = 1;
+                """)
+        }
         let model = library.model()
         await model.start()
         model.query = ViewQuery(groups: [.subject, .model], sort: .worst)
@@ -47,12 +59,17 @@ struct LayoutSnapshotTests {
 
         try await draw(RootView().environment(model), "grid-light", dark: false)
         try await draw(RootView().environment(model), "grid-dark", dark: true)
+        model.query.groups = [.source]
+        await model.settle()
+        try await draw(RootView().environment(model), "by-source", dark: false)
+        model.query.groups = [.subject, .model]
         model.query.scope = .smart(.cloudOnly)
         await model.settle()
         try await draw(RootView().environment(model), "cloud", dark: false)
         model.query.scope = .smart(.all)
         await model.settle()
         model.showSource = false
+        model.click(first, command: false, shift: false)
         // Panels with see-through backgrounds don't draw inside the full window, so they are drawn alone too.
         try await draw(InspectorView().environment(model), "inspector", dark: false, size: CGSize(width: 310, height: 1000))
         try await draw(SidebarView().environment(model), "sidebar", dark: false, size: CGSize(width: 230, height: 620))

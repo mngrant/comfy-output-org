@@ -118,7 +118,9 @@ def read_embedded(path: Path) -> dict[str, Any]:
             pass  # wrong extension; let Pillow identify it
     from PIL import Image
 
-    with Image.open(path) as im:
+    from .common import IMAGE_FORMATS
+
+    with Image.open(path, formats=IMAGE_FORMATS) as im:
         text = {k: v for k, v in im.info.items() if k in ("prompt", "workflow") and isinstance(v, str)}
         text = text or _exif_text(im)
         return {"width": im.width, "height": im.height, "prompt": _loads(text.get("prompt")), "workflow": _loads(text.get("workflow"))}

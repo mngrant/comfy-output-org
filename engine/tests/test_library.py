@@ -106,6 +106,41 @@ def test_source_found_copied_and_survives_deletion(conn, tmp_path):
     assert images(conn)["swap_1.png"]["subject"] == "Jane Doe"
 
 
+def test_source_named_by_its_contents_is_found_under_its_real_name(conn, tmp_path, monkeypatch):
+    """Comfy Cloud calls every file by its SHA-256."""
+    face = make_png(tmp_path / "people/jane_doe_face.png", color=(9, 9, 9))
+    make_png(tmp_path / "people/other.png", color=(1, 2, 3))
+    sha = indexer.sha256_file(face)
+    make_png(tmp_path / "out/a.png", swap_graph(face=f"{sha}.jpg"))
+    scan(conn, tmp_path / "out")
+    assert src(conn)["match_status"] == "missing"
+    scan(conn, tmp_path / "out", sources=[tmp_path / "people"])
+    s = src(conn)
+    assert (s["match_status"], s["sha256"]) == ("found", sha) and str(common.home() / "sources") in s["resolved_path"]
+    assert conn.execute("SELECT path FROM source_files WHERE sha256=?", (sha,)).fetchone()[0] == os.path.realpath(face)
+    row = images(conn)["a.png"]
+    assert row["subject"] == "Jane Doe" and row["source_label"].startswith("Jane Doe")
+
+    read = []
+    real = indexer.sha256_file
+    monkeypatch.setattr(indexer, "sha256_file", lambda p: read.append(os.path.basename(p)) or real(p))
+    make_png(tmp_path / "out/b.png", swap_graph(face=f"{'0' * 64}.jpg"))
+    make_png(tmp_path / "people/new.png", color=(4, 5, 6))
+    scan(conn, tmp_path / "out")
+    assert "new.png" in read and "jane_doe_face.png" not in read
+    read.clear()
+    scan(conn, tmp_path / "out")
+    assert read == []                                    # nothing is read twice, even while one is still missing
+    assert images(conn)["b.png"]["source_label"].startswith("0" * 24)
+
+
+def test_library_from_before_source_files_is_completed(tmp_path):
+    from imageorg import db
+
+    db.connect(tmp_path / "l.sqlite").execute("DROP TABLE source_files")
+    assert db.connect(tmp_path / "l.sqlite").execute("SELECT count(*) FROM source_files").fetchone()[0] == 0
+
+
 def test_two_different_files_with_one_name_is_ambiguous(conn, tmp_path):
     make_png(tmp_path / "out/swap_1.png", swap_graph())
     make_png(tmp_path / "p/1/jane_doe_face.png", color=(1, 1, 1))

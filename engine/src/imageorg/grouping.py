@@ -81,6 +81,12 @@ def short_label(prompt: str) -> str:
     return _head(ORDER.sub("", text))
 
 
+def content_name(name: str) -> str | None:
+    """The SHA-256 in a name such as Comfy Cloud's, which calls every file by a fingerprint of its contents."""
+    stem = PurePath(bare_filename(name)).stem.lower()
+    return stem if re.fullmatch(r"[0-9a-f]{64}", stem) else None
+
+
 def bare_filename(name: str) -> str:
     """'sub/face.png [input]' -> 'face.png'"""
     return re.split(r"[\\/]", re.sub(r"\s*\[(?:input|output|temp)\]\s*$", "", name))[-1]
@@ -148,13 +154,14 @@ def sources_key(sources: list[dict]) -> tuple[str | None, str | None]:
     ranked = sorted(sources, key=lambda s: (order[s["role"]], bare_filename(s["filename"]).lower()))
     names = list(dict.fromkeys(bare_filename(s["filename"]) for s in ranked))
     key = "|".join(sorted(n.lower() for n in names))
-    labels = [source_stem(n) or PurePath(n).stem[:24] for n in names]
+    real = {bare_filename(s["filename"]): s.get("original") for s in ranked}
+    labels = [source_stem(real[n] or n) or PurePath(real[n] or n).stem[:24] for n in names]
     return key, " + ".join(labels[:3]) + (f" + {len(labels) - 3} more" if len(labels) > 3 else "")
 
 
 def subject_from_sources(sources: list[dict]) -> str | None:
     for role in ("face", "reference", "unknown"):
         for s in sources:
-            if s["role"] == role and (name := source_stem(s["filename"])):
+            if s["role"] == role and (name := source_stem(s.get("original") or s["filename"])):
                 return name
     return None

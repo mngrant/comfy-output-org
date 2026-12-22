@@ -92,10 +92,10 @@ private struct SingleImageDetails: View {
             }
         case .workflow:
             if let detail {
+                sources(detail)
                 generation(detail)
                 prompt(detail)
                 models(detail)
-                sources(detail)
             }
             file
         }
@@ -173,7 +173,7 @@ private struct SingleImageDetails: View {
                 } else {
                     if let score = item.likenessScore { Text("\(Int(score.rounded())) of 100").monospacedDigit() }
                     if let source = detail.sources.first(where: { $0.id == detail.likenessSourceID }) {
-                        Text("Compared with \(source.filename)").foregroundStyle(.secondary).textSelection(.enabled)
+                        Text("Compared with \(source.name)").foregroundStyle(.secondary).textSelection(.enabled)
                     }
                     if let reason = detail.likenessReason, !reason.isEmpty { Text(reason).foregroundStyle(.secondary) }
                 }
@@ -230,18 +230,25 @@ private struct SingleImageDetails: View {
 
     @ViewBuilder private func sources(_ detail: ImageDetail) -> some View {
         if !detail.sources.isEmpty {
-            InspectorSection(title: "Source Images") {
+            InspectorSection(title: detail.sources.count == 1 ? "Source Image" : "Source Images") {
                 ForEach(detail.sources) { source in
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(source.filename).textSelection(.enabled)
-                        Text(source.match == .found ? source.role.label : "\(source.role.label). \(source.match.label).")
-                            .foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 10) {
+                        if let path = source.resolvedPath {
+                            SourceThumbnail(path: path, size: 84)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(source.name).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                            Text(source.role.label).foregroundStyle(.secondary)
+                            if source.finderPath != nil {
+                                Button("Show in Finder") { source.showInFinder() }.controlSize(.small)
+                            } else {
+                                Text(source.problem).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                     }
                     .contextMenu {
-                        if let path = source.resolvedPath {
-                            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
-                        }
-                        Button("Copy Name") { model.copy(source.filename) }
+                        if source.finderPath != nil { Button("Show in Finder") { source.showInFinder() } }
+                        Button("Copy Name") { model.copy(source.name) }
                     }
                 }
             }

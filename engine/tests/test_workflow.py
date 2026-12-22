@@ -92,10 +92,10 @@ def test_similar_prompts_cluster_and_different_do_not():
 
 @pytest.mark.parametrize("prompt,expected", [
     ("Describe a detailed storybook animal photo of a Badger. Only describe what is visible. Use 60 words.", "Badger"),
-    ("Describe a detailed storybook animal character photo of a Old grey heron. Use 60 words.", "Old grey heron"),
+    ("Describe a watercolor picture of a Old grey heron. Use 60 words.", "Old grey heron"),
     ("You are a prompt engineer. Write a prompt for a red vintage motorcycle, in 50 words.", "Red vintage motorcycle"),
     ("high quality, 4k, realistic, A detailed studio photo of a tall green robot gardener, painted steel", "Tall green robot gardener"),
-    ("(photography by Some Artist and Another Name:1.0),  composition, very tall stack of warm blueberry pancakes on a white plate", "Tall stack of warm blueberry pancakes"),
+    ("(painting by Some Artist:1.3),  composition, very tall stack of warm blueberry pancakes on a white plate", "Tall stack of warm blueberry pancakes"),
     ("(best quality, sharp focus:1.2), a realistic paper crane, approximately 3 inches wide", "Paper crane"),
     ("photograph, detailed photo of a wind up tin robot in a rowing boat", "Wind up tin robot"),
     ("cheerful cartoon astronaut with enormous striped mittens and a scarf", "Cheerful cartoon astronaut"),

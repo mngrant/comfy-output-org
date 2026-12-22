@@ -40,6 +40,29 @@ struct DatabaseTests {
         #expect(detail.summary == "Bad hands")
     }
 
+    @Test func sourcePhotosLeadToTheOriginalFile() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let photo = library.folder.appending(path: "Jane Doe.jpg").path, code = String(repeating: "0a", count: 32)
+        try Data().write(to: URL(fileURLWithPath: photo))
+        let writer = try library.create { db in
+            try db.addImage(1)
+            try db.execute("""
+                INSERT INTO source_files VALUES ('/gone/first.jpg', 1, 1, '\(code)'), ('\(photo)', 1, 1, '\(code)');
+                INSERT INTO image_sources (id, image_id, role, filename, resolved_path, sha256, match_status)
+                  VALUES (1, 1, 'unknown', '\(code).jpg', '/saved/copy.jpg', '\(code)', 'found'), (2, 1, 'unknown', '\(code).png', NULL, NULL, 'missing'),
+                         (3, 1, 'unknown', 'plain.png', NULL, NULL, 'missing');
+                """)
+        }
+        let db = try LibraryDatabase(path: library.database.path)
+        var sources = try #require(try await db.detail(id: 1)).sources
+        #expect(sources[0].finderPath == photo && sources[0].name == "Jane Doe.jpg" && sources[0].resolvedPath == "/saved/copy.jpg")
+        #expect(sources[1].finderPath == nil && sources[1].problem.contains("Comfy Cloud") && sources[2].problem.contains("plain.png"))
+        try writer.execute("DROP TABLE source_files")  // a library the engine hasn't updated yet
+        sources = try #require(try await db.detail(id: 1)).sources
+        #expect(sources.count == 3 && sources[0].finderPath == "/saved/copy.jpg")
+    }
+
     @Test func writesReviewsAndSettings() async throws {
         let library = try TestLibrary()
         defer { library.remove() }

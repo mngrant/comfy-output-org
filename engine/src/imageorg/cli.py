@@ -107,6 +107,7 @@ def cmd_remove_folder(conn, a) -> dict:
     path = os.path.realpath(os.path.expanduser(a.path))
     if a.source:
         n = conn.execute("DELETE FROM source_dirs WHERE path IN (?,?)", (path, a.path)).rowcount
+        conn.execute("DELETE FROM source_files WHERE substr(path, 1, ?) = ?", (len(path) + 1, path + "/"))
         images = 0
     else:
         images = conn.execute("SELECT COUNT(*) FROM images i JOIN roots r ON r.id=i.root_id WHERE r.path IN (?,?)", (path, a.path)).fetchone()[0]

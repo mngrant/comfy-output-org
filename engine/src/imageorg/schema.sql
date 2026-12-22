@@ -4,6 +4,10 @@ CREATE TABLE IF NOT EXISTS roots (
   id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, added_at REAL NOT NULL, last_indexed_at REAL
 );
 CREATE TABLE IF NOT EXISTS source_dirs (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS source_files (  -- source photos already fingerprinted; finds the original of a saved copy
+  path TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, mtime REAL NOT NULL, sha256 TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_source_files_sha ON source_files(sha256);
 CREATE TABLE IF NOT EXISTS images (
   id INTEGER PRIMARY KEY,
   root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,

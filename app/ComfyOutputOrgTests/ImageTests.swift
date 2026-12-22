@@ -86,6 +86,34 @@ struct CloudTests {
         await #expect(throws: LocalFile.Failure.cloudOnly) { try await previews.preview(path: "/a", pixels: 192) }
     }
 
+    /// Quick Look can leave a cancelled request unanswered. That must not use up the few preview slots.
+    @Test(.timeLimit(.minutes(1))) func unansweredPreviewsDoNotBlockLaterOnes() async throws {
+        let disk = Disk(), block = try Self.block()
+        let previews = CloudPreviews(facts: { _ in .init(isDataless: true, size: 4_000_000) }, fetch: { path, _ in
+            try await CloudPreviews.firstAnswer(within: .seconds(50)) { answer in
+                disk.note(path)
+                if path == "/fine.png" { answer(.success(block)) }
+            } giveUp: { disk.note("gave up") }
+        })
+        let store = ImageStore(previews: previews)
+        let stuck = (1...8).map { n in
+            Task { try await store.thumbnail(path: "/stuck\(n).png", status: .cloudOnly, version: 1, pixels: 192) }
+        }
+        while disk.notes.count < 4 { try await Task.sleep(for: .milliseconds(5)) }
+        stuck.forEach { $0.cancel() }
+        #expect(try await store.thumbnail(path: "/fine.png", status: .cloudOnly, version: 1, pixels: 192).isPreview)
+        for task in stuck { await #expect(throws: (any Error).self) { try await task.value } }
+        #expect(disk.notes.filter { $0 == "gave up" }.count == disk.notes.filter { $0.hasPrefix("/stuck") }.count)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func previewsThatNeverAnswerTimeOut() async {
+        let disk = Disk()
+        await #expect(throws: LocalFile.Failure.cloudOnly) {
+            try await CloudPreviews.firstAnswer(within: .milliseconds(20)) { (_: @escaping @Sendable (Result<Int, any Error>) -> Void) in
+            } giveUp: { disk.note("gave up") }
+        }
+    }
+
     /// Uses a file made here, on this disk. Checks that Quick Look returns the picture and not a file icon.
     @Test(.timeLimit(.minutes(1))) func quickLookReturnsThePicture() async throws {
         let library = try TestLibrary()

@@ -25,7 +25,7 @@ Every line has `event`:
 - `{"event":"start","command":"index","total":120}` (total may be null)
 - `{"event":"progress","done":5,"total":120,"path":"/…","image_id":12}` (image_id may be absent)
 - `{"event":"warning","message":"…","path":"…"}`
-- `{"event":"live","image_id":12,"path":"/…","kind":"…", …}` during `analyze`, for the live view. Kinds, in order: `open` (`model`), `plan` (`faces`, `hands`: boxes; `crops`: `[{"part":"face"|"hand","box":[x,y,w,h]}]`), then for each step `look` (`step`: 1 = whole image, then one per crop, then likeness) followed by any `note` (`text`), `found` (`issue`, columns as in `issues`) and `again` (the answer was unusable; drop what this step said), and last `graded` (`grade, letter, verdict, summary, likeness, issues`). `found` is what the model said; `graded.issues` is what counted
+- `{"event":"live","image_id":12,"path":"/…","kind":"…", …}` during `analyze`, for the live view. Kinds, in order: `open` (`model`), `plan` (`faces`, `hands`: boxes; `crops`: `[{"part":"face"|"hand","box":[x,y,w,h]}]`), then for each step `look` (`step`: 1 = whole image, then one per crop, then likeness) followed by any `note` (`text`), `found` (`issue`, columns as in `issues`) and `again` (the answer was unusable; drop what this step said), and last `graded` (`grade, letter, verdict, summary, likeness, issues, ruled_out`: descriptions from the whole-image look that a close-up of the hand did not confirm). `found` is what the model said; `graded.issues` is what counted
 - `{"event":"result", …command-specific…}` (always last on success)
 - `{"event":"cancelled","done":40}`
 - `{"event":"error","message":"plain-language message"}` (always last on failure)

@@ -193,7 +193,7 @@ def index(conn, paths: list[str], source_dirs: list[str], include_cloud: bool, s
                 counts["missing"] += 1
         for f in folders:
             conn.execute("UPDATE roots SET last_indexed_at=? WHERE path=?", (time.time(), f))
-    resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1")
+    resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1", stopped)
     regroup(conn)
     return counts
 
@@ -210,7 +210,75 @@ def _vault(path: str, sha: str) -> str:
     return str(dst)
 
 
-def resolve_sources(conn, keep_copies: bool) -> None:
+class _Fingerprints:
+    """SHA-256 of source photos, remembered until the file changes."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.known = {r["path"]: (r["size_bytes"], r["mtime"], r["sha256"]) for r in conn.execute("SELECT * FROM source_files")}
+        self.new: dict[str, tuple] = {}
+
+    def seen(self, path: str, st: os.stat_result) -> str | None:
+        old = self.known.get(path)
+        return old[2] if old and old[:2] == (st.st_size, st.st_mtime) else None
+
+    def of(self, path: str, st: os.stat_result) -> str:
+        if sha := self.seen(path, st):
+            return sha
+        sha = sha256_file(path)
+        self.known[path] = self.new[path] = (st.st_size, st.st_mtime, sha)
+        if len(self.new) >= 200:
+            self.save()
+        return sha
+
+    def save(self) -> None:
+        if self.new:
+            with db.transaction(self.conn):
+                self.conn.executemany("INSERT OR REPLACE INTO source_files(path,size_bytes,mtime,sha256) VALUES (?,?,?,?)",
+                                      [(p, *v) for p, v in self.new.items()])
+            self.new = {}
+
+
+def _find_by_content(conn, wanted: set[str], prints: _Fingerprints, stopped) -> dict[str, str]:
+    """fingerprint -> path. Reads each source photo on this Mac once, and downloads nothing."""
+    found: dict[str, str] = {}
+    if not wanted:
+        return found
+    unread = []
+    for d in conn.execute("SELECT path FROM source_dirs").fetchall():
+        for p in _walk(d["path"]):
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if is_dataless(st):
+                continue
+            if sha := prints.seen(p, st):
+                if sha in wanted:
+                    found.setdefault(sha, p)
+            else:
+                unread.append((p, st))
+    told = time.monotonic()
+    for n, (p, st) in enumerate(unread):
+        if stopped() or len(found) == len(wanted):
+            break
+        if time.monotonic() - told > 0.5:
+            told = time.monotonic()
+            emit("progress", done=n, total=len(unread), path=p)
+        try:
+            sha = prints.of(p, st)
+        except OSError:
+            continue
+        if sha in wanted:
+            found.setdefault(sha, p)
+    for sha in wanted - found.keys():  # an earlier output used as a source, even if it was renamed
+        for r in conn.execute("SELECT path FROM images WHERE sha256=? AND status='present'", (sha,)):
+            if os.path.exists(r["path"]):
+                found[sha] = r["path"]
+    return found
+
+
+def resolve_sources(conn, keep_copies: bool, stopped=lambda: False) -> None:
     """Match workflow source filenames to files. A match must be certain; anything else is marked, not guessed."""
     pending = conn.execute("""SELECT s.id, s.filename, s.resolved_path, s.match_status, i.path AS image_path, i.created_at
                               FROM image_sources s JOIN images i ON i.id = s.image_id""").fetchall()
@@ -231,7 +299,8 @@ def resolve_sources(conn, keep_copies: bool) -> None:
     for r in conn.execute("SELECT filename, resolved_path, sha256 FROM image_sources WHERE match_status='found' AND sha256 IS NOT NULL"):
         if r["resolved_path"] and os.path.exists(r["resolved_path"]):
             kept.setdefault(grouping.bare_filename(r["filename"]).lower(), set()).add((r["resolved_path"], r["sha256"]))
-    shas: dict[str, str] = {}
+    prints = _Fingerprints(conn)
+    by_content = _find_by_content(conn, {c for r in pending if (c := grouping.content_name(r["filename"]))}, prints, stopped)
 
     def look(cands: list[str], generic: bool, made: float) -> tuple[str, str | None, str | None]:
         cloud, found = False, {}
@@ -245,12 +314,10 @@ def resolve_sources(conn, keep_copies: bool) -> None:
                 continue
             if generic and _born(st) > made + 60:
                 return "ambiguous", None, None  # e.g. image.png was replaced after this output was made
-            if p not in shas:
-                try:
-                    shas[p] = sha256_file(p)
-                except OSError:
-                    continue
-            found[shas[p]] = p
+            try:
+                found[prints.of(p, st)] = p
+            except OSError:
+                continue
         if len(found) > 1 or (found and cloud):
             return "ambiguous", None, None
         if found:
@@ -258,7 +325,8 @@ def resolve_sources(conn, keep_copies: bool) -> None:
             return "found", p, sha
         return ("cloud_only" if cloud else "missing"), None, None
 
-    with db.transaction(conn):
+    matches = []
+    try:
         for r in pending:
             name = grouping.bare_filename(r["filename"]).lower()
             sub = r["filename"].split(" [")[0].replace("\\", "/").lower()
@@ -267,6 +335,8 @@ def resolve_sources(conn, keep_copies: bool) -> None:
             if r["filename"].rstrip().endswith("[output]"):
                 tiers.reverse()
             status, path, sha = "missing", None, None
+            if (content := grouping.content_name(name)) in by_content:
+                status, path, sha, tiers = "found", by_content[content], content, []
             for tier in tiers:
                 exact = [p for p in tier if "/" in sub and p.lower().endswith("/" + sub)]
                 s, path, sha = look(exact or tier, generic, r["created_at"])
@@ -281,15 +351,22 @@ def resolve_sources(conn, keep_copies: bool) -> None:
                     path = _vault(path, sha)
                 except OSError as e:
                     emit("warning", message=f"Could not keep a copy of this source photo: {e.strerror}", path=path)
-            conn.execute("UPDATE image_sources SET match_status=?, resolved_path=?, sha256=? WHERE id=?", (status, path, sha, r["id"]))
+            matches.append((status, path, sha, r["id"]))
+    finally:
+        prints.save()
+    with db.transaction(conn):
+        conn.executemany("UPDATE image_sources SET match_status=?, resolved_path=?, sha256=? WHERE id=?", matches)
 
 
 def regroup(conn) -> None:
     rows = conn.execute("SELECT id, positive_prompt FROM images").fetchall()
     groups = grouping.cluster([(r["id"], r["positive_prompt"]) for r in rows if (r["positive_prompt"] or "").strip()])
     sources: dict[int, list[dict]] = {}
-    for s in conn.execute("SELECT image_id, role, filename FROM image_sources"):
-        sources.setdefault(s["image_id"], []).append(dict(s))
+    names = {r["sha256"]: os.path.basename(r["path"]) for r in conn.execute("SELECT path, sha256 FROM source_files")}
+    for s in conn.execute("SELECT image_id, role, filename, sha256 FROM image_sources"):
+        # A name made of the file's contents says nothing, so use what the photo is really called.
+        original = names.get(s["sha256"]) if grouping.content_name(s["filename"]) else None
+        sources.setdefault(s["image_id"], []).append({**dict(s), "original": original})
     updates, spelling = [], {}
     for r in rows:
         gid, label = groups.get(r["id"], (None, None))
