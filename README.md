@@ -41,7 +41,7 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 - Images never leave the Mac. Ollama's cloud models and remote servers are refused.
 - Files move only after you preview the layout and press Apply. Both moves and Trash can be undone.
 - Nothing is overwritten or permanently deleted.
-- iCloud originals download only when you choose Download (or run `index --include-cloud`). See below for previews.
+- iCloud originals download only when you choose Download, move them out of iCloud with Organize, or run `index --include-cloud`. See below for previews.
 - Likeness is graded only when the source photo is a certain match. Otherwise the app says why it was not graded.
 - Face embeddings are used in memory and never saved.
 
@@ -56,6 +56,7 @@ Matched photos are copied to `~/Library/Application Support/ImageOrg/sources`, s
 - **Previews:** iCloud keeps a thumbnail of files over 1 MB, and the app shows that without downloading the original. For smaller files, macOS may download the file itself. If larger files start arriving because of previews, the app pauses previews and says so.
 - **Analyzing:** open **In iCloud Only** and press Analyze. The app downloads 10 images at a time, grades them, and removes those local copies. Originals stay in iCloud. Only copies the app downloaded for this are removed, and never one that was edited in the meantime. If the app quits partway, it finishes tidying up at the next launch.
 - **Keeping originals on this Mac:** choose Download from iCloud and Keep. The app checks free space first and keeps 5 GB spare.
+- **Moving out of iCloud:** use Organize and choose a folder outside iCloud. Each image is downloaded and then moved, and its workflow is read on the way. It leaves iCloud and your other devices. Moves within iCloud Drive download nothing.
 - **Reading only the workflow:** Apple documents no way to do this for iCloud Drive. `engine/.venv/bin/imageorg probe-cloud` tests it on one image from your library, and may download that image.
 - **Freeing space:** use Remove Download in Finder. Grades and reviews stay in the library.
 

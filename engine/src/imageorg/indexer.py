@@ -28,12 +28,16 @@ def _born(st: os.stat_result) -> float:
     return min(getattr(st, "st_birthtime", 0) or st.st_mtime, st.st_mtime)
 
 
+# Folders macOS shows as one file. Their insides belong to other apps.
+PACKAGES = (".photoslibrary", ".photolibrary", ".aplibrary", ".migratedphotolibrary", ".lrdata", ".imovielibrary", ".fcpbundle", ".app", ".bundle")
+
+
 def _walk(root: str):
     def fail(e: OSError):
         emit("warning", message=f"Could not open this folder: {e.strerror}", path=e.filename)
 
     for base, dirs, files in os.walk(root, onerror=fail):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not d.lower().endswith(PACKAGES))
         for f in files:
             if not f.startswith(".") and f.rpartition(".")[2].lower() in IMAGE_EXTS:
                 yield os.path.join(base, f)

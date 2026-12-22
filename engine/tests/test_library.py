@@ -203,6 +203,77 @@ def test_plan_changes_nothing_and_apply_then_undo_restores(conn, tmp_path, libra
     assert all(os.path.exists(x["path"]) for x in images_all(conn))
 
 
+@pytest.fixture
+def cloud(monkeypatch):
+    """Pretend iCloud. Files in `away` are placeholders until they are asked for."""
+    class Cloud:
+        away, asked, offline = set(), [], False
+
+    def start(path):
+        Cloud.asked.append(os.path.basename(path))
+        if not Cloud.offline:
+            Cloud.away.discard(os.stat(path).st_ino)
+
+    Cloud.away, Cloud.asked, Cloud.offline = set(), [], False
+    fake = lambda st: st.st_ino in Cloud.away
+    monkeypatch.setattr(organize, "is_dataless", fake)
+    monkeypatch.setattr(indexer, "is_dataless", fake)
+    monkeypatch.setattr(organize, "_start_download", start)
+    monkeypatch.setattr(organize, "_download_problem", lambda p: None)
+    monkeypatch.setattr(organize, "_PAUSE", 0.001)
+    monkeypatch.setattr(organize, "_PATIENCE", 0.05)
+    return Cloud
+
+
+def cloud_library(conn, tmp_path, cloud, count=12):
+    drive = tmp_path / "Library/Mobile Documents/com~apple~CloudDocs"
+    for n in range(count):
+        cloud.away.add(make_png(drive / f"out/a{n}.png", swap_graph(seed=n)).stat().st_ino)
+    scan(conn, drive / "out")
+    assert {r["status"] for r in images_all(conn)} == {"cloud_only"}
+    return drive
+
+
+def test_moving_out_of_icloud_downloads_reads_and_can_be_undone(conn, tmp_path, cloud):
+    drive = cloud_library(conn, tmp_path, cloud)
+    pictures = tmp_path / "Pictures"
+    make_png(pictures / "private.png")
+    make_png(pictures / "Photos Library.photoslibrary/originals/x.png")
+    _, f = do_plan(conn, tmp_path, pictures, "Work/{date}")
+    assert not cloud.asked                                       # a preview downloads nothing
+    assert organize.apply(conn, f, never)["moved"] == 12
+    rows = images_all(conn)
+    assert all(r["status"] == "present" and r["sha256"] and r["seed"] is not None for r in rows)
+    assert all(str(pictures / "Work") in r["path"] and os.path.getsize(r["path"]) for r in rows)
+    assert not list((drive / "out").glob("*.png"))
+    # Only the new folder joins the library, not everything else in Pictures.
+    assert os.path.realpath(pictures / "Work") in {r[0] for r in conn.execute("SELECT path FROM roots")}
+    assert os.path.realpath(pictures) not in {r[0] for r in conn.execute("SELECT path FROM roots")}
+    assert [os.path.basename(p) for p in indexer._walk(str(pictures))].count("x.png") == 0
+    assert organize.undo(conn, None)["restored"] == 12 and len(list((drive / "out").glob("*.png"))) == 12
+
+
+def test_moving_within_icloud_downloads_nothing(conn, tmp_path, cloud):
+    drive = cloud_library(conn, tmp_path, cloud, 3)
+    (drive / "sorted").mkdir()
+    _, f = do_plan(conn, tmp_path, drive / "sorted", "Work")
+    assert organize.apply(conn, f, never)["moved"] == 3
+    assert not cloud.asked and {r["status"] for r in images_all(conn)} == {"cloud_only"}
+
+
+def test_placeholders_never_leave_icloud_when_it_does_not_answer(conn, tmp_path, cloud):
+    drive = cloud_library(conn, tmp_path, cloud, 5)
+    cloud.offline = True
+    (tmp_path / "home").mkdir()
+    _, f = do_plan(conn, tmp_path, tmp_path / "home", "Work")
+    r = organize.apply(conn, f, never)
+    assert (r["moved"], r["failed"]) == (0, 5)
+    assert len(list((drive / "out").glob("*.png"))) == 5 and not (tmp_path / "home/Work").exists()
+    assert len(conn.execute("SELECT * FROM roots").fetchall()) == 1
+    cloud.asked.clear()
+    assert organize.apply(conn, f, lambda: bool(cloud.asked)) is None  # Stop works while waiting
+
+
 def test_apply_never_overwrites_a_file_that_appeared_later(conn, tmp_path, library):
     dest = tmp_path / "sorted"
     dest.mkdir()

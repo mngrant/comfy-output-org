@@ -26,16 +26,14 @@ struct OrganizeSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Organize \(AppModel.count(movable.count, "image"))").font(.title2.weight(.semibold))
                 if movable.count < ids.count {
-                    Text("\(AppModel.count(ids.count - movable.count, "image")) in iCloud only or missing will be left alone.")
+                    Text("\(AppModel.count(ids.count - movable.count, "image")) missing from this Mac will be left alone.")
                         .foregroundStyle(.secondary)
                 }
             }
             layoutBuilder
             destinationRow
-            if touchesICloud {
-                Label("Some of these folders are in iCloud Drive. Moving files there also moves them on your other devices.",
-                      systemImage: "icloud")
-                    .fixedSize(horizontal: false, vertical: true)
+            if let cloudNote {
+                Label(cloudNote, systemImage: "icloud").fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             preview.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -141,8 +139,13 @@ struct OrganizeSheet: View {
         }
     }
 
-    private var touchesICloud: Bool {
-        ICloud.contains(destination + "/") || ids.contains { ICloud.contains(model.item($0)?.path ?? "") }
+    private var cloudNote: String? {
+        let stays = ICloud.contains(destination + "/"), leaves = movable.contains { ICloud.contains(model.item($0)?.path ?? "") }
+        guard stays || leaves else { return nil }
+        guard !stays, !destination.isEmpty else { return "Some of these folders are in iCloud Drive. Moving files there also moves them on your other devices." }
+        let files = model.arriving(movable, in: destination), size = files.reduce(0) { $0 + ($1.sizeBytes ?? 0) }
+        let note = "These images will leave iCloud Drive, so they won’t be on your other devices anymore."
+        return files.isEmpty ? note : note + " \(AppModel.count(files.count, "image")) will arrive from iCloud during the move (\(size.formatted(.byteCount(style: .file))))."
     }
 
     private func add(_ token: LayoutToken) {

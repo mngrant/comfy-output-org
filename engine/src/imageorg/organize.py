@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import db, sidecar
+from . import db, indexer, sidecar
 from .common import EngineError, emit, is_dataless
 from .indexer import _within, sha256_file
 from .workflow import clean_model_name
@@ -20,6 +20,9 @@ from .workflow import clean_model_name
 TOKENS = ("subject", "model", "family", "date", "month", "source", "prompt", "lora", "grade", "verdict", "decision", "workflow")
 _libc = ctypes.CDLL(None, use_errno=True)
 RENAME_EXCL = 0x4
+AHEAD = 8  # iCloud downloads started before they are needed
+_PATIENCE = 180.0
+_PAUSE = 0.2
 
 
 def move_no_overwrite(src: str, dst: str) -> None:
@@ -45,6 +48,62 @@ def move_no_overwrite(src: str, dst: str) -> None:
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+# ---------- files that are only in iCloud ----------
+
+class _Stopped(Exception):
+    pass
+
+
+class _Stalled(OSError):
+    pass
+
+
+def _cloud_area(path: str) -> str | None:
+    """The iCloud folder a path belongs to. Moves inside one need no download."""
+    if m := re.match(r".*?/Library/Mobile Documents/[^/]+", path):
+        return m[0]
+    home = os.path.expanduser("~")
+    return next((d for d in (f"{home}/Desktop", f"{home}/Documents") if _within(path, d)), None)
+
+
+def _must_arrive(src: str, dst: str) -> bool:
+    """A placeholder moved out of iCloud would lose its contents, so those come first."""
+    area = _cloud_area(src)
+    return is_dataless(os.stat(src)) and (area is None or area != _cloud_area(dst))
+
+
+def _start_download(path: str) -> str | None:
+    """Ask iCloud for the contents. Returns what is wrong, if anything."""
+    from Foundation import NSURL, NSFileManager
+
+    ok, err = NSFileManager.defaultManager().startDownloadingUbiquitousItemAtURL_error_(NSURL.fileURLWithPath_(path), None)
+    return None if ok else str(err.localizedDescription()) if err else "iCloud did not accept the download"
+
+
+def _download_problem(path: str) -> str | None:
+    from Foundation import NSURL, NSURLUbiquitousItemDownloadingErrorKey
+
+    ok, value, _ = NSURL.fileURLWithPath_(path).getResourceValue_forKey_error_(None, NSURLUbiquitousItemDownloadingErrorKey, None)
+    return str(value.localizedDescription()) if ok and value else None
+
+
+def _bring_down(src: str, dst: str, stopped=lambda: False) -> None:
+    """Wait until everything in `src` is on this Mac, if the move needs that."""
+    if not _must_arrive(src, dst):
+        return
+    if problem := _start_download(src):
+        raise OSError(errno.EIO, f"iCloud could not download it: {problem}", src)
+    began = time.monotonic()
+    while is_dataless(os.stat(src)):
+        if stopped():
+            raise _Stopped
+        if problem := _download_problem(src):
+            raise OSError(errno.EIO, f"iCloud could not download it: {problem}", src)
+        if time.monotonic() - began > _PATIENCE:
+            raise _Stalled(errno.ETIMEDOUT, "iCloud stopped responding. Check your connection, then try again.", src)
+        time.sleep(_PAUSE)
 
 
 def trash_file(path: str) -> str:
@@ -162,6 +221,19 @@ def _set_path(conn, image_id: int, old: str, new: str, status: str = "present") 
     conn.execute("UPDATE image_sources SET resolved_path=? WHERE resolved_path=?", (new, old))
 
 
+def _add_root(conn, template: str | None, dest: str) -> None:
+    """Keep the moved images in the library. Fixed names at the start of the layout narrow it down, so choosing
+    Pictures with the layout "Work/{date}" adds Pictures/Work and not every picture on this Mac."""
+    folder = dest
+    for part in check_template(template) if template else []:
+        if "{" in part:
+            break
+        folder = os.path.join(folder, _safe(part))
+    roots = [r["path"] for r in conn.execute("SELECT path FROM roots")]
+    if not any(_within(folder, r) or _within(r, folder) for r in roots):
+        conn.execute("INSERT INTO roots(path, added_at) VALUES (?,?)", (folder, time.time()))
+
+
 def apply(conn, plan_file: str, stopped) -> dict | None:
     try:
         p = json.loads(Path(plan_file).read_text())
@@ -171,20 +243,59 @@ def apply(conn, plan_file: str, stopped) -> dict | None:
     emit("start", command="apply", total=len(moves))
     if not moves:
         return {"batch_id": None, "moved": 0, "failed": 0}
-    roots = [r["path"] for r in conn.execute("SELECT path FROM roots")]
-    if not any(_within(dest, r) or _within(r, dest) for r in roots):
-        conn.execute("INSERT INTO roots(path, added_at) VALUES (?,?)", (dest, time.time()))
     batch = conn.execute("INSERT INTO file_batches(kind,template,dest,created_at) VALUES ('organize',?,?,?)", (p.get("template"), dest, time.time())).lastrowid
-    moved = failed = 0
+    moved = failed = asked = 0
+    unread = []
+
+    def finish() -> None:
+        """Files that were only in iCloud can be read now, so fill in their workflow details."""
+        for iid, path in unread:
+            try:
+                rec = indexer._read(path, False)
+            except OSError:
+                continue
+            rec.pop("problem", None)
+            root = conn.execute("SELECT root_id FROM images WHERE id=?", (iid,)).fetchone()[0]
+            with db.transaction(conn):
+                indexer._store(conn, rec, root, iid)
+        if unread:
+            indexer.resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1", stopped)
+            indexer.regroup(conn)
+
     for n, m in enumerate(moves, 1):
         if stopped():
+            finish()
             emit("cancelled", done=n - 1)
             return None
+        asked = max(asked, n)
+        while asked < min(len(moves), n + AHEAD):
+            later = moves[asked]
+            asked += 1
+            try:
+                if _must_arrive(later["src"], later["dst"]):
+                    _start_download(later["src"])
+            except OSError:
+                pass  # reported when its turn comes
         row = conn.execute("SELECT path FROM images WHERE id=?", (m["image_id"],)).fetchone()
         src, dst = m["src"], m["dst"]
         if not row or row["path"] != src or not _within(os.path.normpath(dst), dest):
             failed += 1
             emit("warning", message="Skipped: this image changed after the preview", path=src)
+            continue
+
+        try:
+            _bring_down(src, dst, stopped)
+        except _Stopped:
+            finish()
+            emit("cancelled", done=n - 1)
+            return None
+        except _Stalled as e:
+            failed += len(moves) - n + 1
+            emit("warning", message=e.strerror, path=src)
+            break
+        except OSError as e:
+            failed += 1
+            emit("warning", message=f"Could not move this image: {e.strerror}", path=src)
             continue
 
         def go(s=src, d=dst):
@@ -199,9 +310,20 @@ def apply(conn, plan_file: str, stopped) -> dict | None:
         else:
             moved += 1
             for s, d in _companions(src, dst):
+                try:
+                    _bring_down(s, d, stopped)
+                except (_Stopped, OSError):
+                    emit("warning", message="This file is still in iCloud, so it was left where it was", path=s)
+                    continue
                 _run_op(conn, batch, None, s, d, lambda s=s, d=d: go(s, d))
+            if moved == 1:
+                _add_root(conn, p.get("template"), dest)
             _set_path(conn, m["image_id"], src, final)
+            known = conn.execute("SELECT status, sha256 FROM images WHERE id=?", (m["image_id"],)).fetchone()
+            if known["status"] == "present" and not known["sha256"]:
+                unread.append((m["image_id"], final))
         emit("progress", done=n, total=len(moves), path=dst, image_id=m["image_id"])
+    finish()
     return {"batch_id": batch, "moved": moved, "failed": failed}
 
 
@@ -245,6 +367,7 @@ def undo(conn, batch_id: int | None) -> dict:
             conn.execute("UPDATE file_ops SET state='undone' WHERE id=?", (op["id"],))  # never happened
             continue
         try:
+            _bring_down(dst, src)
             os.makedirs(os.path.dirname(src), exist_ok=True)
             move_no_overwrite(dst, src)
         except OSError as e:

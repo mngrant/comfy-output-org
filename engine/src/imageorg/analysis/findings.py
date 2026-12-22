@@ -78,6 +78,8 @@ _MISSING_DIGIT = re.compile(
     r"|\b(?:fingers?|thumbs?|digits?|pinky)\b[^.]*\b(?:missing|absent)\b"
     r"|\bonly (?:one|two|three|four|[1-4]) (?:visible )?(?:fingers?|digits?)\b", re.I)
 _EITHER_OR = re.compile(r"\bmissing or (?:fused|merged|malformed|deformed) ", re.I)
+_COUNTS_DIGITS = re.compile(
+    r"\b(?:six|seven|eight|nine|ten|[6-9]|10|extra|additional|too many|sixth)\b|float|detach|sever|stray|disconnect", re.I)
 _OTHER_DEFECT = re.compile(
     r"fus|melt|merg|split|extra|deform|malform|distort|stump|sever|bent|twist|float|detach|joint|webbed|blend", re.I)
 
@@ -116,9 +118,10 @@ def shows_hand(answer: dict) -> bool:
 
 
 def ruled_out(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]], hands: Iterable[Box]) -> list[Issue]:
-    """Missing fingers reported from the wide view, where hands are small, that a clean close-up of the hand didn't confirm.
+    """Hand complaints from the wide view, where hands are small, that a clean close-up of the hand didn't confirm.
 
-    `hands` are the close-ups that clearly show a hand. Any other complaint stands, with less confidence."""
+    `hands` are the close-ups that clearly show a hand. Extra or loose fingers stand with less confidence, because a model
+    that expects five fingers can miss the sixth. So do complaints about more than the hand, except a missing finger."""
     clean = [frame for kind, frame, found in crops if kind == "hand" and frame in set(hands)
              and not any(f["category"] in _BODY for f in found)]
 
@@ -126,7 +129,10 @@ def ruled_out(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]], hand
         text = _EITHER_OR.sub("missing ", issue["description"])
         return bool(_MISSING_DIGIT.search(text) and not _OTHER_DEFECT.search(text))
 
-    return [i for i in full if i["category"] in _BODY and (box := box_of(i)) and missing_digit(i)
+    def only_hand(issue: Issue) -> bool:
+        return issue["category"] == "hands" and not _COUNTS_DIGITS.search(issue["description"])
+
+    return [i for i in full if i["category"] in _BODY and (box := box_of(i)) and (only_hand(i) or missing_digit(i))
             and any(covered(box, frame) > 0.6 for frame in clean)]
 
 

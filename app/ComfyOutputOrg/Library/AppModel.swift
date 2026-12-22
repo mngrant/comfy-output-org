@@ -895,8 +895,8 @@ final class AppModel {
     }
 
     /// Says why these files don't fit, keeping 5 GB spare.
-    private func spaceProblem(for files: [ImageItem]) -> String? {
-        guard let folder = files.first?.folder,
+    private func spaceProblem(for files: [ImageItem], in destination: String? = nil) -> String? {
+        guard let first = files.first, case let folder = destination ?? first.folder,
               let free = try? URL(fileURLWithPath: folder).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                   .volumeAvailableCapacityForImportantUsage else { return nil }
         let needed = files.reduce(0) { $0 + ($1.sizeBytes ?? 0) }
@@ -1212,8 +1212,13 @@ final class AppModel {
 
     // MARK: Organizing, Trash and undo
 
-    /// Only files that are on this Mac. Moving iCloud-only files could download them.
-    func movable(_ ids: [Int64]) -> [Int64] { ids.filter { item($0)?.status == .present } }
+    /// Everything but missing files. The engine downloads iCloud-only files as it moves them out of iCloud.
+    func movable(_ ids: [Int64]) -> [Int64] { ids.filter { [.present, .cloudOnly].contains(item($0)?.status) } }
+
+    /// Images whose contents have to come from iCloud, because they are moving out of it.
+    func arriving(_ ids: [Int64], in destination: String) -> [ImageItem] {
+        ICloud.contains(destination + "/") ? [] : cloudOnly(ids).compactMap(item)
+    }
 
     func makePlan(template: String, destination: String, ids: [Int64]) async -> Result<OrganizePlan, PlanFailure> {
         let planFile = Self.planFile
@@ -1237,6 +1242,14 @@ final class AppModel {
     static let planFile = URL.temporaryDirectory.appending(path: "imageorg-plan-\(ProcessInfo.processInfo.processIdentifier).json")
 
     func applyPlan() async {
+        if let plan = try? OrganizePlan.load(Self.planFile) {
+            let files = arriving(plan.moves.map(\.imageID), in: plan.dest)
+            if let problem = spaceProblem(for: files, in: plan.dest) {
+                alert = AlertMessage(title: "Not enough space", text: problem)
+                return
+            }
+            await CloudPreviews.shared.willDownload(files.map(\.path))
+        }
         await perform("Moving images", ["apply", "--plan", Self.planFile.path], failure: "The images couldn’t be moved") { result in
             Self.fileNotice(result, moved: "moved", verb: "Moved")
         }

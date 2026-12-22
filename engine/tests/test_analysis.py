@@ -329,7 +329,7 @@ def test_clean_close_up_lowers_confidence_of_the_wide_view():
     assert findings.reconcile([full], [("face", frame, [])])[0]["confidence"] == 0.9
 
 
-def test_clean_close_up_rules_out_a_missing_finger():
+def test_clean_close_up_rules_out_what_the_wide_view_saw_in_a_hand():
     frame = (0.05, 0.05, 0.3, 0.3)
 
     def dropped(text, found=(), hands=(frame,), box=(0.1, 0.1, 0.1, 0.1)):
@@ -338,7 +338,9 @@ def test_clean_close_up_rules_out_a_missing_finger():
 
     missing = "Left hand: missing or fused finger, only 4 digits."
     assert dropped(missing) and dropped("Right hand: missing or malformed finger.")
-    assert not dropped("Thumb and pinky are fused.") and not dropped("The hand has six fingers.")
+    assert dropped("Thumb and pinky are fused.")
+    for real in ("The hand has six fingers.", "An extra thumb.", "A fingertip floats beside the hand."):
+        assert not dropped(real)
     assert not dropped(missing, hands=()) and not dropped(missing, box=(0.6, 0.6, 0.1, 0.1)) and not dropped(missing, box=None)
     assert not dropped(missing, [findings.make_issue("anatomy", 4, 0.9, "A finger bends backward.", "vlm:hand", frame)])
     assert findings.shows_hand({"hands": [{"fingers_visible": 4}]})

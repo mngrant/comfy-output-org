@@ -41,7 +41,7 @@ Every line has `event`:
 | `index PATH… [--source-dir D]… [--include-cloud]` | `added, updated, unchanged, moved, missing, cloud_only` |
 | `analyze (--all \| --ids-file F) [--force] [--model M] [--quick] [--limit N] [--follow]` | `analyzed, failed, skipped, seconds`. Without `--force`, skips images already analyzed. `--quick` = full image only, no crops. `--follow` = read the ids file again after each image, so the app can add, reorder and remove while it runs (replace the file atomically) |
 | `plan --template T --dest DIR (--all \| --ids-file F) --out PLAN.json` | `moves, unchanged, conflicts, plan` |
-| `apply --plan PLAN.json` | `batch_id, moved, failed` |
+| `apply --plan PLAN.json` | `batch_id, moved, failed`. Files only in iCloud are downloaded first when they move out of it, then their workflows are read |
 | `trash --ids-file F` | `batch_id, trashed, failed` |
 | `undo [--batch ID]` (default: latest not undone) | `batch_id, restored, failed` |
 | `sidecars [--all \| --ids-file F]` | `written` |

@@ -471,6 +471,19 @@ struct AppModelTests {
         #expect(model.notice?.undoBatch == nil)
     }
 
+    @Test func iCloudImagesCanBeOrganized() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) { db in
+            try db.addImage(1)
+            try db.addImage(2, status: "cloud_only")
+            try db.addImage(3, status: "missing")
+        }
+        #expect(model.movable([1, 2, 3]) == [1, 2])
+        #expect(model.arriving([1, 2], in: "/Users/a/Pictures").map(\.id) == [2])
+        #expect(model.arriving([1, 2], in: "/Users/a/Library/Mobile Documents/com~apple~CloudDocs").isEmpty)
+    }
+
     @Test func planIsReadBackAndErrorsAreShown() async throws {
         let library = try TestLibrary()
         defer { library.remove() }
