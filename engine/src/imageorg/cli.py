@@ -35,9 +35,13 @@ def save_analysis(conn, image_id: int, result: dict) -> None:
     with db.transaction(conn):
         conn.execute("DELETE FROM issues WHERE image_id=?", (image_id,))
         conn.execute(f"INSERT OR REPLACE INTO analyses(image_id,{','.join(cols)}) VALUES (?{',?' * len(cols)})", (image_id, *(a[c] for c in cols)))
-        for x in result["issues"]:
-            conn.execute("INSERT INTO issues(image_id,category,severity,confidence,description,detector,x,y,w,h) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                         (image_id, *(x.get(k) for k in ("category", "severity", "confidence", "description", "detector", "x", "y", "w", "h"))))
+        _insert_issues(conn, image_id, result["issues"])
+
+
+def _insert_issues(conn, image_id: int, issues: list[dict]) -> None:
+    for x in issues:
+        conn.execute("INSERT INTO issues(image_id,category,severity,confidence,description,detector,x,y,w,h) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     (image_id, *(x.get(k) for k in ("category", "severity", "confidence", "description", "detector", "x", "y", "w", "h"))))
 
 
 def _live(image_id: int, path: str):
@@ -115,6 +119,47 @@ def cmd_remove_folder(conn, a) -> dict:
     if not n:
         raise EngineError(f"This folder is not in the library: {a.path}")
     return {"removed": path, "images": images}
+
+
+RULES = 3  # raise this when the same model answers should give different issues
+
+
+def apply_rules(conn) -> int:
+    """Work out the issues of earlier analyses again from the model's saved answers, once per change of the rules."""
+    from .analysis import findings, prompts
+    from .workflow import wants_likeness
+
+    if int(db.settings(conn).get("grading_rules") or 0) >= RULES:
+        return 0
+    changed = []
+    with db.transaction(conn):
+        for r in conn.execute("SELECT image_id, raw_json FROM analyses WHERE grade IS NOT NULL AND raw_json IS NOT NULL").fetchall():
+            try:
+                raw = json.loads(r["raw_json"])
+                issues, _ = findings.combine(raw["full"], raw["crops"], prompts.CATEGORIES)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue  # saved by an older version in another form
+            before = conn.execute("SELECT category, severity, confidence, description FROM issues WHERE image_id=? AND detector LIKE 'vlm:%'", (r["image_id"],)).fetchall()
+            if sorted(tuple(x) for x in before) == sorted((x["category"], x["severity"], x["confidence"], x["description"]) for x in issues):
+                continue
+            conn.execute("DELETE FROM issues WHERE image_id=? AND detector LIKE 'vlm:%'", (r["image_id"],))
+            _insert_issues(conn, r["image_id"], issues)
+            changed.append(r["image_id"])
+        for r in conn.execute("""SELECT i.id, i.positive_prompt, COUNT(*) AS n FROM images i JOIN image_sources s ON s.image_id=i.id
+                                 WHERE i.has_likeness_transfer=0 GROUP BY i.id""").fetchall():
+            if wants_likeness(r["positive_prompt"], r["n"]):
+                conn.execute("UPDATE images SET has_likeness_transfer=1, likeness_method='Requested in the prompt' WHERE id=?", (r["id"],))
+                conn.execute("""UPDATE analyses SET likeness_reason='The prompt asks to keep the face, but it has not been compared yet. Once the source image is found, choose Analyze Again'
+                                WHERE image_id=? AND likeness_verdict='not_graded'""", (r["id"],))
+        conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('grading_rules', ?)", (str(RULES),))
+    cmd_regrade(conn, None)
+    location = db.settings(conn)["sidecar_location"]
+    for r in conn.execute("SELECT image_id FROM analyses WHERE grade IS NOT NULL").fetchall():
+        try:
+            sidecar.write(conn, r["image_id"], location)
+        except OSError as e:
+            emit("warning", message=f"Could not update the sidecar file: {e.strerror}")
+    return len(changed)
 
 
 def cmd_regrade(conn, a) -> dict:
@@ -218,7 +263,10 @@ def run(a) -> dict | None:
                 checks = analysis.doctor_checks(db.settings(conn))
                 return {"checks": checks, "ok": all(c["ok"] for c in checks)}
             case "index":
-                return indexer.index(conn, a.paths, a.source_dir, a.include_cloud, stopped)
+                result = indexer.index(conn, a.paths, a.source_dir, a.include_cloud, stopped)
+                if result is not None:
+                    result["regraded"] = apply_rules(conn)
+                return result
             case "analyze":
                 return cmd_analyze(conn, a)
             case "plan":

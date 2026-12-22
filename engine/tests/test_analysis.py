@@ -339,8 +339,7 @@ def test_clean_close_up_rules_out_what_the_wide_view_saw_in_a_hand():
     missing = "Left hand: missing or fused finger, only 4 digits."
     assert dropped(missing) and dropped("Right hand: missing or malformed finger.")
     assert dropped("Thumb and pinky are fused.")
-    for real in ("The hand has six fingers.", "An extra thumb.", "A fingertip floats beside the hand."):
-        assert not dropped(real)
+    assert dropped("An extra thumb.")  # the close-up counted the fingers
     assert not dropped(missing, hands=()) and not dropped(missing, box=(0.6, 0.6, 0.1, 0.1)) and not dropped(missing, box=None)
     assert not dropped(missing, [findings.make_issue("anatomy", 4, 0.9, "A finger bends backward.", "vlm:hand", frame)])
     assert findings.shows_hand({"hands": [{"fingers_visible": 4}]})
@@ -355,17 +354,29 @@ def test_counted_but_unreported_extra_finger():
 
 
 def test_hidden_finger_is_not_a_missing_one():
-    def kept(text, *hands):
-        found = [findings.make_issue("anatomy", 4, 0.9, text, "vlm:hand", (0, 0, 1, 1))]
-        return findings.drop_hidden_digits({"hands": [{"fingers_visible": n, "partly_hidden": p} for n, p in hands]}, found) == found
+    def result(text, *hands):
+        found = [findings.make_issue("anatomy", 5, 0.9, text, "vlm:hand", (0, 0, 1, 1))]
+        keys = ("fingers_visible", "partly_hidden", "missing_in_plain_view")
+        kept, dropped = findings.drop_hidden_digits({"hands": [dict(zip(keys, h)) for h in hands]}, found)
+        assert len(kept) + len(dropped) == 1
+        return kept[0]["severity"] if kept else None
 
-    for text in ("This hand lacks a pinky.", "The thumb is missing.",
-                 "The hand shows only four fingers."):
-        assert not kept(text, (4, True)) and kept(text, (4, False)) and kept(text, (4, True), (4, False))
-        assert kept(text, (5, True)) and kept(text)
+    for text in ("This hand lacks a pinky.", "The thumb is missing.", "The hand shows only four fingers."):
+        assert result(text, (4, False, 1)) == result(text, (5, False, 0), (4, False, 1)) == 4   # in plain view: worth a look
+        for hidden in ((4, False, 0), (4, True, 1), (3, True, 0), (4, False), (4, True)):        # the last two are older answers
+            assert result(text, hidden) is None
+        assert result(text, (2, False)) == 4 and result(text) is None
     for text in ("Two fingers are fused and a thumb is missing.", "The arm ends in a stump, without fingers.", "A finger bends backward."):
-        assert kept(text, (4, True))
-    assert findings.drop_hidden_digits({"hands": "x"}, []) == []
+        assert result(text, (4, True, 0)) == 5
+    assert findings.drop_hidden_digits({"hands": "x"}, []) == ([], [])
+
+
+def test_wide_view_alone_only_hints_at_a_missing_finger():
+    from imageorg.analysis import prompts
+
+    full = {"issues": [issue("hands", 5, description="The hand is missing a finger."), issue("limbs", 4, description="A third arm.")]}
+    issues, dropped = findings.combine(full, [], prompts.CATEGORIES)
+    assert sorted(i["severity"] for i in issues) == [2, 4] and not dropped
 
 
 def test_loose_fingertip_is_reported_even_if_the_model_forgets():

@@ -426,6 +426,22 @@ def test_remove_folder_leaves_files(conn, tmp_path, events):
     assert cli.main(["--db", d, "remove-folder", str(tmp_path / "out")]) == 1
 
 
+def test_new_rules_reach_earlier_grades_once(conn, tmp_path):
+    make_png(tmp_path / "out/a.png", swap_graph())
+    scan(conn, tmp_path / "out")
+    iid = images_all(conn)[0]["id"]
+    thumb = {"category": "hands", "severity": 5, "confidence": 1.0, "description": "No thumb: the thumb is missing.", "box": None}
+    raw = {"full": {"issues": []}, "crops": [{"kind": "hand", "box": [0, 0, 1, 1], "answer": {"hands": [{"fingers_visible": 4, "partly_hidden": False}], "issues": [thumb]}}]}
+    cli.save_analysis(conn, iid, {"analysis": {"model": "m", "grade": 18, "letter": "F", "verdict": "fail", "raw_json": json.dumps(raw)},
+                                  "issues": [{**thumb, "detector": "vlm:hand"}, {"category": "blur", "severity": 1, "confidence": 0.6, "description": "Soft.", "detector": "vision"}]})
+    conn.execute("UPDATE images SET has_likeness_transfer=0, positive_prompt='Keep her face identical, on a red bicycle'")
+    assert cli.apply_rules(conn) == 1 and cli.apply_rules(conn) == 0
+    a = conn.execute("SELECT * FROM analyses").fetchone()
+    assert a["verdict"] == "pass" and "not been compared" in a["likeness_reason"]
+    assert [r[0] for r in conn.execute("SELECT description FROM issues")] == ["Soft."]
+    assert images_all(conn)[0]["has_likeness_transfer"] == 1
+
+
 def test_regrade_applies_new_marks(conn, tmp_path, events):
     make_png(tmp_path / "out/a.png")
     d = str(tmp_path / "g.sqlite")

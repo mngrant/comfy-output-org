@@ -76,7 +76,7 @@ def _listener(tell: Tell | None, categories: tuple[str, ...], detector: str, fra
             args = (frame,) if frame else ()
             for issue in findings.drop_hidden_digits(
                 {"hands": hands}, findings.parse_issues({"issues": [piece]}, categories, detector, *args)
-            ):
+            )[0]:
                 tell(kind="found", issue=issue)
 
     return heard
@@ -110,28 +110,21 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         model, prompts.SYSTEM, prompts.full(prompt, image["is_composite"]), jpeg(fit(im, _FULL_SIDE)), prompts.FULL_SCHEMA,
         _listener(tell, prompts.FULL_CATEGORIES, "vlm:full"),
     )
-    full = findings.parse_issues(answer, prompts.FULL_CATEGORIES, "vlm:full")
     subject = " ".join(str(answer.get("subject") or "").split())[:60] or None
     raw = {
         "subject": subject, "quick": bool(quick), "full": answer, "crops": [], "vision": seen.as_dict(), "likeness": None,
     }
 
-    crops, hands = [], []
     for step, (kind, frame) in enumerate(frames, 2):
         say(kind="look", step=step)
         record = {"kind": kind, "box": [round(v, 5) for v in frame]}
         raw["crops"].append(record)
         try:
-            found = _inspect_crop(model, prompt, im, kind, frame, record, tell)
+            _inspect_crop(model, prompt, im, kind, frame, record, tell)
         except ollama.BadReply as e:
             record["error"] = str(e)  # the full-image pass still stands
             say(kind="note", text="No usable answer, so this close-up doesn’t count.")
-        else:
-            crops.append((kind, frame, found))
-            if kind == "hand" and findings.shows_hand(record["answer"]):
-                hands.append(frame)
-    dropped = findings.ruled_out(full, crops, hands)
-    issues = findings.reconcile([i for i in full if i not in dropped], crops)
+    issues, dropped = findings.combine(answer, raw["crops"], prompts.CATEGORIES)
 
     if analysis["sharpness"] is not None and analysis["sharpness"] < _BLURRY and not any(
         i["category"] == "blur" for i in issues
@@ -165,12 +158,7 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
         text, schema, categories = prompts.hand(prompt, factor), prompts.HAND_SCHEMA, prompts.HAND_CATEGORIES
     answer = ollama.ask(model, prompts.SYSTEM, text, jpeg(part), schema, _listener(tell, categories, f"vlm:{kind}", frame))
     record["answer"] = answer
-    found = findings.parse_issues(answer, categories, f"vlm:{kind}", frame)
-    if kind == "hand":
-        found = findings.drop_hidden_digits(answer, found)
-        if extra := findings.finger_count_issue(answer, found, frame):
-            found.append(extra)
-    return found
+    return findings.close_up_issues(kind, answer, categories, frame)[0]
 
 
 def choose_crops(seen: vision.Detections, im: Image.Image) -> list[tuple[str, Box]]:

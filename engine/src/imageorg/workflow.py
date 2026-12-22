@@ -425,6 +425,16 @@ def _num(v: Any) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and -1e15 < v < 1e15 else None
 
 
+_KEEP = r"(?:keep|retain|preserv|maintain|match|same|exact|identical|unchanged|without (?:altering|changing)|(?:do not|don['’]t) (?:alter|change))\w*"
+_FACE = r"(?:faces?|facial (?:features|identity|likeness)|likeness|identity)"
+KEEPS_FACE = re.compile(rf"\b{_KEEP}\b[^.;\n]{{0,40}}\b{_FACE}\b|\b{_FACE}\b[^.;\n]{{0,30}}\b{_KEEP}\b", re.I)
+
+
+def wants_likeness(prompt: str | None, sources: int) -> bool:
+    """The prompt asks to keep the face of a source photo, though nothing in the workflow is labeled as one."""
+    return bool(sources and prompt and KEEPS_FACE.search(prompt))
+
+
 def _role(title: str, filename: str) -> str:
     for text in (title, Path(_base(filename)).stem):
         t = re.sub(r"[_\-.]+", " ", text).lower()
@@ -548,5 +558,7 @@ def parse(prompt: dict | None, filename: str) -> dict[str, Any]:
         out["has_likeness_transfer"], out["likeness_method"] = 1, strip_ext(lora["name"]) if lora else node
     elif any(s["role"] == "face" for s in out["sources"]):
         out["has_likeness_transfer"], out["likeness_method"] = 1, "Face reference image"
+    elif wants_likeness(out["positive_prompt"], len(out["sources"])):
+        out["has_likeness_transfer"], out["likeness_method"] = 1, "Requested in the prompt"
     out["models"] = [{k: m[k] for k in ("kind", "name", "strength")} for m in models]
     return _clean(out)

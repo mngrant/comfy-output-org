@@ -10,6 +10,7 @@ FULL_CATEGORIES = (
 )
 FACE_CATEGORIES = ("face", "eyes", "teeth", "skin", "seam", "lighting", "blur", "other")
 HAND_CATEGORIES = ("hands", "limbs", "anatomy", "skin", "blur", "other")
+CATEGORIES = {"full": FULL_CATEGORIES, "face": FACE_CATEGORIES, "hand": HAND_CATEGORIES}
 
 SYSTEM = """You are a strict but fair quality inspector for AI-generated images. You look for \
 mistakes that image generators make and that a careful art director would reject or send back.
@@ -39,7 +40,7 @@ Count each limb once by following it back to its own body.
 Then check for:
 - Limbs: extra, missing, duplicated, detached or fused arms and legs; a limb that belongs to nobody; \
 joints that bend the wrong way; impossible lengths or twisted torsos.
-- Hands: count the fingers of each clear hand, thumb included. Extra, missing, fused, melted or boneless fingers; \
+- Hands: count the fingers of each clear hand, thumb included. Extra, fused, melted or boneless fingers; \
 hands merged into objects; two left hands on one person.
 - Faces: warped or melted features, eyes at different heights or sizes, eyes pointing in different directions, \
 mismatched irises, broken teeth, waxy or plastic skin in an image meant to look like a photo.
@@ -72,11 +73,16 @@ thumb included, in `fingers_visible`. Set `partly_hidden` when any part is cover
 In `stray_fingertips`, count fingers or fingertips near this hand that do not join it: follow each one back to its knuckle, \
 and look on the far side of anything the hand is holding. A finger that passes behind an object and lines up with its own \
 knuckle is not stray. Usually this is 0. \
+In `missing_in_plain_view`, count only digits that are truly gone: you can clearly see the place on the hand where the digit \
+should attach, nothing covers it, and there is only a gap or a stump. If the palm, the back of the hand, another finger, hair, \
+clothing or an object could be hiding it, or you cannot see where it would attach, it is hidden and does not count. \
+A thumb that cannot be seen from the back or side of a hand is hidden. Usually this is 0. \
 Fingers of two different hands must be counted separately.
-Then check: more than five fingers; fewer than five when nothing hides them; a finger or fingertip that floats free of the hand; fused, split, melted or boneless fingers; \
+Then check: more than five fingers; a finger counted in `missing_in_plain_view`; a finger or fingertip that floats free of the hand; fused, split, melted or boneless fingers; \
 fingers of impossible length; joints that bend the wrong way; a thumb on the wrong side; a hand merged into an object, \
 clothing or another hand; a wrist that does not connect to its arm; an arm that ends without a hand when nothing hides it.
-A thumb tucked under or behind the palm is hidden, not missing: with `partly_hidden` set, never report a missing finger or thumb. \
+Seeing only three or four digits is normal, because a thumb or finger is often tucked under or behind the hand. \
+That is hidden, not missing: set `partly_hidden` and do not report it. \
 A fist, a hand in a pocket, fingers hidden behind an object and edges cut off by the crop are not defects. \
 If there is no hand and nothing is wrong, return empty lists."""
 
@@ -149,7 +155,7 @@ HAND_SCHEMA = _object(
     hands={
         "type": "array",
         "maxItems": 4,
-        "items": _object(fingers_visible=_COUNT, partly_hidden={"type": "boolean"}, stray_fingertips=_COUNT),
+        "items": _object(fingers_visible=_COUNT, partly_hidden={"type": "boolean"}, stray_fingertips=_COUNT, missing_in_plain_view=_COUNT),
     },
     issues=_issues(HAND_CATEGORIES),
 )

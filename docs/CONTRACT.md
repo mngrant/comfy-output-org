@@ -38,7 +38,7 @@ Every line has `event`:
 | `doctor` | `checks`: `[{"name","ok","detail","fix"}]`, `ok` |
 | `setup` | downloads and checksum-verifies face models; `models_dir` |
 | `probe-cloud [PATH]` | `partial_read_works, workflow_in_first_part, seconds, before, after` (may download one image) |
-| `index PATH… [--source-dir D]… [--include-cloud]` | `added, updated, unchanged, moved, missing, cloud_only` |
+| `index PATH… [--source-dir D]… [--include-cloud]` | `added, updated, unchanged, moved, missing, cloud_only, regraded` (`regraded`: earlier grades changed by new rules, worked out from the saved model answers) |
 | `analyze (--all \| --ids-file F) [--force] [--model M] [--quick] [--limit N] [--follow]` | `analyzed, failed, skipped, seconds`. Without `--force`, skips images already analyzed. `--quick` = full image only, no crops. `--follow` = read the ids file again after each image, so the app can add, reorder and remove while it runs (replace the file atomically) |
 | `plan --template T --dest DIR (--all \| --ids-file F) --out PLAN.json` | `moves, unchanged, conflicts, plan` |
 | `apply --plan PLAN.json` | `batch_id, moved, failed`. Files only in iCloud are downloaded first when they move out of it, then their workflows are read |

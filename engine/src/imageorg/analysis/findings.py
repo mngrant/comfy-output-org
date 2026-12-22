@@ -78,21 +78,33 @@ _MISSING_DIGIT = re.compile(
     r"|\b(?:fingers?|thumbs?|digits?|pinky)\b[^.]*\b(?:missing|absent)\b"
     r"|\bonly (?:one|two|three|four|[1-4]) (?:visible )?(?:fingers?|digits?)\b", re.I)
 _EITHER_OR = re.compile(r"\bmissing or (?:fused|merged|malformed|deformed) ", re.I)
-_COUNTS_DIGITS = re.compile(
-    r"\b(?:six|seven|eight|nine|ten|[6-9]|10|extra|additional|too many|sixth)\b|float|detach|sever|stray|disconnect", re.I)
 _OTHER_DEFECT = re.compile(
     r"fus|melt|merg|split|extra|deform|malform|distort|stump|sever|bent|twist|float|detach|joint|webbed|blend", re.I)
 
 
-def drop_hidden_digits(answer: dict, found: list[Issue]) -> list[Issue]:
-    """The model sometimes says a hand is partly hidden and then reports the hidden finger as missing."""
+def missing_digit(issue: Issue) -> bool:
+    text = _EITHER_OR.sub("missing ", issue["description"])
+    return issue["category"] in _BODY and bool(_MISSING_DIGIT.search(text)) and not _OTHER_DEFECT.search(text)
+
+
+def drop_hidden_digits(answer: dict, found: list[Issue]) -> tuple[list[Issue], list[Issue]]:
+    """(kept, dropped). A finger behind the palm is hidden, not missing, but the model often calls it missing with full
+    confidence. The claim counts only when the model also says that the place where it should attach is in plain view.
+    Even then it asks for a look instead of failing the image."""
     hands = answer.get("hands")
     hands = [h for h in hands if isinstance(h, dict)] if isinstance(hands, list) else []
-    short = [h for h in hands if (n := _finite(h.get("fingers_visible"))) is not None and n < 5]
-    if not short or not all(h.get("partly_hidden") is True for h in short):
-        return found
-    return [i for i in found if i["category"] not in _BODY or not _MISSING_DIGIT.search(i["description"])
-            or _OTHER_DEFECT.search(i["description"])]
+
+    def gone(h: dict) -> bool:
+        if h.get("partly_hidden") is True:
+            return False
+        if "missing_in_plain_view" in h:
+            return (_finite(h["missing_in_plain_view"]) or 0) >= 1
+        n = _finite(h.get("fingers_visible"))  # saved before the model was asked; one or two unseen is an ordinary pose
+        return n is not None and 0 < n <= 2
+
+    if any(gone(h) for h in hands):
+        return [{**i, "severity": min(i["severity"], 4)} if missing_digit(i) else i for i in found], []
+    return [i for i in found if not missing_digit(i)], [i for i in found if missing_digit(i)]
 
 
 def finger_count_issue(answer: dict, found: list[Issue], frame: Box) -> Issue | None:
@@ -120,20 +132,39 @@ def shows_hand(answer: dict) -> bool:
 def ruled_out(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]], hands: Iterable[Box]) -> list[Issue]:
     """Hand complaints from the wide view, where hands are small, that a clean close-up of the hand didn't confirm.
 
-    `hands` are the close-ups that clearly show a hand. Extra or loose fingers stand with less confidence, because a model
-    that expects five fingers can miss the sixth. So do complaints about more than the hand, except a missing finger."""
+    `hands` are the close-ups that clearly show a hand. Each of those counted the fingers and looked for loose ones."""
     clean = [frame for kind, frame, found in crops if kind == "hand" and frame in set(hands)
              and not any(f["category"] in _BODY for f in found)]
+    return [i for i in full if (i["category"] == "hands" or missing_digit(i)) and (box := box_of(i)) and any(covered(box, frame) > 0.6 for frame in clean)]
 
-    def missing_digit(issue: Issue) -> bool:
-        text = _EITHER_OR.sub("missing ", issue["description"])
-        return bool(_MISSING_DIGIT.search(text) and not _OTHER_DEFECT.search(text))
 
-    def only_hand(issue: Issue) -> bool:
-        return issue["category"] == "hands" and not _COUNTS_DIGITS.search(issue["description"])
+def close_up_issues(kind: str, answer: dict, categories: tuple[str, ...], frame: Box) -> tuple[list[Issue], list[Issue]]:
+    """(found, dropped) for one close-up."""
+    found, dropped = parse_issues(answer, categories, f"vlm:{kind}", frame), []
+    if kind == "hand":
+        found, dropped = drop_hidden_digits(answer, found)
+        if extra := finger_count_issue(answer, found, frame):
+            found.append(extra)
+    return found, dropped
 
-    return [i for i in full if i["category"] in _BODY and (box := box_of(i)) and (only_hand(i) or missing_digit(i))
-            and any(covered(box, frame) > 0.6 for frame in clean)]
+
+def combine(full_answer: dict, records: list[dict], categories: dict[str, tuple[str, ...]]) -> tuple[list[Issue], list[Issue]]:
+    """(issues, dropped) from everything the model said about one image."""
+    # The wide view is too small to tell a missing finger from a hidden one, so it is only a hint.
+    full = [{**i, "severity": min(i["severity"], 2), "confidence": min(i["confidence"], 0.5)} if missing_digit(i) else i
+            for i in parse_issues(full_answer, categories["full"], "vlm:full")]
+    crops, hands, dropped = [], [], []
+    for r in records:
+        if not isinstance(r.get("answer"), dict):
+            continue
+        frame = tuple(r["box"])
+        found, away = close_up_issues(r["kind"], r["answer"], categories[r["kind"]], frame)
+        dropped += away
+        crops.append((r["kind"], frame, found))
+        if r["kind"] == "hand" and shows_hand(r["answer"]):
+            hands.append(frame)
+    overruled = ruled_out(full, crops, hands)
+    return reconcile([i for i in full if i not in overruled], crops), dropped + overruled
 
 
 def reconcile(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]]) -> list[Issue]:

@@ -270,3 +270,10 @@ def test_hostile_shapes_end_in_time(graph):
 
 def test_oversized_metadata_in_other_formats_is_ignored():
     assert workflow._loads('{"a": "' + "x" * workflow.MAX_TEXT + '"}') is None
+
+
+def test_prompt_that_asks_to_keep_a_face():
+    for text in ("Put the man on a boat, keep his face the same.", "A chef. Do not change the facial features.", "The face stays identical to the photo"):
+        assert workflow.wants_likeness(text, 1) and not workflow.wants_likeness(text, 0)
+    for text in ("A clock face on a tower", "Keep the bicycle red. A smiling face.", "", None):
+        assert not workflow.wants_likeness(text, 1)
