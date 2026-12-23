@@ -111,6 +111,7 @@ final class Scene {
 @MainActor private func crash(_ model: AppModel) async throws {
     model.vault.lock = nil
     model.database = nil
+    model.libraryHold?.close()  // macOS does this when a program ends
     while true { try? await Task.sleep(for: .seconds(1000)) }
 }
 

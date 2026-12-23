@@ -157,6 +157,8 @@ final class AppModel {
     var location: LibraryLocation
     let vault: LibraryVault
     @ObservationIgnored var clipboard = SecretClipboard()
+    /// Keeps everything else from saving to the library while it is copied and replaced.
+    @ObservationIgnored var libraryHold: SQLiteConnection?
     /// What the last move of the library did.
     var librarySummary: LibrarySummary?
     @ObservationIgnored var libraryWatch: Task<Void, Never>?

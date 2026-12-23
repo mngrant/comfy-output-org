@@ -318,11 +318,12 @@ struct VaultOpeningTests {
     enum Lie: CaseIterable { case oneToolMakesPlain, bothMakePlain, plainCalledEncrypted, noAnswer, unknownAnswer, failedAnswer }
 
     /// Real tools, except that some leave encryption out or answer wrongly, while reporting success.
-    static func lying(_ lie: Lie) -> DiskImageTool {
+    static func lying(_ lie: Lie, sees: @escaping @Sendable ([String]) -> Void = { _ in }) -> DiskImageTool {
         var tool = DiskImageTool()
         let first = tool.prefersOlderTool ? "/usr/bin/hdiutil" : "/usr/sbin/diskutil"
         tool.tool = { path, arguments, input in
             typealias Output = DiskImageTool.Output
+            sees(arguments)
             if arguments.first == "isencrypted" {
                 switch lie {
                 case .plainCalledEncrypted: return Output(status: 0, text: #"<?xml version="1.0"?><plist version="1.0"><dict><key>encrypted</key><true/></dict></plist>"#, errors: "")
@@ -340,7 +341,8 @@ struct VaultOpeningTests {
     }
 
     @Test(.timeLimit(.minutes(3)), arguments: Lie.allCases) func onlyProvenEncryptionIsAccepted(_ lie: Lie) async throws {
-        let library = try TestLibrary(), tool = Self.lying(lie), real = DiskImageTool()
+        let library = try TestLibrary(), seen = Mutex<[[String]]>([]), real = DiskImageTool()
+        let tool = Self.lying(lie) { arguments in seen.withLock { $0.append(arguments) } }
         defer { library.remove() }
         let container = library.folder.appending(path: "L.sparsebundle"), neighbor = library.folder.appending(path: "Other.sparsebundle")
         try FileManager.default.createDirectory(at: neighbor, withIntermediateDirectories: true)
@@ -355,7 +357,10 @@ struct VaultOpeningTests {
         // Something already in that place is never taken for a failed attempt.
         await #expect(throws: DiskImageFailure.self) { try await tool.create(neighbor, name: "L", password: "AAAAA") }
         #expect(FileManager.default.fileExists(atPath: neighbor.path))
-        #expect(try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path).filter { $0.hasPrefix("imageorg-check-") } == [])
+        // Wherever a trial opening took place, nothing is open or left there, and the password never was an argument.
+        let used = seen.withLock { $0 }
+        #expect(!used.joined().contains { $0.contains("AAAAA") })
+        #expect(used.joined().filter { $0.contains("imageorg-check-") }.allSatisfy { !FileManager.default.fileExists(atPath: ($0 as NSString).deletingLastPathComponent) })
     }
 
     /// A plain image put in the library's place would open with any password.

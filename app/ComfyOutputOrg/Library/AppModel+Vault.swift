@@ -206,7 +206,8 @@ extension AppModel {
         // Until the switch, nothing else can save to the library, such as the engine in Terminal. Reading still works.
         let hold = try SQLiteConnection(path: location.database.path)
         try hold.execute("BEGIN IMMEDIATE")
-        defer { hold.close() }
+        libraryHold = hold
+        defer { hold.close(); libraryHold = nil }
 
         var copied: JSONValue
         var summary: LibrarySummary
