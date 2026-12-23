@@ -52,7 +52,7 @@ struct TestLibrary {
     func model(keys: any KeyStore = MemoryKeyStore()) -> AppModel {
         let defaults = MemoryDefaults()
         defaults.set(engine.path, forKey: EngineLocation.defaultsKey)
-        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys, passwords: FakePasswords())
+        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys)
     }
 }
 

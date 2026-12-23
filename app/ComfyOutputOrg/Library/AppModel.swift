@@ -72,9 +72,9 @@ final class AppModel {
         case starting, ready
         case needsEngine(String)
         case failed(String)
-        /// The encrypted library isn't open.
-        case locked(VaultProblem)
-        /// The library is being encrypted, moved or decrypted, so nothing can be changed.
+        /// The library's folder can't be reached.
+        case away(LibraryProblem)
+        /// The library is being moved, so nothing can be changed.
         case moving
     }
 
@@ -153,10 +153,9 @@ final class AppModel {
     var isConfirmingFileUndo = false
     var rootToRemove: LibraryRoot?
 
-    /// Changes when the library is encrypted, moved or opened.
+    /// Changes when the library is moved or another is opened.
     var location: LibraryLocation
-    let vault: LibraryVault
-    @ObservationIgnored var clipboard = SecretClipboard()
+    let store: LibraryStore
     /// Keeps everything else from saving to the library while it is copied and replaced.
     @ObservationIgnored var libraryHold: SQLiteConnection?
     /// What the last move of the library did.
@@ -172,11 +171,10 @@ final class AppModel {
     /// Reviews changed while a reload was running. They win over what the reload read.
     @ObservationIgnored private var freshReviews: [Int64: Review] = [:]
 
-    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard, keys: any KeyStore = KeychainKeyStore(),
-         images: any DiskImaging = DiskImageTool(), passwords: any PasswordStoring = KeychainPasswords()) {
+    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard, keys: any KeyStore = KeychainKeyStore()) {
         rented = RentedGPU(keys: keys)
         self.location = location
-        vault = LibraryVault(home: location.home, images: images, passwords: passwords)
+        store = LibraryStore(home: location.home)
         self.defaults = defaults
         defaults.register(defaults: ["thumbnailSize": 180.0, "showIssueBoxes": true, "autoAdvance": true,
                                      "groups": [GroupKey.subject.rawValue], "sort": SortOrder.newest.rawValue])
@@ -197,7 +195,7 @@ final class AppModel {
     func start() async {
         phase = .starting
         Task { await rented.deleteLeftover() }  // doesn't need the library, and costs money until it is done
-        guard await openLibraryFile() else { return }
+        guard findLibraryFile() else { return }
         if !FileManager.default.fileExists(atPath: location.database.path) {
             guard await createLibrary() else { return }
         }
@@ -222,8 +220,8 @@ final class AppModel {
     }
 
     private func createLibrary() async -> Bool {
-        guard !vault.isEncrypted else {
-            phase = .failed("The encrypted library opened, but there is no usable library file in it. Restore it from a backup, or choose another library in Settings > Library.")
+        guard !store.isMoved else {
+            phase = .failed("The library file at \(location.library.path) can’t be used. Restore it from a backup, or open another library in Settings > Library.")
             return false
         }
         switch await run("Setting up the library", ["init"]) {
@@ -625,7 +623,7 @@ final class AppModel {
             return .failed(Self.plain(error))
         }
         if let cancelled { return cancelled }
-        guard let result else { return .failed(Self.plain(EngineFailure.stoppedUnexpectedly)) }
+        guard let result else { return .failed(Self.plain(EngineFailure.stoppedUnexpectedly())) }
         return .finished(result, warnings: warnings)
     }
 
@@ -749,7 +747,6 @@ final class AppModel {
 
     /// Saves pending reviews and asks a running job to stop cleanly before the app quits.
     func prepareToQuit() async {
-        clipboard.clear()
         if job != nil {
             job?.isStopping = true
             await engine.cancel()

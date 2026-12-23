@@ -67,10 +67,22 @@ struct EngineClientTests {
     @Test func crashWithoutMessage() async throws {
         let library = try TestLibrary()
         defer { library.remove() }
-        try library.writeEngine("echo 'Traceback' >&2; exit 3")
-        await #expect(throws: EngineFailure.stoppedUnexpectedly) { try await collect(library) }
+        try library.writeEngine("echo 'Traceback' >&2; echo 'No module named x' >&2; exit 3")
+        await #expect(throws: EngineFailure.stoppedUnexpectedly("It ended with status 3. No module named x")) { try await collect(library) }
         try library.writeEngine("exit 0")  // success without a result isn't success
-        await #expect(throws: EngineFailure.stoppedUnexpectedly) { try await collect(library) }
+        await #expect(throws: EngineFailure.stoppedUnexpectedly("It ended with status 0.")) { try await collect(library) }
+        try library.writeEngine("kill -9 $$")
+        await #expect(throws: EngineFailure.stoppedUnexpectedly("macOS or another program ended it.")) { try await collect(library) }
+    }
+
+    /// What Python says when macOS won't let it read its own script.
+    @Test func anEngineThatMacOSBlocksIsExplained() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        try library.writeEngine("echo \"python: can't open file 'imageorg': [Errno 1] Operation not permitted\" >&2; exit 2")
+        await #expect(throws: EngineFailure.blocked(signatureIsValid: AppSignature.isValid())) { try await collect(library) }
+        #expect(EngineFailure.blocked(signatureIsValid: false).errorDescription?.contains("certificate") == true)
+        #expect(AppSignature.isValid(URL(fileURLWithPath: "/System/Applications/Calculator.app")) && !AppSignature.isValid(library.folder))
     }
 
     @Test func missingEngine() async throws {

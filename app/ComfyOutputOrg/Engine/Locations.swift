@@ -5,10 +5,10 @@ import Foundation
 struct LibraryLocation: Sendable, Equatable {
     let home: URL
     private(set) var database: URL
-    /// `IMAGEORG_DB` names one exact file, so encryption doesn't apply.
+    /// `IMAGEORG_DB` names one exact file, so that library can't be moved.
     let isFixed: Bool
 
-    /// Where the library is right now: the support folder, or the opened encrypted volume.
+    /// Where the library is right now: the support folder, or the folder it was moved to.
     var library: URL { database.deletingLastPathComponent() }
 
     func with(library folder: URL) -> LibraryLocation {

@@ -12,7 +12,7 @@ import traceback
 from pathlib import Path
 
 from . import __version__, calibrate, db, indexer, organize, relocate, sidecar, tidy
-from .common import LOCKED, EngineError, emit, encrypted, mount_point
+from .common import AWAY, EngineError, emit, is_away
 
 _stop = False
 
@@ -377,8 +377,8 @@ def main(argv: list[str] | None = None) -> int:
     except BrokenPipeError:
         os._exit(1)
     except Exception as e:
-        if isinstance(e, (sqlite3.Error, OSError)) and encrypted() and not os.path.ismount(mount_point()):
-            emit("error", message=f"The encrypted library was closed or its drive was disconnected. Finished work is kept. {LOCKED}")
+        if isinstance(e, (sqlite3.Error, OSError)) and is_away():
+            emit("error", message=f"The drive or disk image with the library was closed. Finished work is kept. {AWAY}")
             return 1
         traceback.print_exc(file=sys.stderr)
         emit("error", message=f"Something unexpected went wrong ({type(e).__name__}). Details are in the log.")

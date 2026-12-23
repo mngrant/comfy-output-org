@@ -117,9 +117,9 @@ struct LayoutSnapshotTests {
         """#)
         model.organizeChoice.destination = "/Pictures/Sorted"
         try await draw(OrganizeSheet(ids: [1, 2, 3], previewsAtOnce: true).environment(model), "organize-preview", dark: false, size: CGSize(width: 760, height: 640))
-        try await draw(LibrarySettings().environment(model), "library-settings", dark: false, size: CGSize(width: 580, height: 480))
-        try await draw(LibraryMoveSheet(kind: .encrypt).environment(model), "encrypt", dark: false, size: CGSize(width: 540, height: 620))
-        try await draw(LockedView(problem: .needsPassword).environment(model), "locked", dark: false)
+        try await draw(LibrarySettings().environment(model), "library-settings", dark: false, size: CGSize(width: 700, height: 560))
+        try await draw(LibraryMoveSheet(isHome: false).environment(model), "move-library", dark: false, size: CGSize(width: 540, height: 440))
+        try await draw(LibraryAwayView(problem: .driveMissing("Private")).environment(model), "library-away", dark: false)
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
 
         try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1250))

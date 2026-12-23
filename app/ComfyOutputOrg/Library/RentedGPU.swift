@@ -123,7 +123,7 @@ final class RentedGPU {
         for try await event in events {
             if case .result(let r) = event, let name = r["name"]?.string, let price = r["price"]?.double { offer = Offer(gpu: name, price: price) }
         }
-        guard let offer else { throw EngineFailure.stoppedUnexpectedly }
+        guard let offer else { throw EngineFailure.stoppedUnexpectedly() }
         return offer
     }
 

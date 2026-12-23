@@ -6,7 +6,7 @@ struct SettingsView: View {
             Tab("General", systemImage: "gearshape") { GeneralSettings() }
             Tab("Grading", systemImage: "checkmark.seal") { GradingSettings() }
             Tab("Source Photos", systemImage: "person.crop.square") { SourceSettings() }
-            Tab("Library", systemImage: "lock.rectangle.stack") { LibrarySettings() }
+            Tab("Library", systemImage: "externaldrive") { LibrarySettings() }
             Tab("Rented GPU", systemImage: "network") { RemoteSettings() }
             Tab("Health Check", systemImage: "stethoscope") { HealthPane() }
         }

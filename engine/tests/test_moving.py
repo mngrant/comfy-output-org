@@ -1,4 +1,4 @@
-"""The encrypted library: the engine's part. Mounting is the app's job, so a plain folder stands in for the opened volume."""
+"""The library's place, copying it, and moving sidecars to the Trash."""
 import json
 import os
 import shutil
@@ -14,18 +14,17 @@ from imageorg.common import EngineError
 never = lambda: False
 
 
-def mark(container="/Volumes/Drive/Library.sparsebundle", **more):
+def moved(folder, id="test"):
+    """What the app leaves after a move: a record in the usual place and an id beside the library."""
     common.home().mkdir(parents=True, exist_ok=True)
-    (common.home() / "library.json").write_text(json.dumps({"version": 1, "id": "test", "container": container, **more}))
+    (common.home() / "library.json").write_text(json.dumps({"version": 2, "id": id, "folder": str(folder)}))
 
 
-@pytest.fixture
-def opened(monkeypatch):
-    """Pretend the volume is mounted while this is true."""
-    state = {"yes": True}
-    real = os.path.ismount
-    monkeypatch.setattr(common.os.path, "ismount", lambda p: state["yes"] if str(p) == str(common.mount_point()) else real(p))
-    return state
+def placed(conn, folder, opens_at=None):
+    folder.mkdir(parents=True)
+    relocate.copy(conn, folder, opens_at or folder, never)
+    (folder / "library-id").write_text("test\n")
+    moved(folder)
 
 
 @pytest.fixture
@@ -52,28 +51,31 @@ def dump(path):
         c.close()
 
 
-# ---------- a locked library ----------
+# ---------- a library in another folder ----------
 
 @pytest.mark.parametrize("args", [["regrade"], ["analyze", "--all"], ["init"]])
-def test_locked_library_is_explained_and_nothing_is_created(opened, events, args):
-    opened["yes"] = False
-    mark()
-    assert cli.main(args) == 1
-    assert "locked" in events()[-1]["message"]
-    assert cli.main(["--db", str(common.mount_point() / "library.sqlite"), *args]) == 1
-    assert "locked" in events()[-1]["message"]
-    assert sorted(p.name for p in common.home().iterdir()) == ["library.json"]
+def test_an_absent_library_is_explained_and_nothing_is_created(tmp_path, events, args):
+    folder = tmp_path / "Volumes/Private/Library"
+    moved(folder)
+    for a in (args, ["--db", str(folder / "library.sqlite"), *args]):
+        assert cli.main(a) == 1
+        assert "isn't open" in events()[-1]["message"]
+    assert [p.name for p in common.home().iterdir()] == ["library.json"] and not (tmp_path / "Volumes").exists()
 
 
-def test_an_open_volume_without_a_library_never_becomes_an_empty_one(opened, events):
-    mark()
-    common.mount_point().mkdir(parents=True)
-    assert cli.main(["init"]) == 1
-    assert "no library" in events()[-1]["message"] and not list(common.mount_point().iterdir())
+def test_a_folder_with_no_library_or_another_one_is_not_used(tmp_path, plain, events):
+    folder = tmp_path / "moved"
+    placed(plain, folder)
+    assert cli.main(["regrade"]) == 0
+    (folder / "library-id").write_text("another")
+    assert cli.main(["regrade"]) == 1 and "isn't open" in events()[-1]["message"]
+    (folder / "library-id").write_text("test")
+    (folder / "library.sqlite").unlink()
+    assert cli.main(["init"]) == 1 and not (folder / "library.sqlite").exists()
 
 
-@pytest.mark.parametrize("text", ["", "{", "[]", '{"version": 1}', '{"version": 9, "container": "/x"}'])
-def test_a_damaged_marker_never_falls_back_to_the_plain_library(text):
+@pytest.mark.parametrize("text", ["", "{", "[]", '{"version": 2}', '{"version": 2, "id": "x", "folder": ""}', '{"version": 1, "id": "x", "container": "/x"}', '{"version": 9, "id": "x", "folder": "/x"}'])
+def test_a_damaged_record_never_falls_back_to_the_usual_place(text):
     common.home().mkdir(parents=True)
     (common.home() / "library.json").write_text(text)
     with pytest.raises(EngineError):
@@ -81,12 +83,10 @@ def test_a_damaged_marker_never_falls_back_to_the_plain_library(text):
     assert not (common.home() / "library.sqlite").exists()
 
 
-def test_source_copies_go_inside_the_encrypted_library(opened, tmp_path, plain):
-    to = common.mount_point()
-    to.mkdir(parents=True)
-    relocate.copy(plain, to, to, never)
+def test_source_copies_go_with_the_library(tmp_path, plain):
+    to = tmp_path / "moved"
+    placed(plain, to)
     plain.close()
-    mark()
     make_png(tmp_path / "people/ana_smith_face.png", color=(8, 8, 8))
     make_png(tmp_path / "out/new.png", swap_graph(face="ana_smith_face.png"))
     before = set(os.listdir(common.home() / "sources"))
@@ -96,6 +96,19 @@ def test_source_copies_go_inside_the_encrypted_library(opened, tmp_path, plain):
     assert len(paths) == 2 and all(p.startswith(str(to / "sources")) and os.path.exists(p) for p in paths)
     assert set(os.listdir(common.home() / "sources")) == before
     conn.close()
+
+
+def test_a_drive_pulled_out_during_work_is_explained(tmp_path, plain, events, monkeypatch):
+    to = tmp_path / "moved"
+    placed(plain, to)
+
+    def pulled(*_):
+        shutil.move(to, tmp_path / "gone")
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(cli.relocate, "settle", pulled)
+    assert cli.main(["init"]) == 1 and "was closed" in events()[-1]["message"]
+    assert not to.exists()
 
 
 # ---------- copying and checking ----------
@@ -187,11 +200,8 @@ def test_a_full_disk_is_explained(tmp_path, plain, monkeypatch):
         relocate.copy(plain, to, to, never)
 
 
-def test_library_opened_on_another_mac_finds_its_source_copies(opened, plain):
-    to = common.mount_point()
-    to.mkdir(parents=True)
-    relocate.copy(plain, to, Path("/Users/someone/elsewhere/Unlocked/Library"), never)
-    mark()
+def test_a_library_whose_folder_was_moved_finds_its_source_copies(tmp_path, plain):
+    placed(plain, tmp_path / "moved", opens_at=Path("/Volumes/Old name/Library"))
     assert cli.main(["init"]) == 0
     conn = db.connect()
     assert all(os.path.exists(r[0]) for r in conn.execute("SELECT resolved_path FROM image_sources WHERE match_status='found'"))

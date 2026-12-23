@@ -51,21 +51,21 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 - Likeness is graded only when the source photo is a certain match. Otherwise the app says why it was not graded.
 - Face embeddings are used in memory and never saved.
 
-## Encrypting the library
-The library holds your prompts, descriptions, grades, reviews and copies of your source photos. To protect it with a password, open **Settings > Library** and choose **Turn On Encryption…**. One sheet does the whole job:
+## Moving the library
+The library holds your prompts, descriptions, grades, reviews and copies of your source photos. To keep it somewhere else, open **Settings > Library**, choose **Move Library…** and pick a folder, a connected drive, or a disk image you have opened. The app copies the library into a folder named `Comfy Output Org Library`, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. The old copy then goes to the Trash, unless you untick that.
 
-1. Choose where the library goes: this Mac or an external drive. iCloud Drive, other synced folders and network drives are refused.
-2. Save the recovery password it shows you, for example in a password manager. This Mac's Keychain remembers it, so you normally never type it. **Without the Keychain and the recovery password, nobody can open the library, including you.** If you press Copy, the password stays on this Mac's clipboard for a minute at most.
-3. The app copies the library, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. Then the old library and the existing sidecar files go to the Trash, unless you untick that. Sidecars that say something the library doesn't are kept and listed.
-4. Empty the Trash to finish. Backups such as Time Machine may still hold older copies.
+**To protect it with a password,** move it to an encrypted drive or an encrypted disk image:
+
+1. In Disk Utility, choose File > New Image > Blank Image. Choose an encryption and a size with room to grow, and keep the password safe. Without it, nobody can open the library.
+2. Open the image, then move the library there.
+3. Empty the Trash. Backups such as Time Machine may still hold older copies.
 
 Good to know:
-- **Your images are not encrypted**, only the library. ComfyUI also saves the prompt inside most images.
-- The library is open while the app is open, and locked when you quit. While it is open, programs running under your account can read it.
-- Quit the app before you unplug the drive. If the drive is missing at launch, the app says so and waits. It never starts an empty library instead.
-- On another Mac, choose **Open an Encrypted Library…** in Settings > Library and enter the recovery password.
-- The same tab moves the library elsewhere or turns encryption off again.
-- If you build the app without signing it, macOS may ask for Keychain access after each rebuild. See [above](#stop-repeated-permission-questions).
+- Open the drive or image before the app, and quit the app before you eject it. If it isn't there, the app says so, waits, and continues when it appears. It never starts an empty library instead.
+- While the drive or image is open, the library can be read like any other file.
+- Your images stay where they are and aren't encrypted. ComfyUI also saves the prompt inside most images. Sidecar files are plain text beside your images; the same sheet can move them to the Trash.
+- iCloud Drive, other synced folders and network drives are refused, because they can damage the library.
+- To use the library on another Mac, or after you renamed its folder, choose **Open…** in Settings > Library.
 
 ## Improving likeness coverage
 ComfyUI saves only the *filename* of each source photo. Add the folders holding your source photos under **Source Photos** in the sidebar; images are matched right away. Images analyzed before that need Analyze > Analyze Selection Again to get a likeness grade. Comfy Cloud renames source photos to a fingerprint of their contents (64 letters and numbers). The app recognizes those photos by their contents, whatever they are called on your Mac, so the first Refresh after adding a folder reads every photo in it once. Photos that are only in iCloud, or that were edited since, can't be matched this way.
@@ -94,7 +94,7 @@ The first of these that gives a readable name. No face recognition or image anal
 | | |
 |---|---|
 | Library | `~/Library/Application Support/ImageOrg/library.sqlite` |
-| Encrypted library | `Comfy Output Org Library.sparsebundle` in the folder you chose. While the app is open, its contents are at `~/Library/Application Support/ImageOrg/Unlocked/Library` |
+| Moved library | `Comfy Output Org Library` in the folder you chose. `library.json` in the support folder says where |
 | Face models | `~/Library/Application Support/ImageOrg/models` |
 | Sidecars | Off for new libraries. When on, `IMAGE.png.imageorg.json` beside each image or in a hidden folder. These are plain text, and anyone who can open the folder can read them |
 | Design and contract | `docs/CONTRACT.md` |

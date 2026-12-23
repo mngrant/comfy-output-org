@@ -1,6 +1,6 @@
 import Foundation
 
-/// Whether an encrypted library can live in a folder.
+/// Whether the library can live in a folder.
 enum LibraryPlace {
     struct Facts: Sendable {
         var isLocal = true
@@ -27,8 +27,8 @@ enum LibraryPlace {
         if parts.starts(with: homeParts), let top = parts.dropFirst(homeParts.count).first?.lowercased(),
            syncNames.contains(where: { top == $0 || top.hasPrefix($0 + " ") }) { return synced }
         if parts.contains(".Trash") || parts.contains(".Trashes") { return "This folder is in the Trash. Choose another." }
-        if parts.contains(where: { $0.hasSuffix(".sparsebundle") }) { return "This is inside a disk image. Choose the folder that holds it." }
-        guard let facts = read(folder) else { return "This folder can’t be found. If it is on another drive, connect it and try again." }
+        if parts.contains(where: { $0.hasSuffix(".sparsebundle") }) { return "This is the inside of a disk image file. Open the image in Finder, then choose its volume." }
+        guard let facts = read(folder) else { return "This folder can’t be found. If it is on another drive or in a disk image, open that first." }
         if facts.isInCloud { return cloud }
         if !facts.markers.isDisjoint(with: syncMarkers) { return synced }
         if !facts.isLocal { return "This folder is on a network drive. A dropped connection could damage the library. Choose a drive connected to this Mac." }

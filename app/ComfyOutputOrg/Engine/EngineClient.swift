@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import os
 import Synchronization
 
@@ -7,7 +8,9 @@ enum EngineFailure: Error, Equatable, LocalizedError {
     case busy
     case couldNotStart
     case reported(String)
-    case stoppedUnexpectedly
+    /// macOS refused the engine access to its own files.
+    case blocked(signatureIsValid: Bool)
+    case stoppedUnexpectedly(String? = nil)
 
     var errorDescription: String? {
         switch self {
@@ -19,9 +22,22 @@ enum EngineFailure: Error, Equatable, LocalizedError {
             "The analysis engine couldn’t be opened. Check its folder in Settings > General, then try again."
         case .reported(let message):
             message
-        case .stoppedUnexpectedly:
-            "The analysis engine stopped before it finished. Finished work is kept. Run the health check in Settings, then try again."
+        case .blocked(signatureIsValid: false):
+            "macOS blocked the analysis engine, because the certificate this app was built with is no longer valid. Quit the app. In Xcode, choose Product > Clean Build Folder, then run it again."
+        case .blocked(signatureIsValid: true):
+            "macOS didn’t let the analysis engine open its files. In System Settings > Privacy & Security > Files & Folders, allow Comfy Output Org to use the folder the engine is in. Then quit the app and open it again."
+        case .stoppedUnexpectedly(let reason):
+            "The analysis engine stopped before it finished. Finished work is kept. Run the health check in Settings, then try again.\(reason.map { "\n\n\($0)" } ?? "")"
         }
+    }
+}
+
+/// Whether macOS still trusts the certificate an app was built with. It doesn't after Apple or Xcode revoked it.
+enum AppSignature {
+    static func isValid(_ app: URL = Bundle.main.bundleURL) -> Bool {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else { return false }
+        return SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess
     }
 }
 
@@ -50,6 +66,9 @@ actor EngineClient {
             }
         } catch {
             current = nil
+            if EngineRun.isRefusal("\(error)") || (error as NSError).underlyingErrors.contains(where: { ($0 as NSError).code == Int(EPERM) }) {
+                throw EngineFailure.blocked(signatureIsValid: AppSignature.isValid())
+            }
             throw EngineFailure.couldNotStart
         }
         return stream
@@ -78,6 +97,9 @@ private final class EngineRun: @unchecked Sendable {
         var onFinish: (@Sendable () async -> Void)?
         var exitStatus: Int32?
         var outputEnded = false
+        var errorsEnded = false
+        /// The last lines the engine wrote for its log.
+        var lastWords = ""
         var cancelRequested = false
         var sawResult = false
         var sawCancelled = false
@@ -117,7 +139,7 @@ private final class EngineRun: @unchecked Sendable {
             finishIfDone()
             // A helper process could keep the pipe open after the engine exits. Don't wait for it forever.
             DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in
-                state.withLock { $0.outputEnded = true }
+                state.withLock { $0.outputEnded = true; $0.errorsEnded = true }
                 finishIfDone()
             }
         }
@@ -142,10 +164,14 @@ private final class EngineRun: @unchecked Sendable {
             state.withLock { $0.outputEnded = true }
             finishIfDone()
         }
-        DispatchQueue.global(qos: .utility).async { [errors] in
+        DispatchQueue.global(qos: .utility).async { [self] in
             Self.drain(errors) { chunk in
-                Self.log.debug("\(String(decoding: chunk, as: UTF8.self), privacy: .private)")
+                let text = String(decoding: chunk, as: UTF8.self)
+                Self.log.debug("\(text, privacy: .private)")
+                state.withLock { $0.lastWords = String(($0.lastWords + text).suffix(4000)) }
             }
+            state.withLock { $0.errorsEnded = true }
+            finishIfDone()
         }
     }
 
@@ -191,7 +217,7 @@ private final class EngineRun: @unchecked Sendable {
 
     private func finishIfDone() {
         let closing: (State, AsyncThrowingStream<EngineEvent, any Error>.Continuation)? = state.withLock { s in
-            guard s.exitStatus != nil, s.outputEnded, let continuation = s.continuation else { return nil }
+            guard s.exitStatus != nil, s.outputEnded, s.errorsEnded, let continuation = s.continuation else { return nil }
             let snapshot = s
             s.continuation = nil
             s.onFinish = nil
@@ -208,9 +234,15 @@ private final class EngineRun: @unchecked Sendable {
             } else if s.cancelRequested {
                 continuation.yield(.cancelled(done: s.lastDone))
                 continuation.finish()
+            } else if Self.isRefusal(s.lastWords) {
+                continuation.finish(throwing: EngineFailure.blocked(signatureIsValid: AppSignature.isValid()))
             } else {
-                continuation.finish(throwing: EngineFailure.stoppedUnexpectedly)
+                let last = s.lastWords.split(whereSeparator: \.isNewline).last.map { String($0.prefix(300)) }
+                let status = s.exitStatus == -1 ? "macOS or another program ended it." : "It ended with status \(s.exitStatus ?? 0)."
+                continuation.finish(throwing: EngineFailure.stoppedUnexpectedly([status, last].compactMap { $0 }.joined(separator: " ")))
             }
         }
     }
+
+    static func isRefusal(_ text: String) -> Bool { text.contains("Operation not permitted") }
 }

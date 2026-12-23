@@ -1,6 +1,6 @@
 """Copy the library to another folder and prove that the copy is complete. The original is only read.
 
-The app decides when to switch to the copy; see "Encrypted library" in docs/CONTRACT.md.
+The app decides when to switch to the copy; see "Moving the library" in docs/CONTRACT.md.
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def _point_to(conn, photos: set[str], opens_at: Path) -> None:
 
 
 def settle(conn) -> None:
-    """The library may have been last open on another Mac, where its folder had another path."""
+    """The library's folder may have had another path when it was last open."""
     here = library()
     if photos := set(_photos(here / "sources")):
         _point_to(conn, photos, here)

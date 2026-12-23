@@ -5,7 +5,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-from .common import DEFAULTS, LOCKED, EngineError, library, mount_point
+from .common import DEFAULTS, EngineError, library, moved_to
 
 SCHEMA_VERSION = 1
 
@@ -14,19 +14,16 @@ def default_path() -> Path:
     return library() / "library.sqlite"
 
 
-def _never_replace_a_locked_library(p: Path) -> None:
-    """SQLite and mkdir would happily start an empty library where the encrypted one should be."""
-    if mount_point() not in p.parents:
-        return
-    if not os.path.ismount(mount_point()):
-        raise EngineError(LOCKED)
-    if not p.exists():
-        raise EngineError("The encrypted library opened, but there is no library file in it. Restore it from a backup.")
+def _never_replace_an_absent_library(p: Path) -> None:
+    """SQLite and mkdir would happily start an empty library where the moved one should be."""
+    folder = moved_to()
+    if folder and os.path.realpath(p.parent) == os.path.realpath(folder):
+        library()
 
 
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
     p = Path(path) if path else default_path()
-    _never_replace_a_locked_library(p)
+    _never_replace_an_absent_library(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(p, timeout=5.0, isolation_level=None)  # explicit transactions only
     conn.row_factory = sqlite3.Row

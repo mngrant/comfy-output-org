@@ -15,19 +15,19 @@ Review, grade, group, organize, and purge ComfyUI outputs on one Mac. All AI is 
 
 Database: `~/Library/Application Support/ImageOrg/library.sqlite` (WAL, busy timeout 5000 ms, foreign keys ON). Override: `--db` or env `IMAGEORG_DB`.
 Support folder override: env `IMAGEORG_HOME` (holds `library.sqlite`, `models/`, `sources/`, `config.json`).
-Encrypted library: see below. Then `library.sqlite` and `sources/` are inside the encrypted volume, and everything else stays in the support folder.
+Moved library: see below. Then `library.sqlite` and `sources/` are in the chosen folder, and everything else stays in the support folder.
 Schema: `engine/src/imageorg/schema.sql`. `PRAGMA user_version = 1`.
 
-## Encrypted library
-Optional. The container is an AES-256 sparse bundle (APFS inside), made and opened by the app with `diskutil image` or `hdiutil`. The engine never sees the password.
+## Moving the library
+The library can live in any local folder, such as one on an external drive or in an encrypted disk image. Opening and encrypting that place is up to the user.
 
-- `library.json` in the support folder means the library is encrypted: `{"version":1,"id":"…","container":"/…/Comfy Output Org Library.sparsebundle","leftovers":[…]}`. Only the app writes it. Replacing or removing it is the moment of the switch. `id` is also in `library-id` inside the volume and names the Keychain item.
-- The volume always opens at `<support folder>/Unlocked/Library` (`Unlocked` is 0700; the volume is hidden from Finder), because `image_sources.resolved_path` holds full paths. The engine works there whenever it is open. If it is closed, commands fail with a message to open the app, and nothing is created. A damaged `library.json` is an error, never a plain library.
-- The password goes to the tools through stdin only, and is kept in the Keychain on this device only.
-- A container is used only when `hdiutil isencrypted -plist` says `encrypted` is true; any other answer, or none, refuses it. macOS opens a plain image with any password, so opening one proves nothing. A new container must also turn down a wrong password before anything is copied into it.
-- Switching: checkpoint, hold a write lock on the old library, `copy-library` into a new image at `Unlocked/Setup`, close, reopen with the password read back from the Keychain, `check-library`, rename, open in place, write `library.json`. `library-setup.json` lists what an unfinished setup made; the next launch removes only that. A new image has a `comfy-setup-<id>` file in its bundle until it is in use, and only an image with that file is ever deleted.
+- `library.json` in the support folder means the library was moved: `{"version":2,"id":"…","folder":"/…/Comfy Output Org Library","leftovers":[…]}`. Only the app writes it. Replacing or removing it is the moment of the switch. A damaged one is an error, never a library in the usual place. Version 1 meant a disk image made by the app; it is only recognized, to say how to open it.
+- `id` is also in `library-id` in the folder. Unless both match and `library.sqlite` exists, the library counts as absent: commands fail with a message, and nothing is created there or in the usual place.
+- Moving: checkpoint, hold a write lock on the old library, `copy-library` into `Comfy Output Org Library <id> (incomplete)`, `check-library`, rename, write `library.json`. `library-setup.json` lists what an unfinished move made; the next launch removes only that. A new folder holds a file `comfy-setup-<id>` until it is in use, and only a folder with that file is ever deleted.
+- `image_sources.resolved_path` holds full paths. `copy-library --opens-at` writes the new ones, and `init` corrects them when a library is opened from another path.
+- An old copy goes to the Trash only if its size and date are still those of the moment it was copied. Other files in its folder stay.
 - `library.lock` is held (flock) while the app is open.
-- The app's id lists and plans (`work/`) and its record of borrowed iCloud files (`borrowed.json`) are inside the volume too.
+- The app's id lists and plans (`work/`) and its record of borrowed iCloud files (`borrowed.json`) are in a moved library's folder too.
 
 ## CLI
 `engine/.venv/bin/imageorg [--db PATH] COMMAND`. Stdout is JSON Lines only. Logs go to stderr. Exit 0 on success, 1 on failure.

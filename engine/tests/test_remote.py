@@ -752,14 +752,14 @@ def test_deleting_a_pod_needs_no_library(runpod, tmp_path, events):
     assert events()[-1]["deleted"] == 1 and deleted(runpod)
 
 
-def test_a_pod_is_deleted_while_the_encrypted_library_is_locked(runpod, events):
+def test_a_pod_is_deleted_while_the_library_is_away(runpod, events):
     pod_is(runpod)
     common.home().mkdir(parents=True, exist_ok=True)
-    (common.home() / "library.json").write_text('{"version": 1, "id": "x", "container": "/Volumes/Away/Library.sparsebundle"}')
+    (common.home() / "library.json").write_text('{"version": 2, "id": "x", "folder": "/Volumes/Away/Library"}')
     with standard_input({"api_key": API_KEY}):
         assert cli.main(["remote", "stop"]) == 0
     assert events()[-1]["deleted"] == 1 and deleted(runpod)
-    assert not common.mount_point().exists()  # and no empty library was started in its place
+    assert not (common.home() / "library.sqlite").exists()  # and no empty library was started instead
 
 
 def test_a_crash_before_the_id_was_known(runpod):

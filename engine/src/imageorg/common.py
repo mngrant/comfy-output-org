@@ -42,36 +42,46 @@ def home() -> Path:
     return Path(override) if override else Path.home() / "Library/Application Support/ImageOrg"
 
 
-LOCKED = "The library is encrypted and locked. Open Comfy Output Org to unlock it, then try again."
+AWAY = "The library is on a drive or in a disk image that isn't open. Open it, then try again."
 
 
-def encrypted() -> bool:
-    """True when `library.json`, which only the app writes, says the library is in an encrypted disk image."""
+def _record() -> dict | None:
+    """`library.json`, which only the app writes. It says which folder the library was moved to."""
     try:
         d = json.loads((home() / "library.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return False
+        return None
     except (OSError, ValueError) as e:
         raise EngineError("The file that says where the library is can't be read. Open Comfy Output Org to choose the library again.") from e
-    if not isinstance(d, dict) or not isinstance(d.get("version"), int) or not isinstance(d.get("container"), str):
-        raise EngineError("The file that says where the library is is damaged. Open Comfy Output Org to choose the library again.")
-    if d["version"] > 1:
-        raise EngineError("This library was set up by a newer version of Comfy Output Org. Update the app to open it.")
-    return True
+    if isinstance(d, dict) and isinstance(d.get("version"), int):
+        if d["version"] > 2:
+            raise EngineError("This library was moved by a newer version of Comfy Output Org. Update the app to open it.")
+        if d["version"] == 2 and all(isinstance(d.get(k), str) and d[k] for k in ("id", "folder")):
+            return d
+    raise EngineError("The file that says where the library is is damaged or from an older version. Open Comfy Output Org to choose the library again.")
 
 
-def mount_point() -> Path:
-    """Where the app opens the encrypted library. The folder above it is private to the user."""
-    return home() / "Unlocked" / "Library"
+def moved_to() -> Path | None:
+    """The folder the library was moved to, whether or not it can be reached. None for the usual place."""
+    return Path(r["folder"]) if (r := _record()) else None
+
+
+def is_away() -> bool:
+    """True when the library was moved to a folder that isn't there now. Another library in that place doesn't count."""
+    if not (r := _record()):
+        return False
+    folder = Path(r["folder"])
+    try:
+        return (folder / "library-id").read_text(encoding="utf-8").strip() != r["id"] or not (folder / "library.sqlite").exists()
+    except (OSError, ValueError):
+        return True
 
 
 def library() -> Path:
     """The folder with library.sqlite and sources/."""
-    if not encrypted():
-        return home()
-    if not os.path.ismount(mount_point()):
-        raise EngineError(LOCKED)
-    return mount_point()
+    if is_away():
+        raise EngineError(AWAY)
+    return moved_to() or home()
 
 
 def emit(event: str, **fields) -> None:
