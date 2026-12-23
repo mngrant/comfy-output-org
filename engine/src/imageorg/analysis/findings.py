@@ -191,7 +191,7 @@ def two_views(answer: dict, again: dict, categories: tuple[str, ...], frame: Box
     return dedupe(found), dropped
 
 
-FINE, BROKEN, SURELY_BROKEN = 0.5, 0.6, 0.65  # the hand checker's doubt, see judge.py
+FINE, BROKEN, SURELY_BROKEN = 0.5, judge.BROKEN, 0.65  # the hand checker's doubt, see judge.py
 
 
 def with_opinion(found: list[Issue], opinion: dict, frame: Box) -> list[Issue]:

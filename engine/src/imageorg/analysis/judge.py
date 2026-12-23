@@ -29,7 +29,7 @@ _WHAT = {
     "missing": "Is a finger missing or cut short where the hand is in plain view?",
     "extra": "Does a hand here have more than five fingers, or a doubled finger?",
 }
-_QUESTIONS = {k: {"type": "noul", "instructions": q} for k, q in {**_BROKEN, **_FINE, **_WHAT}.items()}
+BROKEN = 0.6  # from this doubt on, a hand counts as broken
 
 _missing: set[str] = set()
 
@@ -50,12 +50,21 @@ def look(model: str, view: View) -> dict[str, float] | None:
     """The probability of a yes for each question, or None when there is no usable answer."""
     if not available(model):
         return None
-    try:
-        reply = ollama.decide(model, _STATE, jpeg(view.part), _QUESTIONS)
-        found = {k: float(reply["answers"][k]["noul"]) for k in _QUESTIONS}
-    except (ollama.BadReply, EngineError, LookupError, TypeError, ValueError):
-        return None
-    return {k: round(p, 4) for k, p in found.items()} if all(math.isfinite(p) and 0 <= p <= 1 for p in found.values()) else None
+    picture = jpeg(view.part)
+
+    def ask(questions: dict[str, str]) -> dict[str, float] | None:
+        try:
+            reply = ollama.decide(model, _STATE, picture, {k: {"type": "noul", "instructions": q} for k, q in questions.items()})
+            found = {k: float(reply["answers"][k]["noul"]) for k in questions}
+        except (ollama.BadReply, EngineError, LookupError, TypeError, ValueError):
+            return None
+        return {k: round(p, 4) for k, p in found.items()} if all(math.isfinite(p) and 0 <= p <= 1 for p in found.values()) else None
+
+    # The levels fit exactly these six questions. Asking more of them at once shifts every answer.
+    answer = ask({**_BROKEN, **_FINE})
+    if answer and doubt(answer) >= BROKEN:
+        answer |= ask(_WHAT) or {}
+    return answer
 
 
 def doubt(answer: dict) -> float | None:

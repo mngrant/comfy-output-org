@@ -483,7 +483,7 @@ def test_hand_checker_gives_a_second_opinion(conn, picture, fake, monkeypatch, d
     fake.replies = [CLEAN, hand]
     result = analyze_image(conn, add(conn, picture, positive_prompt="a violet teapot"), SETTINGS)
     assert max([i["severity"] for i in result["issues"]], default=0) == severity
-    assert len(fake.chats) == 1 + written and len(fake.opinions) == 1
+    assert len(fake.chats) == 1 + written and [len(o["questions"]) for o in fake.opinions] == ([6, 2] if isinstance(doubt, float) and doubt >= 0.6 else [6])
     assert "teapot" in json.dumps(fake.chats) and "teapot" not in json.dumps(fake.opinions)  # the picture's own prompt is not part of the question
     (crop,) = json.loads(result["analysis"]["raw_json"])["crops"]
     assert ("judge" in crop) == isinstance(doubt, float)
