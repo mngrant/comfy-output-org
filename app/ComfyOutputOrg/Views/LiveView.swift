@@ -73,7 +73,7 @@ struct LiveView: View {
 
     @ViewBuilder private func picture(_ live: LiveAnalysis, _ id: Int64) -> some View {
         let item = model.item(id)
-        ImagePane(path: live.path, status: item?.status ?? .present, version: item?.modifiedAt ?? 0,
+        ImagePane(id: item?.id, path: live.path, status: item?.status ?? .present, version: item?.modifiedAt ?? 0,
                   name: (live.path as NSString).lastPathComponent, issues: live.issues, zoom: $zoom,
                   focus: ImagePane.Focus(area: live.current?.box, marks: live.graded == nil ? live.faces + live.hands : []))
             .id(id)

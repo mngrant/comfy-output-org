@@ -156,6 +156,7 @@ final class AppModel {
     /// Changes when the library is moved or another is opened.
     var location: LibraryLocation
     let store: LibraryStore
+    @ObservationIgnored let previews = PreviewStore()
     /// The library is on an encrypted drive or disk image. Then no sidecars are saved, because they are plain text.
     var isLibraryEncrypted = false
     /// Keeps everything else from saving to the library while it is copied and replaced.
@@ -212,6 +213,8 @@ final class AppModel {
                 self?.notice = Notice(text: "iCloud previews are paused until you reopen the app, because macOS was downloading full images to make them.",
                                       isProblem: true)
             }
+            // `IMAGEORG_DB` can name one of several libraries in a folder, and those would mix up their previews.
+            if !location.isFixed { await previews.open(location.library) }
             await reload()
             if isLibraryEncrypted {
                 setSetting("sidecar_location", "off")  // in the library, so the engine follows it in Terminal too
@@ -244,6 +247,9 @@ final class AppModel {
         freshReviews = [:]
         do {
             let snapshot = try await database.snapshot()
+            // First, so that images on screen right after this can be saved.
+            await previews.update(Dictionary(uniqueKeysWithValues: snapshot.items.map { ($0.id, $0.modifiedAt) }),
+                                  isOn: (snapshot.settings["app_keep_previews"] ?? Self.settingDefaults["app_keep_previews"]) == "1")
             items = snapshot.items
             indexOf = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) })
             for (id, review) in freshReviews { indexOf[id].map { items[$0].review = review } }
@@ -255,6 +261,7 @@ final class AppModel {
             if case .root(let id) = query.scope, !roots.contains(where: { $0.id == id }) { query.scope = .smart(.all) }
             rearrange()
             await arrangeTask?.value
+            await previews.sweep()
         } catch {
             show("The library couldn’t be read", error)
         }
@@ -275,6 +282,13 @@ final class AppModel {
     func item(_ id: Int64) -> ImageItem? { indexOf[id].map { items[$0] } }
 
     func detail(_ id: Int64) async -> ImageDetail? { try? await database?.detail(id: id) }
+
+    func savedPreview(_ id: Int64) -> SavedPreview { SavedPreview(store: previews, id: id) }
+
+    private func makePreview(_ id: Int64) async {
+        guard let item = item(id), item.status == .present else { return }
+        await previews.make(id, path: item.path, status: item.status, version: item.modifiedAt)
+    }
 
     // MARK: Arranging
 
@@ -603,7 +617,10 @@ final class AppModel {
                         job?.done = done
                         if let total { job?.total = total }
                     }
-                    if let id, arguments.first == "analyze" { changed.append(id) }
+                    if let id, arguments.first == "analyze" {
+                        changed.append(id)
+                        if job?.usesCloud != true { Task(priority: .utility) { await makePreview(id) } }  // those are waited for, see below
+                    }
                     if !changed.isEmpty, lastRefresh.duration(to: .now) > .seconds(2) {
                         let ids = changed
                         changed = []
@@ -1040,6 +1057,8 @@ final class AppModel {
                     reachedAnImage = reachedAnImage || jobReachedAnImage
                 }
             }
+            // Now, while the originals are here.
+            await withTaskGroup { group in for id in batchIDs { group.addTask { await self.makePreview(id) } } }
             job?.step = "removing local copies"
             returnBorrowed()
             handled += batchIDs.subtracting(takenOut).count
@@ -1350,6 +1369,7 @@ final class AppModel {
     static let settingDefaults = [
         "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
+        "app_keep_previews": "1",
         "remote_enabled": "0", "remote_faces": "0", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
         "remote_max_minutes": "60", "remote_min_images": "20",
         "remote_model": "Qwen/Qwen3.8-27B-FP8", "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
@@ -1368,6 +1388,7 @@ final class AppModel {
             do {
                 try await database.writeSetting(key, value)
                 if Self.levelKeys.contains(key) { scheduleBackgroundWork() }
+                if key == "app_keep_previews" { await previews.turn(on: setting(key) == "1") }
             } catch {
                 settings[key] = previous
                 show("That setting wasn’t saved", error)

@@ -45,14 +45,14 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 - Ollama's cloud models and remote servers are refused.
 - Files move only after you preview the layout and press Move. The Trash button moves only images you marked Reject, including ones that are only in iCloud. Both moves and Trash can be undone.
 - **Extra copies:** Organize can also move extra copies of the same image to the Trash, across all the folders you added. The preview lists each one. A copy goes only after its full contents match the one that stays, and Undo brings it back. Images that are only in iCloud are recognized as copies when Comfy Cloud named them; others are recognized once they have been downloaded.
-- Nothing is overwritten or permanently deleted.
+- None of your images is overwritten or permanently deleted. Only the app's own small previews are.
 - iCloud originals download only when you choose Download, move them out of iCloud with Organize, or run `index --include-cloud`. See below for previews.
 - Likeness is graded when the workflow labels a face photo or uses a face swap, or when the prompt asks to keep the face of the source image.
 - Likeness is graded only when the source photo is a certain match. Otherwise the app says why it was not graded.
 - Face embeddings are used in memory and never saved.
 
 ## Moving the library
-The library holds your prompts, descriptions, grades, reviews and copies of your source photos. To keep it somewhere else, open **Settings > Library**, choose **Move Library…** and pick a folder, a connected drive, or a disk image you have opened. The app copies the library into a folder named `Comfy Output Org Library`, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. The old copy then goes to the Trash, unless you untick that.
+The library holds your prompts, descriptions, grades, reviews, copies of your source photos and small previews of your images. To keep it somewhere else, open **Settings > Library**, choose **Move Library…** and pick a folder, a connected drive, or a disk image you have opened. The app copies the library into a folder named `Comfy Output Org Library`, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. The old copy then goes to the Trash, unless you untick that.
 
 **To protect it with a password,** move it to an encrypted drive or an encrypted disk image:
 
@@ -63,7 +63,7 @@ The library holds your prompts, descriptions, grades, reviews and copies of your
 Good to know:
 - Open the drive or image before the app, and quit the app before you eject it. If it isn't there, the app says so, waits, and continues when it appears. It never starts an empty library instead.
 - While the drive or image is open, the library can be read like any other file.
-- Your images stay where they are and aren't encrypted. ComfyUI also saves the prompt inside most images. Sidecar files are plain text beside your images. They are turned off while the library is on an encrypted drive or image, and the same sheet can move existing ones to the Trash.
+- Your original images stay where they are and aren't encrypted. ComfyUI also saves the prompt inside most images. Sidecar files are plain text beside your images. They are turned off while the library is on an encrypted drive or image, and the same sheet can move existing ones to the Trash.
 - iCloud Drive, other synced folders and network drives are refused, because they can damage the library.
 - To use the library on another Mac, or after you renamed its folder, choose **Open…** in Settings > Library.
 
@@ -74,8 +74,13 @@ To see a source photo, select an image, or group by Source Image. **Show in Find
 
 Matched photos are copied to the `sources` folder next to the library file, so later cleanups do not break the match.
 
+## Saved previews
+The app saves a small copy of each image, up to 1024 pixels, as you browse and analyze. The grid then shows it faster, and images that are only in iCloud show without fetching anything. The viewer still opens the original when it is on this Mac.
+
+Previews are in the library's folder. They move with the library and are locked with it on an encrypted drive or image. A preview has no prompt or workflow in it. It is deleted when its image changes, goes to the Trash or leaves the library. To save space, turn them off or press Clear in **Settings > Library**. The app also stops saving them when the library's drive has less than 200 MB free.
+
 ## Images in iCloud
-- **Previews:** iCloud keeps a thumbnail of files over 1 MB, and the app shows that without downloading the original. For smaller files, macOS may download the file itself. If larger files start arriving because of previews, the app pauses previews and says so.
+- **Previews:** iCloud keeps a thumbnail of files over 1 MB, and the app shows that without downloading the original. For smaller files, macOS may download the file itself. The app saves these previews, so they also show when you're offline. If larger files start arriving because of previews, the app pauses previews and says so.
 - **Analyzing:** open **In iCloud Only** and press Analyze. The app downloads 10 images at a time, grades them, and removes those local copies. Originals stay in iCloud. Only copies the app downloaded for this are removed, and never one that was edited in the meantime. If the app quits partway, it finishes tidying up at the next launch.
 - **Keeping originals on this Mac:** choose Download from iCloud and Keep. The app checks free space first and keeps 5 GB spare.
 - **Moving out of iCloud:** use Organize and choose a folder outside iCloud. Each image is downloaded and then moved, and its workflow is read on the way. It leaves iCloud and your other devices. Moves within iCloud Drive download nothing.
@@ -95,6 +100,7 @@ The first of these that gives a readable name. No face recognition or image anal
 |---|---|
 | Library | `~/Library/Application Support/ImageOrg/library.sqlite` |
 | Moved library | `Comfy Output Org Library` in the folder you chose. `library.json` in the support folder says where |
+| Previews | `previews.noindex` next to the library file |
 | Face models | `~/Library/Application Support/ImageOrg/models` |
 | Sidecars | Off for new libraries. When on, `IMAGE.png.imageorg.json` beside each image or in a hidden folder. These are plain text, and anyone who can open the folder can read them |
 | Design and contract | `docs/CONTRACT.md` |

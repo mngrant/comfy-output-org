@@ -84,6 +84,7 @@ extension AppModel {
     }
 
     private func closeDatabase() async {
+        await previews.close()
         try? await database?.checkpoint()
         database = nil
     }
@@ -125,6 +126,7 @@ extension AppModel {
         closeViewer()
         sheet = nil
         await engine.kill()
+        await previews.close()
         database = nil
     }
 
@@ -304,10 +306,12 @@ extension AppModel {
         return found
     }
 
-    /// The library file and its source photo copies.
+    /// The library file, its source photo copies and the previews.
     var librarySize: Int64 {
         let files = FileManager.default, folder = location.library
-        let names = ["library.sqlite", "library.sqlite-wal"] + ((try? files.contentsOfDirectory(atPath: folder.appending(path: "sources").path)) ?? []).map { "sources/\($0)" }
+        let names = ["library.sqlite", "library.sqlite-wal"] + ["sources", PreviewStore.folderName].flatMap { part in
+            ((try? files.contentsOfDirectory(atPath: folder.appending(path: part).path)) ?? []).map { "\(part)/\($0)" }
+        }
         return names.reduce(0) { $0 + (((try? files.attributesOfItem(atPath: folder.appending(path: $1).path))?[.size] as? Int64) ?? 0) }
     }
 

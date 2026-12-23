@@ -69,9 +69,11 @@ final class ImageStore: @unchecked Sendable {
     /// Separate, so a slow connection never holds up images that are on this Mac.
     private let cloudGate = TaskGate(limit: 4)
     private let previews: CloudPreviews?
+    private let isAway: @Sendable (String) -> Bool
 
-    init(previews: CloudPreviews? = nil) {
+    init(previews: CloudPreviews? = nil, isAway: @escaping @Sendable (String) -> Bool = { CloudPreviews.facts($0)?.isDataless == true }) {
         self.previews = previews
+        self.isAway = isAway
         thumbnails.totalCostLimit = 500 << 20
         large.totalCostLimit = 900 << 20
     }
@@ -85,36 +87,52 @@ final class ImageStore: @unchecked Sendable {
         thumbnails.object(forKey: Self.key(path, version, pixels))?.image
     }
 
-    func thumbnail(path: String, status: FileStatus, version: Double, pixels: Int) async throws -> DecodedImage {
-        try await orPreview(path: path, status: status, version: version, pixels: pixels) { status in
-            try await load(path: path, status: status, version: version, pixels: pixels, cache: thumbnails, gate: thumbnailGate)
+    /// With `saved`, a preview in the library is used when there is one, and otherwise saved for next time.
+    func thumbnail(path: String, status: FileStatus, version: Double, pixels: Int, saved: SavedPreview? = nil) async throws -> DecodedImage {
+        try await orPreview(path: path, status: status, version: version, pixels: pixels, saved: saved) { status in
+            try await load(path: path, status: status, version: version, pixels: pixels, cache: thumbnails, gate: thumbnailGate, saved: saved)
         }
     }
 
     /// For the viewer. Capped at 6000 pixels on the long side to keep memory in check.
-    func full(path: String, status: FileStatus, version: Double) async throws -> DecodedImage {
-        try await orPreview(path: path, status: status, version: version, pixels: CloudPreviews.maxPixels) { status in
-            try await load(path: path, status: status, version: version, pixels: 6000, cache: large, gate: largeGate)
+    func full(path: String, status: FileStatus, version: Double, saved: SavedPreview? = nil) async throws -> DecodedImage {
+        try await orPreview(path: path, status: status, version: version, pixels: CloudPreviews.maxPixels, saved: saved) { status in
+            try await load(path: path, status: status, version: version, pixels: 6000, cache: large, gate: largeGate, saved: saved)
         }
     }
 
     /// The image itself when it is on this Mac, otherwise a small preview from iCloud.
-    private func orPreview(path: String, status: FileStatus, version: Double, pixels: Int,
+    private func orPreview(path: String, status: FileStatus, version: Double, pixels: Int, saved: SavedPreview?,
                            _ load: (FileStatus) async throws -> DecodedImage) async throws -> DecodedImage {
         do {
             return try await load(status)
         } catch LocalFile.Failure.cloudOnly {
-            guard let previews else { throw LocalFile.Failure.cloudOnly }
             let key = "cloud|\(Self.key(path, version, pixels))" as NSString
-            if let hit = thumbnails.object(forKey: key), CloudPreviews.facts(path)?.isDataless == true { return hit.image }
+            func keep(_ image: DecodedImage) -> DecodedImage {
+                var image = image
+                image.isPreview = true
+                thumbnails.setObject(Box(image), forKey: key, cost: image.cgImage.bytesPerRow * image.cgImage.height)
+                return image
+            }
+            if isAway(path) {
+                if let hit = thumbnails.object(forKey: key) { return hit.image }
+                guard await thumbnailGate.enter() else { throw CancellationError() }
+                let image = await Self.decode(saved, version: version, pixels: pixels, acceptsCloud: true)
+                await thumbnailGate.leave()
+                if let image { return keep(image) }
+            }
+            guard let previews else { throw LocalFile.Failure.cloudOnly }
             guard await cloudGate.enter() else { throw CancellationError() }
+            let saves = await saved?.store.wants(saved!.id, version: version, isFromCloud: true) ?? false
             let result: Result<DecodedImage?, any Error>
-            do { result = .success(try await previews.preview(path: path, pixels: pixels)) } catch { result = .failure(error) }
+            do { result = .success(try await previews.preview(path: path, pixels: saves ? PreviewStore.pixels : pixels)) } catch { result = .failure(error) }
             await cloudGate.leave()
             // Downloaded since the last refresh, so read it.
             guard let image = try result.get() else { return try await load(.present) }
-            thumbnails.setObject(Box(image), forKey: key, cost: image.cgImage.bytesPerRow * image.cgImage.height)
-            return image
+            guard saves, let saved, max(image.size.width, image.size.height) >= PreviewStore.smallestFromCloud,
+                  let data = await PreviewStore.encode(image) else { return keep(image) }
+            await saved.store.save(data, for: saved.id, version: version, isFromCloud: true)
+            return keep(await Self.decode(data, pixels: pixels) ?? image)
         }
     }
 
@@ -123,14 +141,22 @@ final class ImageStore: @unchecked Sendable {
     }
 
     private func load(path: String, status: FileStatus, version: Double, pixels: Int,
-                      cache: NSCache<NSString, Box>, gate: TaskGate) async throws -> DecodedImage {
+                      cache: NSCache<NSString, Box>, gate: TaskGate, saved: SavedPreview?) async throws -> DecodedImage {
         let key = Self.key(path, version, pixels)
         if let hit = cache.object(forKey: key) { return hit.image }
         guard await gate.enter() else { throw CancellationError() }
         let result: Result<DecodedImage, any Error>
         do {
             try Task.checkCancellation()
-            result = .success(try await Self.decode(path: path, status: status, pixels: pixels))
+            if let failure = LocalFile.check(path: path, status: status) { throw failure }
+            if pixels <= PreviewStore.pixels, let image = await Self.decode(saved, version: version, pixels: pixels, acceptsCloud: false) {
+                result = .success(image)
+            } else {
+                result = .success(try await Self.decode(path: path, status: status, pixels: pixels))
+                if let saved {
+                    Task(priority: .utility) { await saved.store.make(saved.id, path: path, status: status, version: version) }
+                }
+            }
         } catch {
             result = .failure(error)
         }
@@ -144,6 +170,21 @@ final class ImageStore: @unchecked Sendable {
     static func decode(path: String, status: FileStatus, pixels: Int) async throws -> DecodedImage {
         let data = try LocalFile.read(path: path, status: status)
         try Task.checkCancellation()
+        guard let image = await decode(data, pixels: pixels) else { throw LocalFile.Failure.unreadable }
+        return image
+    }
+
+    /// Nil when there is no saved preview. One that can't be read is removed, and made again later.
+    @concurrent
+    private static func decode(_ saved: SavedPreview?, version: Double, pixels: Int, acceptsCloud: Bool) async -> DecodedImage? {
+        guard let saved, let file = await saved.store.file(saved.id, version: version, acceptsCloud: acceptsCloud) else { return nil }
+        if let data = try? Data(contentsOf: file), let image = await decode(data, pixels: pixels) { return image }
+        await saved.store.remove(saved.id)
+        return nil
+    }
+
+    @concurrent
+    private static func decode(_ data: Data, pixels: Int) async -> DecodedImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -152,7 +193,7 @@ final class ImageStore: @unchecked Sendable {
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            throw LocalFile.Failure.unreadable
+            return nil
         }
         return DecodedImage(cgImage: image)
     }

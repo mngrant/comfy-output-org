@@ -317,6 +317,7 @@ struct ImageCell: View {
 }
 
 struct ThumbnailView: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.displayScale) private var displayScale
     let item: ImageItem
     let size: Double
@@ -354,7 +355,8 @@ struct ThumbnailView: View {
             }
             do {
                 let loaded = try await ImageStore.shared.thumbnail(path: request.path, status: request.status,
-                                                                  version: request.version, pixels: request.pixels)
+                                                                  version: request.version, pixels: request.pixels,
+                                                                  saved: model.savedPreview(item.id))
                 image = loaded
                 failure = nil
             } catch let problem as LocalFile.Failure {

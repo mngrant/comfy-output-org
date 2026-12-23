@@ -117,7 +117,7 @@ struct LayoutSnapshotTests {
         """#)
         model.organizeChoice.destination = "/Pictures/Sorted"
         try await draw(OrganizeSheet(ids: [1, 2, 3], previewsAtOnce: true).environment(model), "organize-preview", dark: false, size: CGSize(width: 760, height: 640))
-        try await draw(LibrarySettings().environment(model), "library-settings", dark: false, size: CGSize(width: 700, height: 560))
+        try await draw(LibrarySettings().environment(model), "library-settings", dark: false, size: CGSize(width: 700, height: 900))
         model.isLibraryEncrypted = true
         model.setSetting("sidecar_location", "off")
         try await draw(LibrarySettings().environment(model), "library-settings-encrypted", dark: false, size: CGSize(width: 700, height: 560))

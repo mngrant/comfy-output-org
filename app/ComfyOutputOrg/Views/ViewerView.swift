@@ -14,7 +14,7 @@ struct ViewerView: View {
             if let id = model.cursor, let item = model.item(id) {
                 let detail = detail?.id == id ? detail : nil
                 HStack(spacing: 1) {
-                    ImagePane(path: item.path, status: item.status, version: item.modifiedAt, name: item.spokenDescription,
+                    ImagePane(id: item.id, path: item.path, status: item.status, version: item.modifiedAt, name: item.spokenDescription,
                               issues: model.showIssueBoxes ? detail?.issues ?? [] : [], zoom: $zoom)
                         .overlay(alignment: .top) {
                             if item.status == .cloudOnly {
@@ -128,7 +128,7 @@ struct ViewerView: View {
         guard let position = model.viewerPosition else { return }
         for offset in [1, -1] where model.viewerOrder.indices.contains(position + offset) {
             guard let item = model.item(model.viewerOrder[position + offset]) else { continue }
-            _ = try? await ImageStore.shared.full(path: item.path, status: item.status, version: item.modifiedAt)
+            _ = try? await ImageStore.shared.full(path: item.path, status: item.status, version: item.modifiedAt, saved: model.savedPreview(item.id))
             if Task.isCancelled { return }
         }
     }
@@ -189,7 +189,7 @@ struct CompareView: View {
     @ViewBuilder private func pane(_ id: Int64) -> some View {
         if let item = model.item(id) {
             VStack(spacing: 0) {
-                ImagePane(path: item.path, status: item.status, version: item.modifiedAt, name: item.spokenDescription,
+                ImagePane(id: item.id, path: item.path, status: item.status, version: item.modifiedAt, name: item.spokenDescription,
                           issues: [], zoom: $zoom, onClick: { model.cursor = id })
                 HStack(spacing: 8) {
                     GradeBadge(item: item)
@@ -216,6 +216,8 @@ struct CompareView: View {
 /// An image with zoom, pan and issue boxes. Boxes keep a constant line width at any zoom.
 struct ImagePane: View {
     @Environment(AppModel.self) private var model
+    /// Nil for a source photo.
+    var id: Int64?
     let path: String
     let status: FileStatus
     let version: Double
@@ -279,7 +281,7 @@ struct ImagePane: View {
         }
         .task(id: Request(path: path, status: status, version: version)) {
             do {
-                let loaded = try await ImageStore.shared.full(path: path, status: status, version: version)
+                let loaded = try await ImageStore.shared.full(path: path, status: status, version: version, saved: id.map(model.savedPreview))
                 try Task.checkCancellation()
                 image = loaded
                 failure = nil

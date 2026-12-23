@@ -8,6 +8,7 @@ struct LibrarySettings: View {
     @State private var isLeaving = false
     @State private var problem: LibraryProblem?
     @State private var sidecars: Int?
+    @State private var previews = PreviewStore.Status()
 
     struct MoveRequest: Identifiable {
         /// Back to the app's own folder on this Mac.
@@ -61,6 +62,24 @@ struct LibrarySettings: View {
                 }
                 .disabled(model.job != nil)
                 Section {
+                    Toggle("Save previews of images", isOn: Binding { model.setting("app_keep_previews") == "1" } set: { model.setSetting("app_keep_previews", $0 ? "1" : "0") })
+                    HStack {
+                        Text(previews.count == 0 ? "None saved" : "\(AppModel.count(previews.count, "preview")), \(previews.bytes.formatted(.byteCount(style: .file)))")
+                        Spacer()
+                        Button("Clear") { Task { await model.previews.clear(); previews = await model.previews.status } }.disabled(previews.count == 0)
+                    }
+                    if previews.isPaused { Text("No new previews are saved, because the library’s drive is nearly full or can’t be saved to.") }
+                } footer: {
+                    Text("Small copies, up to 1024 pixels, saved as you browse and analyze. Images then show faster, and iCloud images also show when you’re offline. \(model.isLibraryEncrypted ? "They are locked together with the library." : "Anyone who can open your files can see them.") A preview is deleted when its image goes to the Trash. Clear doesn’t touch your images, and new previews are saved while this is on.")
+                        .foregroundStyle(.secondary)
+                }
+                .task(id: model.phase) {
+                    while !Task.isCancelled {
+                        previews = await model.previews.status
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                }
+                Section {
                     Picker("Save sidecar files", selection: settingBinding(model, "sidecar_location")) {
                         Text("Beside each image").tag("beside")
                         Text("In a hidden folder").tag("hidden")
@@ -106,10 +125,10 @@ struct LibrarySettings: View {
     private var explanation: String {
         if model.location.isFixed { return "The library’s place is set by IMAGEORG_DB, so it can’t be moved here." }
         if isAway { return "The library can’t be reached. The main window shows why." }
-        let holds = "The library holds prompts, descriptions, notes, grades and copies of source photos. "
+        let holds = "The library holds prompts, descriptions, notes, grades, copies of source photos and small previews of your images. "
         return holds + (model.isLibraryEncrypted
-            ? "It is locked when you eject its drive or disk image, and readable while that is open. Your images themselves aren’t part of it."
-            : "Anyone who can open your files can read it. To lock it with a password, move it to an encrypted drive, or to an encrypted disk image you made in Disk Utility. Your images stay where they are.")
+            ? "It is locked when you eject its drive or disk image, and readable while that is open. The original images aren’t part of it."
+            : "Anyone who can open your files can read it. To lock it with a password, move it to an encrypted drive, or to an encrypted disk image you made in Disk Utility. The original images stay where they are.")
     }
 }
 

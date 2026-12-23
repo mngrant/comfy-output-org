@@ -17,12 +17,15 @@ from .indexer import sha256_file
 NOT_THE_SAME = "The copy doesn't match the library, so it won't be used. The library is unchanged. Try again, and check the drive if this keeps happening."
 
 
+PREVIEWS = "previews.noindex"  # made and looked after by the app; the engine only takes them along
+
+
 class _Stopped(Exception):
     pass
 
 
 def _photos(folder: Path) -> list[str]:
-    """Names of the finished source photo copies."""
+    """Names of the finished source photo copies, or previews."""
     if not folder.is_dir():
         return []
     return sorted(e.name for e in os.scandir(folder) if e.is_file(follow_symlinks=False) and not e.name.endswith(".part") and not e.name.startswith("."))
@@ -51,9 +54,10 @@ def settle(conn) -> None:
 def copy(conn, to: Path, opens_at: Path, stopped=lambda: False) -> dict | None:
     """Copy into `to`, then compare. The app keeps others from saving meanwhile; without it, a change shows up as a difference."""
     file, photos = to / "library.sqlite", _photos(library() / "sources")
+    previews = [n for n in _photos(library() / PREVIEWS) if n.endswith(".heic")]
     if file.exists() or (to / "sources").exists():
         raise EngineError("There is already a library in that place. Choose another.")
-    total = len(photos) + 1
+    total = len(photos) + len(previews) + 1
     emit("start", command="copy-library", total=total)
 
     def step(*_):
@@ -79,6 +83,18 @@ def copy(conn, to: Path, opens_at: Path, stopped=lambda: False) -> dict | None:
             with open(dst, "rb") as f:
                 os.fsync(f.fileno())
             emit("progress", done=n, total=total)
+        if previews:
+            (to / PREVIEWS).mkdir(mode=0o700)
+        for n, name in enumerate(previews, len(photos) + 2):
+            step()
+            # The app can make these again, so one that can't be read is left behind instead of stopping the move.
+            try:
+                data = (library() / PREVIEWS / name).read_bytes()
+            except OSError:
+                continue
+            (to / PREVIEWS / name).write_bytes(data)
+            if n % 50 == 0 or n == total:
+                emit("progress", done=n, total=total)
         return _compare(conn, to, opens_at, step)
     except _Stopped:
         emit("cancelled", done=0)

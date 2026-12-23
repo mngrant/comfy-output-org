@@ -362,6 +362,25 @@ struct AppModelTests {
         """#
     }
 
+    /// The originals are only here for a moment, so their previews have to be saved before they go.
+    @Test(.timeLimit(.minutes(1))) func previewsAreSavedBeforeBorrowedImagesGo() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let paths = (1...12).map { library.folder.appending(path: "cloud-\($0).png").path }
+        let model = try await ready(library) { db in
+            for (n, path) in paths.enumerated() { try db.addImage(Int64(n + 1), path: path, status: "cloud_only") }
+        }
+        let cloud = FakeCloud(library)
+        cloud.attach(to: model)
+        let start = model.cloudDownload.start, remove = model.cloudDownload.removeLocalCopy
+        model.cloudDownload.start = { try Synthetic.write(URL(fileURLWithPath: $0), width: 1500, height: 600); try start($0) }
+        model.cloudDownload.removeLocalCopy = { try FileManager.default.removeItem(atPath: $0); try remove($0) }
+        try library.writeEngine(FakeCloud.engine.replacingOccurrences(of: "/cloud/%", with: "%/cloud-%"))
+        await model.analyzeFromCloud(Array(1...12))
+        #expect(cloud.removed.count == 12 && !paths.contains(where: FileManager.default.fileExists(atPath:)))
+        #expect(await model.previews.status.count == 12)
+    }
+
     @Test(.timeLimit(.minutes(1))) func iCloudImagesAreBorrowedGradedAndReturned() async throws {
         let library = try TestLibrary()
         defer { library.remove() }

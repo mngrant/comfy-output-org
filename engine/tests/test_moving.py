@@ -83,6 +83,20 @@ def test_a_damaged_record_never_falls_back_to_the_usual_place(text):
     assert not (common.home() / "library.sqlite").exists()
 
 
+def test_previews_go_along_and_never_stop_a_move(tmp_path, plain, events):
+    here, to = common.library() / relocate.PREVIEWS, tmp_path / "moved"
+    here.mkdir()
+    for name in ("1-5250.heic", "2-5250c.heic", "3-1.heic", "half.tmp", "mine.txt"):
+        (here / name).write_bytes(name.encode())
+    (here / "3-1.heic").chmod(0)
+    to.mkdir()
+    assert relocate.copy(plain, to, to, never)
+    assert {p.name: p.read_bytes() for p in (to / relocate.PREVIEWS).iterdir()} == {n: n.encode() for n in ("1-5250.heic", "2-5250c.heic")}
+    (to / relocate.PREVIEWS / "1-5250.heic").unlink()
+    assert relocate.check(plain, to, to, never)  # they can be made again, so they aren't compared
+    assert all(e["done"] <= e["total"] for e in events() if e["event"] == "progress")
+
+
 def test_source_copies_go_with_the_library(tmp_path, plain):
     to = tmp_path / "moved"
     placed(plain, to)

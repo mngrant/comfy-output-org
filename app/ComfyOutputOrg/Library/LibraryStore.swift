@@ -240,7 +240,7 @@ final class LibraryStore {
             setAside = folder
         }
         try Self.write(Setup(id: draft.id, incoming: draft.incoming.path, isPlacing: true), to: setupFile)
-        for file in ["library.sqlite", "sources"] where files.fileExists(atPath: draft.incoming.appending(path: file).path) {
+        for file in ["library.sqlite", "sources", PreviewStore.folderName] where files.fileExists(atPath: draft.incoming.appending(path: file).path) {
             try files.moveItem(at: draft.incoming.appending(path: file), to: home.appending(path: file))
         }
         try await reached(.placed)
@@ -273,7 +273,7 @@ final class LibraryStore {
 
     /// Everything the app keeps in a library folder. Other files there are never touched.
     private static func files(in folder: URL) -> [URL] {
-        ["library.sqlite", "library.sqlite-wal", "library.sqlite-shm", "sources"].map { folder.appending(path: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
+        ["library.sqlite", "library.sqlite-wal", "library.sqlite-shm", "sources", PreviewStore.folderName].map { folder.appending(path: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// Taken after everything was written to the main file, and while nothing else can save to it.

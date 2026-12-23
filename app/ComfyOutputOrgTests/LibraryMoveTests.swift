@@ -232,6 +232,62 @@ struct LibraryMoveTests {
         }
     }
 
+    @Test(.timeLimit(.minutes(2))) func previewsMoveAlongAndLeaveWithTheirImage() async throws {
+        try await scene { s in
+            let model = s.model(), place = s.drive.appending(path: Self.name)
+            @MainActor func files(_ folder: URL) -> [String] { ((try? s.names(folder.appending(path: PreviewStore.folderName))) ?? []).sorted() }
+            @MainActor func look(_ n: Int) async throws {
+                let item = try #require(model.item(try s.id(model, n)))
+                await model.previews.make(item.id, path: item.path, status: item.status, version: item.modifiedAt)
+            }
+            try await s.fill(model)
+            for n in 1...3 { try await look(n) }
+            let made = files(s.home)
+            #expect(made.count == 3)
+            // One can't be read. It is only a preview, so the move goes on without it.
+            #expect(chmod(s.home.appending(path: "\(PreviewStore.folderName)/\(made[2])").path, 0) == 0)
+
+            await model.moveLibrary(LibraryMove(folder: s.drive, trashesOld: true))
+            try s.expectComplete(model, in: place, "\(String(describing: model.librarySummary))")
+            #expect(files(place) == Array(made.prefix(2)) && files(s.home).isEmpty)
+            #expect(await model.previews.status.count == 2)
+            for n in 1...3 { try await look(n) }
+            #expect(files(place) == made && files(s.home).isEmpty)
+
+            // An image in the Trash keeps no preview, and gets one again after Undo.
+            let id = try s.id(model, 2)
+            model.review(ReviewChange(decision: .reject), for: [id], named: "Reject")
+            await model.finishWrites()
+            let connection = try SQLiteConnection(path: model.location.database.path)
+            try connection.run("UPDATE images SET status = 'trashed' WHERE id = ?", [.int(id)])
+            await model.reload()
+            #expect(files(place).count == 2 && !files(place).contains { $0.hasPrefix("\(id)-") })
+            try connection.run("UPDATE images SET status = 'present' WHERE id = ?", [.int(id)])
+            connection.close()
+            await model.reload()
+            try await look(2)
+            #expect(files(place) == made)
+
+            // Off means no new ones. Clear removes the rest.
+            model.setSetting("app_keep_previews", "0")
+            await model.finishWrites()
+            await model.previews.clear()
+            try await look(1)
+            #expect(!s.exists(place.appending(path: PreviewStore.folderName)))
+            await model.reload()
+            try await look(1)
+            #expect(files(place).isEmpty)
+
+            // And back home, with some.
+            model.setSetting("app_keep_previews", "1")
+            await model.finishWrites()
+            try await look(1)
+            await model.moveLibrary(LibraryMove(trashesOld: true))
+            try s.expectComplete(model, in: s.home, "\(String(describing: model.librarySummary))")
+            #expect(files(s.home).count == 1 && !s.exists(place))
+        }
+    }
+
     /// Everything before the switch leaves the old library in use, whether that step fails or the app dies there.
     @Test(.timeLimit(.minutes(2)), arguments: [LibraryStore.Step.created, .copied, .checked, .placed], [false, true])
     func interruptedMove(at step: LibraryStore.Step, byCrash: Bool) async throws {
