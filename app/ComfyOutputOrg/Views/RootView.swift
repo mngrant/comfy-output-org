@@ -19,6 +19,10 @@ struct RootView: View {
                 } actions: {
                     Button("Try Again") { Task { await model.start() } }
                 }
+            case .locked(let problem):
+                LockedView(problem: problem)
+            case .moving:
+                LibraryMovingView()
             case .ready:
                 LibraryView()
             }

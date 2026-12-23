@@ -59,6 +59,11 @@ actor EngineClient {
         current?.cancel()
     }
 
+    /// Ends the engine at once. Finished work is already saved; only the current image is lost.
+    func kill() {
+        current?.kill()
+    }
+
     private func finished(_ run: EngineRun) {
         if current === run { current = nil }
     }
@@ -142,6 +147,11 @@ private final class EngineRun: @unchecked Sendable {
             return true
         }
         if shouldSignal { process.terminate() }  // SIGTERM
+    }
+
+    func kill() {
+        cancel()
+        if state.withLock({ $0.exitStatus == nil }) { Darwin.kill(process.processIdentifier, SIGKILL) }
     }
 
     private static func drain(_ pipe: Pipe, _ body: (Data) -> Void) {

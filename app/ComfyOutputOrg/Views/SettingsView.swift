@@ -6,6 +6,7 @@ struct SettingsView: View {
             Tab("General", systemImage: "gearshape") { GeneralSettings() }
             Tab("Grading", systemImage: "checkmark.seal") { GradingSettings() }
             Tab("Source Photos", systemImage: "person.crop.square") { SourceSettings() }
+            Tab("Library", systemImage: "lock.rectangle.stack") { LibrarySettings() }
             Tab("Health Check", systemImage: "stethoscope") { HealthPane() }
         }
         .frame(width: 580, height: 480)
@@ -40,7 +41,7 @@ private struct GeneralSettings: View {
                     Text("Don’t save").tag("off")
                 }
             } footer: {
-                Text("A sidecar is a small file with the grade, issues, settings and your review. It moves with its image.")
+                Text("A sidecar is a small text file with the prompt, grade, issues and your review. It moves with its image, and anyone who can open the folder can read it.")
                     .foregroundStyle(.secondary)
             }
             Section {
@@ -50,11 +51,6 @@ private struct GeneralSettings: View {
             } footer: {
                 Text("Copies are kept in the library on this Mac, so likeness can still be graded if the original is moved.")
                     .foregroundStyle(.secondary)
-            }
-            Section("Library") {
-                LabeledContent("Location") {
-                    Text(model.location.home.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                }
             }
         }
         .formStyle(.grouped)

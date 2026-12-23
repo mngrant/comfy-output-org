@@ -27,6 +27,9 @@ actor LibraryDatabase {
         guard version <= Self.supportedVersion else { throw OpenFailure.newerVersion }
     }
 
+    /// Moves everything into the main file, before the library is closed or copied.
+    func checkpoint() throws { try connection.execute("PRAGMA wal_checkpoint(TRUNCATE)") }
+
     // MARK: Reading
 
     func snapshot() throws -> LibrarySnapshot {

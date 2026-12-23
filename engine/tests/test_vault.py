@@ -149,24 +149,30 @@ def test_copy_stops_when_asked_and_never_replaces_a_library(tmp_path, plain):
     assert (to / "library.sqlite").read_bytes() == b"something"
 
 
-def test_nobody_can_write_while_it_is_copied(tmp_path, plain, monkeypatch):
+def test_a_change_made_while_it_is_copied_is_noticed(tmp_path, plain, monkeypatch):
     to = tmp_path / "to"
     to.mkdir()
-    tried = []
     real = relocate.shutil.copyfile
 
     def copyfile(a, b):
-        other = sqlite3.connect(common.home() / "library.sqlite", timeout=0)
-        try:
-            other.execute("UPDATE reviews SET rating=1")
-        except sqlite3.OperationalError as e:
-            tried.append(str(e))
+        other = sqlite3.connect(common.home() / "library.sqlite")
+        other.execute("UPDATE reviews SET rating=1")
+        other.commit()
         other.close()
         return real(a, b)
 
     monkeypatch.setattr(relocate.shutil, "copyfile", copyfile)
-    relocate.copy(plain, to, to, never)
-    assert tried == ["database is locked"]
+    with pytest.raises(EngineError, match="doesn't match"):
+        relocate.copy(plain, to, to, never)
+
+
+def test_it_can_be_copied_while_the_app_keeps_others_from_saving(tmp_path, plain):
+    to = tmp_path / "to"
+    to.mkdir()
+    app = sqlite3.connect(common.home() / "library.sqlite", isolation_level=None)
+    app.execute("BEGIN IMMEDIATE")
+    assert relocate.copy(plain, to, to, never)["images"] == 3
+    app.close()
 
 
 def test_a_full_disk_is_explained(tmp_path, plain, monkeypatch):

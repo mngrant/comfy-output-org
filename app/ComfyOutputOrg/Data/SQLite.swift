@@ -47,6 +47,7 @@ struct SQLRow {
 final class SQLiteConnection {
     private let handle: OpaquePointer
     private var statements: [String: OpaquePointer] = [:]
+    private var isClosed = false
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     init(path: String, create: Bool = false) throws {
@@ -62,10 +63,17 @@ final class SQLiteConnection {
         sqlite3_busy_timeout(handle, 5000)
         try execute("PRAGMA journal_mode = WAL")
         try execute("PRAGMA foreign_keys = ON")
+        try execute("PRAGMA temp_store = MEMORY")  // sorting must not spill prompts into a temporary file
     }
 
-    deinit {
+    deinit { close() }
+
+    /// Lets go of the file right away. Nothing can be read or written afterwards.
+    func close() {
+        guard !isClosed else { return }
+        isClosed = true
         statements.values.forEach { sqlite3_finalize($0) }
+        statements = [:]
         sqlite3_close_v2(handle)
     }
 

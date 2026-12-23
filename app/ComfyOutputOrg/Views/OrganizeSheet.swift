@@ -8,8 +8,8 @@ struct OrganizeSheet: View {
     /// Used by the layout check, which can't press buttons.
     var previewsAtOnce = false
 
-    @AppStorage("organizeTemplate") private var template = LayoutToken.presets[0].template
-    @AppStorage("organizeDestination") private var destination = ""
+    @State private var template = LayoutToken.presets[0].template
+    @State private var destination = ""
     @AppStorage("organizeRemovesCopies") private var removesCopies = true
     @State private var plan: OrganizePlan?
     @State private var planned: String?
@@ -45,7 +45,11 @@ struct OrganizeSheet: View {
         .padding(20)
         .frame(width: 760, height: 640)
         .interactiveDismissDisabled(isPlanning)
-        .task { if previewsAtOnce { await makePlan() } }
+        .task {
+            template = model.organizeChoice.template
+            destination = model.organizeChoice.destination
+            if previewsAtOnce { await makePlan() }
+        }
     }
 
     private var layoutBuilder: some View {
@@ -181,6 +185,7 @@ struct OrganizeSheet: View {
 
     private func makePlan() async {
         isPlanning = true
+        model.organizeChoice = AppModel.OrganizeChoice(template: template, destination: destination)
         problem = nil
         plan = nil
         let asked = request

@@ -72,11 +72,15 @@ final class AppModel {
         case starting, ready
         case needsEngine(String)
         case failed(String)
+        /// The encrypted library isn't open.
+        case locked(VaultProblem)
+        /// The library is being encrypted, moved or decrypted, so nothing can be changed.
+        case moving
     }
 
     // MARK: Library
 
-    private(set) var phase = Phase.starting
+    var phase = Phase.starting
     private(set) var items: [ImageItem] = []
     private(set) var roots: [LibraryRoot] = []
     private(set) var settings: [String: String] = [:]
@@ -120,7 +124,7 @@ final class AppModel {
 
     // MARK: Engine
 
-    private(set) var job: Job?
+    var job: Job?
     /// The analysis running now, or the last one.
     private(set) var live: LiveAnalysis?
     var notice: Notice?
@@ -149,18 +153,25 @@ final class AppModel {
     var isConfirmingFileUndo = false
     var rootToRemove: LibraryRoot?
 
-    let location: LibraryLocation
+    /// Changes when the library is encrypted, moved or opened.
+    var location: LibraryLocation
+    let vault: LibraryVault
+    /// What the last move of the library did.
+    var librarySummary: LibrarySummary?
+    @ObservationIgnored var libraryWatch: Task<Void, Never>?
     @ObservationIgnored let undoManager = UndoManager()
-    @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private let engine = EngineClient()
-    @ObservationIgnored private var database: LibraryDatabase?
+    @ObservationIgnored let defaults: UserDefaults
+    @ObservationIgnored let engine = EngineClient()
+    @ObservationIgnored var database: LibraryDatabase?
     @ObservationIgnored private var arrangeTask: Task<Void, Never>?
     @ObservationIgnored private var writeTask: Task<Void, Never>?
     /// Reviews changed while a reload was running. They win over what the reload read.
     @ObservationIgnored private var freshReviews: [Int64: Review] = [:]
 
-    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard) {
+    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard,
+         images: any DiskImaging = DiskImageTool(), passwords: any PasswordStoring = KeychainPasswords()) {
         self.location = location
+        vault = LibraryVault(home: location.home, images: images, passwords: passwords)
         self.defaults = defaults
         defaults.register(defaults: ["thumbnailSize": 180.0, "showIssueBoxes": true, "autoAdvance": true,
                                      "groups": [GroupKey.subject.rawValue], "sort": SortOrder.newest.rawValue])
@@ -179,6 +190,7 @@ final class AppModel {
 
     func start() async {
         phase = .starting
+        guard await openLibraryFile() else { return }
         if !FileManager.default.fileExists(atPath: location.database.path) {
             guard await createLibrary() else { return }
         }
@@ -203,6 +215,10 @@ final class AppModel {
     }
 
     private func createLibrary() async -> Bool {
+        guard !vault.isEncrypted else {
+            phase = .failed("The encrypted library opened, but there is no usable library file in it. Restore it from a backup, or choose another library in Settings > Library.")
+            return false
+        }
         switch await run("Setting up the library", ["init"]) {
         case .finished: return true
         case .cancelled: phase = .needsEngine("Setup was stopped. Try again when you’re ready.")
@@ -533,7 +549,7 @@ final class AppModel {
     // MARK: Engine jobs
 
     /// `offset` is set for one part of a longer job: that job's progress continues from there and it stays open afterwards.
-    private func run(_ title: String, _ arguments: [String], partFrom offset: Int? = nil) async -> JobOutcome {
+    func run(_ title: String, _ arguments: [String], partFrom offset: Int? = nil) async -> JobOutcome {
         let isPart = offset != nil
         guard isPart == (job != nil) else { return .failed(Self.plain(EngineFailure.busy)) }
         if !isPart {
@@ -566,11 +582,11 @@ final class AppModel {
             for try await event in events {
                 switch event {
                 case .start(_, let total):
-                    if !isPart { job?.total = total }
+                    if !isPart || phase == .moving { job?.total = total }
                 case .progress(let done, let total, _, let id):
                     jobReachedAnImage = true
                     if let offset {
-                        if arguments.first == "analyze" { job?.done = offset + done }
+                        if arguments.first == "analyze" { job?.done = offset + done } else if phase == .moving { job?.done = done }
                     } else {
                         job?.done = done
                         if let total { job?.total = total }
@@ -624,7 +640,7 @@ final class AppModel {
     /// Remembered across launches, so grades always end up matching the levels in Settings.
     @ObservationIgnored private var needsRegrade: Bool { didSet { defaults.set(needsRegrade, forKey: "needsRegrade") } }
     @ObservationIgnored private var backgroundTimer: Task<Void, Never>?
-    @ObservationIgnored private var backgroundTask: Task<Void, Never>?
+    @ObservationIgnored var backgroundTask: Task<Void, Never>?
 
     static let levelKeys: Set<String> = ["pass_at", "fail_below", "likeness_pass_cosine", "likeness_fail_cosine"]
 
@@ -685,7 +701,7 @@ final class AppModel {
         staleSidecars = []
         guard !ids.isEmpty, setting("sidecar_location") != "off" else { return true }
         do {
-            let file = try Self.writeIDs(ids)
+            let file = try writeIDs(ids)
             defer { try? FileManager.default.removeItem(at: file) }
             try await runQuietly(["sidecars", "--ids-file", file.path])
             return true
@@ -708,6 +724,7 @@ final class AppModel {
     /// What to ask before quitting while something runs. Nil when nothing would be interrupted.
     var quitWarning: (title: String, text: String)? {
         guard let job, !job.isStopping else { return nil }
+        if phase == .moving { return ("Quit before this finishes?", "“\(job.title)” is still running. If you quit now, your library stays as it was.") }
         let progress = job.total.map { $0 > 0 ? " \(job.done.formatted()) of \($0.formatted()) are done." : "" } ?? ""
         guard job.isAnalysis else {
             return ("Quit before this finishes?", "“\(job.title)” is still running.\(progress) Finished work is kept.")
@@ -728,6 +745,7 @@ final class AppModel {
         // Usually instant. The engine finishes on its own if it needs longer.
         let deadline = ContinuousClock.now + .seconds(3)
         while backgroundTask != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+        await closeLibraryFile()
     }
 
     /// Runs a job that changes the library, then reloads and says what happened.
@@ -737,7 +755,7 @@ final class AppModel {
         var idsFile: URL?
         if let ids {
             do {
-                let file = try Self.writeIDs(ids)
+                let file = try writeIDs(ids)
                 idsFile = file
                 arguments += ["--ids-file", file.path]
             } catch {
@@ -764,9 +782,9 @@ final class AppModel {
         }
     }
 
-    static func writeIDs(_ ids: [Int64]) throws -> URL {
-        let url = URL.temporaryDirectory.appending(path: "imageorg-ids-\(UUID().uuidString).txt")
-        try write(ids, to: url)
+    private func writeIDs(_ ids: [Int64]) throws -> URL {
+        let url = workFolder.appending(path: "imageorg-ids-\(UUID().uuidString).txt")
+        try Self.write(ids, to: url)
         return url
     }
 
@@ -939,10 +957,7 @@ final class AppModel {
 
     /// Local copies the app downloaded only to grade, with each file's stamp from before. Remembered across launches, so
     /// they are removed even if the app quits partway. Nothing outside this list is ever removed.
-    @ObservationIgnored private(set) var borrowed: [String: String] {
-        get { defaults.object(forKey: "borrowedFromCloud") as? [String: String] ?? [:] }
-        set { defaults.set(newValue, forKey: "borrowedFromCloud") }
-    }
+    @ObservationIgnored var borrowed: [String: String] = [:] { didSet { if borrowed != oldValue { saveBorrowed() } } }
 
     func cloudToAnalyze(_ ids: [Int64]) -> [Int64] { cloudOnly(ids).filter { item($0)?.isGraded == false } }
 
@@ -1033,7 +1048,7 @@ final class AppModel {
     }
 
     private func analyzePart(_ ids: [Int64], from offset: Int) async -> JobOutcome {
-        guard let file = try? Self.writeIDs(ids) else { return .failed("A temporary file couldn’t be written. Check that the disk isn’t full.") }
+        guard let file = try? writeIDs(ids) else { return .failed("A temporary file couldn’t be written. Check that the disk isn’t full.") }
         queueFile = file
         defer {
             queueFile = nil
@@ -1187,7 +1202,7 @@ final class AppModel {
     private func analyzeHere(_ ids: [Int64], again: Bool) async {
         guard job == nil else { return }
         let failure = "The analysis couldn’t finish"
-        guard let file = try? Self.writeIDs(ids) else {
+        guard let file = try? writeIDs(ids) else {
             alert = AlertMessage(title: failure, text: "A temporary file couldn’t be written. Check that the disk isn’t full, then try again.")
             return
         }
@@ -1221,10 +1236,10 @@ final class AppModel {
     }
 
     func makePlan(template: String, destination: String, ids: [Int64], removingCopies: Bool = false) async -> Result<OrganizePlan, PlanFailure> {
-        let planFile = Self.planFile
+        let planFile = planFile
         do {
             try? FileManager.default.removeItem(at: planFile)
-            let idsFile = try Self.writeIDs(movable(ids))
+            let idsFile = try writeIDs(movable(ids))
             defer { try? FileManager.default.removeItem(at: idsFile) }
             switch await run("Planning folders", ["plan", "--template", template, "--dest", destination,
                                                   "--ids-file", idsFile.path, "--out", planFile.path]
@@ -1240,10 +1255,10 @@ final class AppModel {
 
     struct PlanFailure: Error { let text: String }
 
-    static let planFile = URL.temporaryDirectory.appending(path: "imageorg-plan-\(ProcessInfo.processInfo.processIdentifier).json")
+    private var planFile: URL { workFolder.appending(path: "imageorg-plan-\(ProcessInfo.processInfo.processIdentifier).json") }
 
     func applyPlan() async {
-        if let plan = try? OrganizePlan.load(Self.planFile) {
+        if let plan = try? OrganizePlan.load(planFile) {
             let files = arriving(plan.moves.map(\.imageID), in: plan.dest)
             if let problem = spaceProblem(for: files, in: plan.dest) {
                 alert = AlertMessage(title: "Not enough space", text: problem)
@@ -1251,10 +1266,10 @@ final class AppModel {
             }
             await CloudPreviews.shared.willDownload(files.map(\.path))
         }
-        await perform("Moving images", ["apply", "--plan", Self.planFile.path], failure: "The images couldn’t be moved") { result in
+        await perform("Moving images", ["apply", "--plan", planFile.path], failure: "The images couldn’t be moved") { result in
             Self.fileNotice(result, moved: "moved", verb: "Moved")
         }
-        try? FileManager.default.removeItem(at: Self.planFile)
+        try? FileManager.default.removeItem(at: planFile)
     }
 
     /// Rejected images in the current list, on this Mac or only in iCloud. macOS moves those without a download.

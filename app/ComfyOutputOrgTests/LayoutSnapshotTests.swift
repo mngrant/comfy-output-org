@@ -115,7 +115,7 @@ struct LayoutSnapshotTests {
         END
         echo '{"event":"result","moves":3}'
         """#)
-        UserDefaults.standard.setVolatileDomain(["organizeDestination": "/Pictures/Sorted"], forName: UserDefaults.argumentDomain)
+        model.organizeChoice.destination = "/Pictures/Sorted"
         try await draw(OrganizeSheet(ids: [1, 2, 3], previewsAtOnce: true).environment(model), "organize-preview", dark: false, size: CGSize(width: 760, height: 640))
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
 

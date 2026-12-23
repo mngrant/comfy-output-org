@@ -49,20 +49,18 @@ def settle(conn) -> None:
 
 
 def copy(conn, to: Path, opens_at: Path, stopped=lambda: False) -> dict | None:
-    """Copy into `to`, then compare. Nobody else can change the library in the meantime."""
+    """Copy into `to`, then compare. The app keeps others from saving meanwhile; without it, a change shows up as a difference."""
     file, photos = to / "library.sqlite", _photos(library() / "sources")
     if file.exists() or (to / "sources").exists():
         raise EngineError("There is already a library in that place. Choose another.")
     total = len(photos) + 1
     emit("start", command="copy-library", total=total)
-    hold = sqlite3.connect(conn.execute("PRAGMA database_list").fetchone()["file"], timeout=5.0, isolation_level=None)
+
+    def step(*_):
+        if stopped():
+            raise _Stopped
+
     try:
-        hold.execute("BEGIN IMMEDIATE")
-
-        def step(*_):
-            if stopped():
-                raise _Stopped
-
         step()
         out = sqlite3.connect(file)
         try:
@@ -93,8 +91,6 @@ def copy(conn, to: Path, opens_at: Path, stopped=lambda: False) -> dict | None:
         busy = "locked" in str(e)
         raise EngineError("Something else is using the library. Wait for it to finish, then try again." if busy else
                           "The library couldn't be copied. It is unchanged. Check that both drives are connected and have space, then try again.") from e
-    finally:
-        hold.close()
 
 
 def check(conn, to: Path, opens_at: Path, stopped=lambda: False) -> dict | None:
