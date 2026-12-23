@@ -10,7 +10,7 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 | Faces, only if you turn on **Send faces too** | Your Runpod key (it goes to Runpod's API only, never into the pod) |
 
 - That is at most 10 close-ups per image (4 hands twice, 2 mouths), or 13 with faces.
-- A hand close-up in which more than a quarter of a face is visible stays on this Mac. Each of the two views is judged separately.
+- A hand close-up stays on this Mac if it shows more than a quarter of a face, or if a face fills more than a quarter of it. That goes for both of its views. This depends on the app finding the face.
 - A cropped face still shows who someone is. A mouth is part of a face, and a hand close-up can show clothing, background, or a face the app did not notice.
 - The connection is encrypted, but it ends at Runpod's web proxy, which runs on Cloudflare. Both could technically see what passes through ([Runpod's description](https://docs.runpod.io/pods/configuration/expose-ports)). The computer belongs to Runpod's Secure Cloud, in data centers, not to a private person.
 - An image's details show what was sent for it in the latest analysis, even if that analysis failed or was cut off.

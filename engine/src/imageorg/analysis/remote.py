@@ -38,7 +38,7 @@ AT_ONCE = 8  # as many as the pod works on together, see --max-num-seqs in pod/t
 PATIENCE = 95.0  # seconds for one close-up; Runpod's proxy gives up after 100
 _MAX_REPLY = 2_000_000
 _GIVE_UP_AFTER = 6  # failed views in a row, such as both views of three hands
-_FACE_SHARE = 0.25  # a hand close-up showing more of a face than this counts as a picture of the face
+_FACE_SHARE = 0.25  # a hand close-up counts as a picture of a face when it shows more of the face than this, or is more face than this
 
 
 class RemoteProblem(Exception):
@@ -313,7 +313,10 @@ class CloseUps:
     def _may_go(self, view: View) -> bool:
         if view.kind not in self._kinds:
             return False
-        return view.kind != "hand" or "face" in self._kinds or not any(covered(f, view.spot) > _FACE_SHARE for f in self._faces)
+        if view.kind != "hand" or "face" in self._kinds:
+            return True
+        # The whole close-up counts for both of its views. A large face can fill a picture that shows only a small part of it.
+        return not any(max(covered(face, part), covered(part, face)) > _FACE_SHARE for face in self._faces for part in (view.frame, view.spot))
 
     def _pod(self) -> tuple[dict | None, str]:
         note = read_note()

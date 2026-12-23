@@ -260,8 +260,15 @@ def test_a_hand_close_up_that_shows_a_face_stays_here(conn, image, runpod, ollam
     assert checks(0.7, 0.7, 0.1, 0.1) == [[here, here], [there, there]]
     # The second view is mirrored, but a face is looked for where it really is: this one is in the other hand's pictures.
     assert checks(0.2, 0.7, 0.1, 0.1) == [[there, there], [here, here]]
-    # At the edge of the wide view and outside the closer one: each view is judged by what it shows.
-    assert checks(0.6, 0.6, 0.04, 0.3) == [[here, there], [there, there]]
+    # At the edge of the wide view and outside the closer one: the close-up stays as a whole.
+    assert checks(0.6, 0.6, 0.04, 0.3) == [[here, here], [there, there]]
+    # A hand on the cheek in a tight portrait: the pictures are nothing but face, and yet hold little of it.
+    assert checks(0.5, 0.1, 0.5, 0.9) == [[here, here], [there, there]]
+    assert checks(0.0, 0.0, 1.0, 1.0) == [[here, here], [here, here]]
+    # A large face that fills about a third of the close-up, which holds a ninth of the face.
+    assert checks(0.5, 0.0, 0.4, 0.7) == [[here, here], [there, there]]
+    # A corner of a face is not a picture of it.
+    assert checks(0.5, 0.35, 0.4, 0.3) == [[there, there], [there, there]]
 
 
 def test_both_views_of_a_hand_go_once_each_with_their_own_enlargement(conn, image, runpod, ollama, monkeypatch):
