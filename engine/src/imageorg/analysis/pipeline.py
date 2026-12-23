@@ -10,7 +10,7 @@ from PIL import Image, ImageOps
 
 from .. import __version__
 from ..common import DEFAULTS, EngineError
-from . import findings, grading, likeness, ollama, prompts, vision
+from . import findings, grading, likeness, ollama, prompts, remote, vision
 from .images import CROP_SIDE, Box, ImageProblem, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
 from .people import People, face_frame
 
@@ -28,8 +28,8 @@ Tell = Callable[..., None]  # called with kind=… and details as each part of t
 
 
 def analyze_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: dict, quick: bool = False,
-                  tell: Tell | None = None) -> dict:
-    """Never raises for a bad image. Raises EngineError when no image could be analyzed at all."""
+                  tell: Tell | None = None, away: remote.CloseUps | None = None) -> dict:
+    """`away` is None unless the person agreed to send this image's close-ups to a rented GPU. Never raises for a bad image. Raises EngineError when no image could be analyzed at all."""
     settings = {**DEFAULTS, **{k: v for k, v in settings.items() if v not in (None, "")}}
     started = time.time()
     analysis = {
@@ -41,7 +41,7 @@ def analyze_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: di
     }
     issues: list[dict] = []
     try:
-        issues = _analyze(conn, image_row, settings, quick, analysis, tell)
+        issues = _analyze(conn, image_row, settings, quick, analysis, tell, away)
     except EngineError:
         raise
     except (ImageProblem, ollama.BadReply) as e:
@@ -88,7 +88,8 @@ def _count(n, word: str) -> str:
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tell | None) -> list[dict]:
+def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tell | None,
+             away: remote.CloseUps | None) -> list[dict]:
     model, prompt = settings["vision_model"], image["positive_prompt"]
     say = tell or (lambda **_: None)
     say(kind="open", model=model)
@@ -107,6 +108,8 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
     say(kind="plan", faces=[f.box for f in seen.faces], hands=[h.box for h in seen.hands],
         crops=[{"part": part, "box": frame} for part, frame in frames])
 
+    if away:
+        away.start(im, frames, [f.box for f in seen.faces])
     say(kind="look", step=1)
     def look(view: Image.Image, heard) -> dict:
         return ollama.ask(model, prompts.SYSTEM, prompts.full(prompt, image["is_composite"]), jpeg(fit(view, _FULL_SIDE)), prompts.FULL_SCHEMA, heard)
@@ -129,7 +132,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         record = {"kind": kind, "box": [round(v, 5) for v in frame]}
         raw["crops"].append(record)
         try:
-            _inspect_crop(model, prompt, im, kind, frame, record, tell)
+            _inspect_crop(model, prompt, im, kind, frame, record, tell, away)
         except ollama.BadReply as e:
             record["error"] = str(e)  # the full-image pass still stands
             say(kind="note", text="No usable answer, so this close-up doesn’t count.")
@@ -158,7 +161,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
 
 
 def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, frame: Box, record: dict,
-                  tell: Tell | None) -> list[dict]:
+                  tell: Tell | None, away: remote.CloseUps | None = None) -> list[dict]:
     ask, schema, categories = {
         "face": (prompts.face, prompts.FACE_SCHEMA, prompts.FACE_CATEGORIES),
         "hand": (prompts.hand, prompts.HAND_SCHEMA, prompts.HAND_CATEGORIES),
@@ -168,7 +171,11 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
     def look(im: Image.Image, frame: Box, heard) -> tuple[dict, float]:
         part = crop(im, frame, CROP_SIDE)
         factor = part.width / max(1.0, frame[2] * im.width)
-        return ollama.ask(model, prompts.SYSTEM, ask(prompt, factor), jpeg(part), schema, heard), factor
+
+        def here() -> dict:
+            return ollama.ask(model, prompts.SYSTEM, ask(prompt, factor), jpeg(part), schema, heard)
+
+        return (away.ask(kind, part, factor, record, heard, tell, here) if away else here()), factor
 
     record["answer"], factor = look(im, frame, _listener(tell, categories, f"vlm:{kind}", frame))
     record["enlarged"] = round(factor, 2)

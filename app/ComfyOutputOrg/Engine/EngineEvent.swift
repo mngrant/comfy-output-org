@@ -7,6 +7,8 @@ enum EngineEvent: Sendable, Equatable {
     case warning(message: String, path: String?)
     /// One moment of an analysis, for the live view.
     case live(JSONValue)
+    /// How the rented GPU is doing.
+    case remote(JSONValue)
     case result(JSONValue)
     case cancelled(done: Int?)
     case error(message: String)
@@ -29,6 +31,8 @@ enum EngineEvent: Sendable, Equatable {
             self = .warning(message: json["message"]?.string ?? "Something needs a look.", path: json["path"]?.string)
         case "live":
             self = .live(json)
+        case "remote":
+            self = .remote(json)
         case "result":
             self = .result(json)
         case "cancelled":

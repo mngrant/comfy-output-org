@@ -1,0 +1,251 @@
+import Foundation
+import Testing
+@testable import ComfyOutputOrg
+
+/// The app's part of the rented GPU, with a pretend engine and a pretend Keychain. Nothing here can reach Runpod.
+@MainActor
+struct RentedGPUTests {
+    private static let key = "account-key-for-tests"
+
+    /// Notes what each command got on standard input. `remote run` behaves like the real one: it ends on SIGTERM or when its input closes.
+    static let engine = #"""
+    D="$(dirname "$DB")"; A=""
+    case "$CMD" in
+    remote)
+      read -r LINE
+      ACTION="${ARGS##* }"
+      echo "$LINE" >> "$D/input-$ACTION.txt"
+      case "$ACTION" in
+      check) [ -f "$D/no-gpu" ] && { echo '{"event":"error","message":"No GPU from your list can be rented."}'; exit 1; }
+             echo '{"event":"result","gpu":"NVIDIA L40","name":"L40","price":0.82,"pods":0}';;
+      stop) rm -f "$D/rented-pod.json"; echo '{"event":"result","deleted":1}';;
+      run)
+        finish() { echo "$1" > "$D/ended.txt"; rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"stopped","cost":0.21}'; exit 0; }
+        trap 'finish term' TERM
+        touch "$D/rented-pod.json"
+        echo '{"event":"remote","state":"ready","gpu":"L40","price":0.82,"limit":1.0,"cost":0.01,"seconds":60}'
+        [ -f "$D/crash" ] && exit 3
+        [ -f "$D/limit" ] && { echo '{"event":"result","ended":"The spending limit was reached.","cost":1}'; rm -f "$D/rented-pod.json"; echo limit > "$D/ended.txt"; exit 0; }
+        trap 'finish closed' USR1
+        ( cat; kill -USR1 $$ ) > /dev/null 2>&1 <&0 &
+        while true; do sleep 0.05; done;;
+      esac;;
+    analyze)
+      LINE=""; case "$ARGS" in *--remote*) read -r LINE; cp "${ARGS##*--remote }" "$D/agreed.txt";; esac
+      echo "$LINE" >> "$D/input-analyze.txt"
+      echo '{"event":"start","total":2}'
+      while [ -f "$D/hold" ]; do sleep 0.05; done
+      echo '{"event":"result","analyzed":2,"failed":0,"skipped":0}';;
+    *) echo '{"event":"result"}';;
+    esac
+    """#
+
+    private func prepared(_ settings: [String: String] = ["remote_enabled": "1", "remote_min_images": "2"], key: String? = Self.key) async throws -> (TestLibrary, AppModel) {
+        let library = try TestLibrary()
+        try library.create { db in
+            for id in 1...4 { try db.addImage(Int64(id)) }
+            for (k, v) in settings { try db.run("INSERT INTO settings VALUES (?, ?)", [.text(k), .text(v)]) }
+        }
+        try library.writeEngine(Self.engine)
+        let model = library.model(keys: MemoryKeyStore(key))
+        await model.start()
+        await model.settle()
+        return (library, model)
+    }
+
+    private func until(_ what: String = "", _ condition: () -> Bool) async throws {
+        for _ in 0..<1000 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(condition(), "Timed out \(what)")
+    }
+
+    private func touch(_ library: TestLibrary, _ name: String) throws { try Data().write(to: library.folder.appending(path: name)) }
+    private func has(_ library: TestLibrary, _ name: String) -> Bool { FileManager.default.fileExists(atPath: library.folder.appending(path: name).path) }
+
+    @Test func offByDefaultChangesNothing() async throws {
+        let (library, model) = try await prepared(["remote_min_images": "1"])
+        defer { library.remove() }
+        #expect(!model.rented.isOn && model.setting("remote_faces") == "0")
+        model.analyze([1, 2, 3])
+        try await until { model.notice != nil && model.job == nil }
+        #expect(model.rented.question == nil && model.rented.status == nil)
+        #expect(!library.text("calls.txt").contains("remote"))
+    }
+
+    @Test(arguments: ["few", "quick", "no key"]) func doesNotAskWhenItCannotHelp(_ why: String) async throws {
+        let (library, model) = try await prepared(key: why == "no key" ? nil : Self.key)
+        defer { library.remove() }
+        if why == "quick" { model.quickAnalysis = true }
+        model.analyze(why == "few" ? [1] : [1, 2, 3])
+        try await until { model.notice != nil && model.job == nil }
+        #expect(!library.text("calls.txt").contains("remote"))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func asksThenRentsAndDeletesAtTheEnd() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        try touch(library, "hold")
+        model.analyze([1, 2, 3])
+        try await until("asking") { model.rented.question != nil }
+        #expect(model.job == nil && !library.text("calls.txt").contains(" analyze "))  // nothing starts before the answer
+        let question = try #require(model.rented.question)
+        let text = RentedGPUQuestion.text(question, model)
+        #expect(text.contains("3 images") && text.contains("L40") && text.contains("$0.82") && text.contains("$1.00") && !text.contains("faces"))
+
+        model.rented.answer(question, useGPU: true)
+        try await until("ready") { model.rented.status?.state == .ready && model.job != nil && library.text("input-analyze.txt") != "" }
+        model.addToQueue([4])  // joins later, so it may not send anything
+        #expect(model.rented.status?.gpu == "L40" && (model.rented.status?.cost(at: .now) ?? 0) > 0.01)
+        #expect(library.text("agreed.txt").split(separator: "\n") == ["1", "2", "3"])
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until("deleted") { model.rented.status == nil && model.notice?.text.contains("cost about $0.21") == true }
+        #expect(library.text("ended.txt") == "term\n" && !has(library, "rented-pod.json"))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func keysTravelOnlyThroughThePipe() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        model.analyze([1, 2])
+        try await until { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until { model.rented.status == nil && library.text("ended.txt") != "" && model.job == nil }
+        struct Keys: Decodable { let api_key: String?, pod_key: String? }
+        func keys(_ name: String) throws -> Keys { try JSONDecoder().decode(Keys.self, from: Data(library.text("input-\(name).txt").utf8)) }
+        let run = try keys("run"), analysis = try keys("analyze")
+        let podKey = try #require(run.pod_key)
+        #expect(run.api_key == Self.key && podKey.count == 64)
+        #expect(analysis.api_key == nil && analysis.pod_key == podKey)  // the analysis never gets the Runpod key
+        #expect(!library.text("calls.txt").contains(podKey) && !library.text("calls.txt").contains(Self.key))
+        let stored = try Data(contentsOf: library.database) + ((try? Data(contentsOf: URL(fileURLWithPath: library.database.path + "-wal"))) ?? Data())
+        #expect(stored.range(of: Data(podKey.utf8)) == nil && stored.range(of: Data(Self.key.utf8)) == nil)
+    }
+
+    @Test func answeringThisMacOnlySendsNothing() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        model.analyze([1, 2])
+        try await until { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: false)
+        try await until { model.notice != nil && model.job == nil }
+        #expect(!library.text("calls.txt").contains("remote run") && !library.text("calls.txt").contains("--remote"))
+    }
+
+    @Test func noGPUMeansThisMacWithAMessage() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        try touch(library, "no-gpu")
+        model.analyze([1, 2])
+        try await until { model.notice != nil && model.job == nil }
+        #expect(model.alert?.text.contains("on this Mac instead") == true && model.rented.question == nil && !library.text("calls.txt").contains("--remote"))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["pod button", "stop", "quit"]) func everyWayOutDeletesThePod(_ way: String) async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        try touch(library, "hold")
+        model.analyze([1, 2])
+        try await until { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until { model.rented.status?.state == .ready && model.job != nil }
+        switch way {
+        case "pod button": model.rented.stop()
+        case "stop": model.stopJob()
+        default: await model.prepareToQuit()
+        }
+        try await until("deleting") { model.rented.status == nil }
+        #expect(library.text("ended.txt") == "term\n" && !has(library, "rented-pod.json"))
+        if way == "pod button" { #expect(model.job != nil && model.job?.isStopping == false) }  // the analysis goes on here
+        try? FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until { model.job == nil }
+    }
+
+    @Test func aLimitEndsTheRentalAndSaysSo() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        try touch(library, "limit")
+        model.analyze([1, 2])
+        try await until { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until { model.notice?.text.contains("spending limit") == true }
+        #expect(model.rented.status == nil && model.rented.analyzeArguments.isEmpty)
+    }
+
+    @Test func aBrokenEngineDoesNotLeaveThePodBehind() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        try touch(library, "crash")
+        model.analyze([1, 2])
+        try await until { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until { model.alert != nil && model.rented.status == nil && model.job == nil }
+        #expect(!has(library, "rented-pod.json") && library.text("calls.txt").contains("remote stop"))
+    }
+
+    @Test func aPodLeftByACrashIsDeletedAtLaunch() async throws {
+        let (library, _) = try await prepared()
+        defer { library.remove() }
+        try touch(library, "rented-pod.json")
+        let next = library.model(keys: MemoryKeyStore(Self.key))
+        await next.start()
+        try await until { next.notice?.text.contains("deleted now") == true }
+        #expect(!has(library, "rented-pod.json"))
+
+        try touch(library, "rented-pod.json")
+        let without = library.model()
+        await without.start()
+        try await until { without.alert != nil }
+        #expect(without.alert?.text.contains("console.runpod.io") == true)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func theEngineNoticesWhenTheAppIsGone() async throws {
+        // The app's end of the pipe closes with the app. Here a shell stands in for it.
+        let library = try TestLibrary()
+        defer { library.remove() }
+        try library.writeEngine(Self.engine)
+        let app = Process()
+        app.executableURL = URL(fileURLWithPath: "/bin/bash")
+        app.arguments = ["-c", "(echo '{}'; sleep 0.5) | '\(library.executable.path)' --db '\(library.database.path)' remote run"]
+        app.standardOutput = FileHandle.nullDevice
+        try app.run()
+        try await until { library.text("ended.txt") == "closed\n" }
+    }
+
+    @Test func inputPipeStaysOpenAndADeadEngineIsHarmless() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        try library.writeEngine(#"read -r A; ( cat; echo '{"event":"error","message":"closed"}' ) <&0 & sleep 0.5; kill $!; echo '{"event":"result"}'"#)
+        var last: EngineEvent?
+        for try await event in try await EngineClient().run(["--db", "x", "y"], executable: library.executable, input: Data("a\n".utf8)) { last = event }
+        #expect(last == .result(.object(["event": .string("result")])))
+        try library.writeEngine("exec 0<&-; echo '{\"event\":\"result\"}'")
+        for try await _ in try await EngineClient().run(["--db", "x", "y"], executable: library.executable, input: Data(repeating: 65, count: 60_000)) {}
+    }
+
+    @Test func testConnectionAndKey() async throws {
+        let (library, model) = try await prepared(key: nil)
+        defer { library.remove() }
+        model.rented.lookForKey()
+        #expect(!model.rented.hasKey)
+        await model.rented.testConnection()
+        #expect(model.rented.connection == .failed("There is no Runpod key yet. Add it in Settings > Rented GPU."))
+        try model.rented.saveKey("  \(Self.key)\n")
+        #expect(model.rented.hasKey && model.rented.connection == .untested)
+        await model.rented.testConnection()
+        #expect(model.rented.connection == .works(.init(gpu: "L40", price: 0.82)))
+        #expect(library.text("input-check.txt") == "{\"api_key\":\"\(Self.key)\"}\n")
+        try model.rented.removeKey()
+        #expect(!model.rented.hasKey && model.rented.connection == .untested)
+    }
+
+    @Test func realKeychainIsOutOfReachInTests() {
+        #expect(!KeychainKeyStore().hasKey)
+        #expect(throws: KeychainKeyStore.Failure.self) { try KeychainKeyStore().save("x") }
+    }
+
+    @Test func detailsSayWhereCloseUpsWereChecked() throws {
+        let raw = #"{"crops":[{"kind":"face","checks":[{"on":"mac","sent":false}]},{"kind":"hand","checks":[{"on":"runpod","sent":true},{"on":"mac","sent":true}]},{"kind":"hand","checks":[{"on":"mac","sent":true}]},{"kind":"mouth"}]}"#
+        let places = CloseUpPlace.read(raw)
+        #expect(places.count == 3)
+        #expect(CloseUpPlace.summary(places) == "Close-ups checked on a rented GPU: 1 hand; checked on this Mac: 1 face and 1 hand. Sent without a usable answer: 1 hand.")
+        #expect(CloseUpPlace.summary(CloseUpPlace.read(#"{"crops":[{"kind":"hand"}]}"#)) == nil && CloseUpPlace.read("junk").isEmpty)
+    }
+}

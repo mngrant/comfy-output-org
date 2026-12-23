@@ -1,0 +1,311 @@
+"""Opt-in: sends close-ups to a GPU you rent on Runpod. The only code in this package that sends anything off this Mac.
+
+What leaves: the pixels of one close-up as a fresh JPEG, and our own fixed question. Never a whole image, a file name,
+a path, a prompt or metadata. Where it may go: Runpod's API, and the one pod this app created. ollama.py is separate and
+stays limited to this Mac.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.client
+import io
+import json
+import os
+import re
+import select
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+
+from PIL import Image
+
+from ..common import home
+from . import prompts
+from .images import CROP_SIDE, Box, covered, crop, jpeg
+from .ollama import Pieces, _NoRedirect
+
+API = "https://api.runpod.io/v2"
+POD = "https://{id}-8000.proxy.runpod.net"
+PREFIX = "comfy-output-org-"
+SERVED = "close-ups"  # what the model is called inside the pod
+AT_ONCE = 6
+PATIENCE = 95.0  # seconds for one close-up; Runpod's proxy gives up after 100
+_MAX_REPLY = 2_000_000
+_GIVE_UP_AFTER = 3  # failures in a row
+_FACE_SHARE = 0.25  # a hand close-up showing more of a face than this counts as a picture of the face
+
+
+class RemoteProblem(Exception):
+    """The rented GPU or Runpod could not be used. The message is for the person. `status` is 0 when nothing answered."""
+
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
+
+
+# No proxies, no redirects, certificates always checked.
+_opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+
+def pod_address(pod_id: str) -> str:
+    if not re.fullmatch(r"[a-z0-9]{6,40}", pod_id):
+        raise RemoteProblem("Runpod gave the pod an unexpected name, so nothing is sent to it.")
+    return POD.format(id=pod_id)
+
+
+def call_api(key: str, method: str, path: str, body: dict | None = None, headers: dict | None = None, timeout: float = 30) -> dict:
+    """Runpod's own API. The only place the account key goes."""
+    return _call(API + path, key, method, body, headers, timeout)
+
+
+def call_pod(pod_id: str, key: str, path: str, body: dict | None = None, timeout: float = PATIENCE) -> dict:
+    """Our program in the rented pod. Gets the key made for that pod, never the account key."""
+    return _call(pod_address(pod_id) + path, key, "GET" if body is None else "POST", body, None, timeout)
+
+
+def _call(url: str, key: str, method: str, body: dict | None, headers: dict | None, timeout: float) -> dict:
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data, {
+        "Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": "close-ups/1",
+        **({"Content-Type": "application/json"} if data else {}), **(headers or {})}, method=method)
+    try:
+        with _opener.open(request, timeout=timeout) as response:
+            reply, end = b"", time.monotonic() + timeout
+            while len(reply) <= _MAX_REPLY and (part := response.read1(65536)):
+                reply += part
+                if time.monotonic() > end:  # a server that dribbles must not hold anyone up
+                    raise TimeoutError
+    except urllib.error.HTTPError as e:
+        with e:
+            raise RemoteProblem(_plain(e.code), e.code) from None
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        reason = getattr(e, "reason", e)
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise RemoteProblem("The server could not prove who it is, so nothing was sent.") from None
+        raise RemoteProblem("The connection failed or took too long.") from None
+    if len(reply) > _MAX_REPLY:
+        raise RemoteProblem("The answer was far too long.")
+    if not reply:
+        return {}
+    try:
+        answer = json.loads(reply)
+    except (ValueError, RecursionError):
+        answer = None
+    if not isinstance(answer, dict):
+        raise RemoteProblem("The answer could not be read.")
+    return answer
+
+
+def _plain(status: int) -> str:
+    return {
+        401: "Runpod did not accept the key. Check it in Settings.",
+        402: "Your Runpod balance is too low to rent a GPU.",
+        403: "The Runpod key is not allowed to do this. Check its permissions.",
+        429: "Runpod asked to slow down. Try again in a minute.",
+    }.get(status, f"Runpod answered with an error ({status}).")
+
+
+# ---- keys and the note about the current pod ----
+
+def read_keys(wait: float = 10) -> dict[str, str]:
+    """One JSON line on standard input: {"api_key": …, "pod_key": …}. Keys never travel as arguments, files or variables."""
+    line, end, source = b"", time.monotonic() + wait, sys.stdin.fileno()
+    while not line.endswith(b"\n") and len(line) < 10_000:
+        if not select.select([source], [], [], max(0.0, end - time.monotonic()))[0]:
+            break
+        byte = os.read(source, 1)
+        if not byte:
+            break
+        line += byte
+    try:
+        keys = json.loads(line)
+        return {k: v for k, v in keys.items() if isinstance(v, str) and v}
+    except (ValueError, AttributeError):
+        return {}
+
+
+def pod_name(pod_key: str) -> str:
+    """Ties the pod to its key without giving the key away."""
+    return PREFIX + hashlib.sha256(pod_key.encode()).hexdigest()[:16]
+
+
+def note_path() -> Path:
+    return home() / "rented-pod.json"
+
+
+def read_note() -> dict | None:
+    """What is known about the pod this app rented. Holds no keys. Written by rental.py."""
+    try:
+        note = json.loads(note_path().read_text())
+        return note if str(note["name"]).startswith(PREFIX) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+# ---- close-ups ----
+
+def question(kind: str, factor: float) -> tuple[str, dict]:
+    """The fixed question and answer shape. The image's own prompt is always left out."""
+    return getattr(prompts, kind)(None, factor), getattr(prompts, f"{kind.upper()}_SCHEMA")
+
+
+def clean_jpeg(part: Image.Image) -> bytes:
+    """Pixels only: a new picture, so no EXIF, profile, comment or text can come along."""
+    bare = Image.new("RGB", part.size)
+    bare.paste(part)
+    return jpeg(bare)
+
+
+def request_body(kind: str, picture: bytes, factor: float) -> dict:
+    text, schema = question(kind, factor)
+    return {
+        "model": SERVED, "temperature": 0, "seed": 1, "max_tokens": 1500,
+        "messages": [
+            {"role": "system", "content": prompts.SYSTEM},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(picture).decode()}},
+                {"type": "text", "text": text},
+            ]},
+        ],
+        "response_format": {"type": "json_schema", "json_schema": {"name": kind, "schema": schema}},
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def fits(value, schema: dict) -> bool:
+    """The parts of JSON Schema that prompts.py uses. A rented computer's answer is checked before it counts."""
+    match schema["type"]:
+        case "object":
+            return isinstance(value, dict) and set(value) == set(schema["properties"]) and all(
+                fits(value[k], s) for k, s in schema["properties"].items())
+        case "array":
+            return isinstance(value, list) and len(value) <= schema.get("maxItems", 100) and all(fits(v, schema["items"]) for v in value)
+        case "boolean":
+            return isinstance(value, bool)
+        case "string":
+            return isinstance(value, str) and len(value) <= 2000 and value in schema.get("enum", (value,))
+        case kind:
+            right = isinstance(value, int if kind == "integer" else (int, float)) and not isinstance(value, bool)
+            return right and schema.get("minimum", value) <= value <= schema.get("maximum", value)
+
+
+class _Question:
+    """One close-up on its way. Runs in a thread that can never keep the engine from ending."""
+
+    def __init__(self, pod: dict, key: str, picture: bytes, kind: str, factor: float, gate: threading.Semaphore):
+        self.id, self.model = _identity(kind, picture, factor), pod.get("model")
+        self.sent, self.text, self.answer, self.problem = False, "", None, ""
+        self._done, self._end = threading.Event(), time.monotonic() + PATIENCE
+        self._args = pod["id"], key, request_body(kind, picture, factor), question(kind, factor)[1], gate
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        pod_id, key, body, schema, gate = self._args
+        try:
+            with gate:
+                left = self._end - time.monotonic()
+                if left < 1:
+                    raise RemoteProblem("The rented GPU was too busy.")
+                self.sent = True
+                reply = call_pod(pod_id, key, "/v1/chat/completions", body, timeout=left)
+            choice = reply["choices"][0]
+            text = choice["message"]["content"]
+            answer = json.loads(text)
+            if choice.get("finish_reason") != "stop" or not fits(answer, schema):
+                raise ValueError
+            self.text, self.answer = text, answer
+        except RemoteProblem as e:
+            self.problem = str(e)
+        except (LookupError, TypeError, ValueError, RecursionError):
+            self.problem = "The rented GPU gave no usable answer."
+        finally:
+            self._args = None
+            self._done.set()
+
+    def wait(self) -> None:
+        """Never longer than PATIENCE after the close-up was handed over."""
+        if not self._done.wait(max(0.0, self._end - time.monotonic()) + 1):
+            self.problem = "The rented GPU took too long."
+
+
+def _identity(kind: str, picture: bytes, factor: float) -> tuple:
+    return kind, round(factor, 4), hashlib.sha256(picture).digest()
+
+
+class CloseUps:
+    """Asks the rented GPU, and falls back to this Mac for anything it can't answer."""
+
+    def __init__(self, pod_key: str, settings: dict):
+        self._key, self._name = pod_key, pod_name(pod_key)
+        self._kinds = {"hand", "mouth"} | ({"face"} if settings.get("remote_faces") == "1" else set())
+        self._gate = threading.Semaphore(AT_ONCE)
+        self._ahead: dict[tuple, _Question] = {}  # by kind and place
+        self._faces: list[Box] = []
+        self._told: set[str] = set()
+        self._failures = 0
+
+    def start(self, im: Image.Image, frames: list[tuple[str, Box]], faces: list[Box]) -> None:
+        """A new image: send its close-ups now, while the model on this Mac looks at the whole picture."""
+        self._ahead, self._faces, self._told = {}, faces, set()
+        pod, _ = self._pod()
+        for kind, frame in frames:
+            if pod and self._may_go(kind, frame):
+                part = crop(im, frame, CROP_SIDE)
+                self._ahead[kind, _spot(frame)] = self._send(pod, kind, part, part.width / max(1.0, frame[2] * im.width))
+
+    def ask(self, kind: str, part: Image.Image, factor: float, record: dict, heard, tell, here: Callable[[], dict]) -> dict:
+        """`here` asks the model on this Mac. Notes in `record` where the close-up was checked."""
+        check = {"on": "mac", "sent": False}
+        record.setdefault("checks", []).append(check)
+        if not self._may_go(kind, tuple(record["box"])):
+            return here()
+        pod, why = self._pod()
+        asked = self._ahead.pop((kind, _spot(record["box"])), None)
+        if asked and asked.id != _identity(kind, clean_jpeg(part), factor):
+            check["sent"], asked = True, None  # another view of the same place went out earlier
+        if asked is None and pod:
+            asked = self._send(pod, kind, part, factor)
+        if asked:
+            asked.wait()
+            check["sent"], why = check["sent"] or asked.sent, asked.problem
+            if asked.answer is not None:
+                self._failures = 0
+                check.update(on="runpod", model=asked.model)
+                if heard:
+                    for piece in Pieces().feed(asked.text):
+                        heard(piece)
+                return asked.answer
+            self._failures += 1
+        if tell and why not in self._told:
+            self._told.add(why)
+            tell(kind="note", text=f"{why} This Mac checks the close-up instead.")
+        return here()
+
+    def _may_go(self, kind: str, frame: Box) -> bool:
+        if kind not in self._kinds:
+            return False
+        return kind != "hand" or "face" in self._kinds or not any(covered(f, frame) > _FACE_SHARE for f in self._faces)
+
+    def _pod(self) -> tuple[dict | None, str]:
+        note = read_note()
+        if self._failures >= _GIVE_UP_AFTER:
+            return None, "The rented GPU failed several times, so it is not used any more."
+        if not note or note["name"] != self._name or note.get("state") == "ending" or not note.get("id"):
+            return None, "There is no rented GPU at the moment."
+        if note.get("state") != "ready":
+            return None, "The rented GPU is still starting."
+        return note, ""
+
+    def _send(self, pod: dict, kind: str, part: Image.Image, factor: float) -> _Question:
+        return _Question(pod, self._key, clean_jpeg(part), kind, factor, self._gate)
+
+
+def _spot(box) -> tuple:
+    return tuple(round(v, 5) for v in box)

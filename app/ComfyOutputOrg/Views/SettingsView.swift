@@ -6,6 +6,7 @@ struct SettingsView: View {
             Tab("General", systemImage: "gearshape") { GeneralSettings() }
             Tab("Grading", systemImage: "checkmark.seal") { GradingSettings() }
             Tab("Source Photos", systemImage: "person.crop.square") { SourceSettings() }
+            Tab("Rented GPU", systemImage: "network") { RemoteSettings() }
             Tab("Health Check", systemImage: "stethoscope") { HealthPane() }
         }
         .frame(width: 580, height: 480)
@@ -279,7 +280,7 @@ struct HealthActions: View {
                 }
             }
             .disabled(model.job != nil)
-            Text("Face models download once from the internet. Your images are never sent anywhere.")
+            Text("Face models download once from the internet. Your images stay on this Mac unless you turn on Rented GPU.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }

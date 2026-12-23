@@ -1,10 +1,10 @@
 # Comfy Output Org: design and contract
 
 ## Intent
-Review, grade, group, organize, and purge ComfyUI outputs on one Mac. All AI is local. Nothing leaves the machine.
+Review, grade, group, organize, and purge ComfyUI outputs on one Mac. All AI is local and nothing leaves the machine, with one opt-in: close-ups on a rented GPU (see [below](#rented-gpu)).
 
 - **Shape:** Swift app + Python engine. Grouping happens in the app; files move only on request.
-- **Never:** delete or move a file automatically; permanently delete (Trash only); use an Ollama `:cloud` model or a non-loopback host; guess a likeness grade when the source is missing or ambiguous; store face embeddings.
+- **Never:** delete or move a file automatically; permanently delete (Trash only); use an Ollama `:cloud` model or a non-loopback host; send anything anywhere without the rented-GPU setting and a yes for that run; guess a likeness grade when the source is missing or ambiguous; store face embeddings.
 - iCloud "dataless" files (`st_flags & 0x40000000`) are never read unless the user passes `--include-cloud`, because reading downloads them. The app shows Quick Look previews of them (`CloudPreviews.swift`) and downloads originals only on request.
 
 ## Parts
@@ -28,6 +28,7 @@ Every line has `event`:
 - `{"event":"live","image_id":12,"path":"/…","kind":"…", …}` during `analyze`, for the live view. Kinds, in order: `open` (`model`), `plan` (`faces`, `hands`: boxes; `crops`: `[{"part":"face"|"mouth"|"hand","box":[x,y,w,h]}]`), then for each step `look` (`step`: 1 = whole image, then one per crop, then likeness) followed by any `note` (`text`), `found` (`issue`, columns as in `issues`) and `again` (the answer was unusable; drop what this step said), and last `graded` (`grade, letter, verdict, summary, likeness, issues, ruled_out`: descriptions that a closer look did not confirm). `found` is what the model said; `graded.issues` is what counted
 - `{"event":"result", …command-specific…}` (always last on success)
 - `{"event":"cancelled","done":40}`
+- `{"event":"remote","state":"starting"|"ready"|"ending"|"ended","gpu":"L40","price":0.82,"limit":1.0,"cost":0.05,"seconds":210,"message":"…"}` during `remote run`. `price` is USD per hour, `cost` an estimate so far
 - `{"event":"error","message":"plain-language message"}` (always last on failure)
 
 `--ids-file FILE` is a text file with one image id per line.
@@ -40,6 +41,10 @@ Every line has `event`:
 | `probe-cloud [PATH]` | `partial_read_works, workflow_in_first_part, seconds, before, after` (may download one image) |
 | `index PATH… [--source-dir D]… [--include-cloud]` | `added, updated, unchanged, moved, missing, cloud_only, regraded` (`regraded`: earlier grades changed by new rules, worked out from the saved model answers) |
 | `analyze (--all \| --ids-file F) [--force] [--model M] [--quick] [--limit N] [--follow]` | `analyzed, failed, skipped, seconds`. Without `--force`, skips images already analyzed. `--quick` = full image only, no crops. `--follow` = read the ids file again after each image, so the app can add, reorder and remove while it runs (replace the file atomically) |
+| `analyze … --remote IDS_FILE` | as above. Close-ups of these images, and no others, may go to the pod. Reads `{"pod_key":"…"}` from stdin. Ignored with `--quick` or when `remote_enabled` is not 1 |
+| `remote run` | `ended, cost`. Rents a pod and looks after it until SIGTERM, the end of stdin, or a limit, then deletes it. Reads `{"api_key":"…","pod_key":"…"}` from stdin, which must stay open |
+| `remote stop` | `deleted`. Deletes a pod left behind by a crash. Reads `{"api_key":"…"}` |
+| `remote check` | `gpu, name, price, pods`. Only reads. Reads `{"api_key":"…"}` |
 | `plan --template T --dest DIR (--all \| --ids-file F) --out PLAN.json [--dedupe]` | `moves, duplicates, unchanged, conflicts, plan`. With `--dedupe` the plan also lists extra copies for the Trash |
 | `apply --plan PLAN.json` | `batch_id, moved, duplicates, failed`. An extra copy goes to the Trash only when its SHA-256 matches the copy that stays. Files only in iCloud are downloaded first when they move out of it, then their workflows are read |
 | `trash --ids-file F` | `batch_id, trashed, failed` |
@@ -59,10 +64,21 @@ Template tokens: `{subject} {model} {family} {date} {month} {source} {prompt} {l
 Fields: `schema:1, image{filename,sha256,width,height}, generation{model,family,loras[],seed,steps,cfg,sampler,scheduler,positive_prompt,negative_prompt}, sources[{filename,role,match_status}], grouping{subject,source,prompt_group,prompt_label,workflow_sig}, analysis{…analyses columns except raw_json…,issues[]}, review{decision,rating,notes}`.
 
 ## Settings (`settings` table; engine applies defaults)
-`vision_model` (default `qwen3.8:27b-mxfp8`), `pass_at` 80, `fail_below` 55, `likeness_pass_cosine` 0.50, `likeness_fail_cosine` 0.32, `sidecar_location` beside, `keep_source_copies` 1. The app may write this table too.
+`vision_model` (default `qwen3.8:27b-mxfp8`), `pass_at` 80, `fail_below` 55, `likeness_pass_cosine` 0.50, `likeness_fail_cosine` 0.32, `sidecar_location` beside, `keep_source_copies` 1. For the rented GPU: `remote_enabled` 0, `remote_faces` 0, `remote_max_price` 1.20 (USD per hour), `remote_spend_limit` 1.00 (USD per run), `remote_idle_minutes` 5, `remote_max_minutes` 60, `remote_min_images` 20 (used by the app), `remote_model`, `remote_model_revision`, `remote_gpus` (comma-separated, best first), `remote_volume`, `remote_data_center`. The app may write this table too.
+
+## Rented GPU
+For people: [RENTED_GPU.md](RENTED_GPU.md). Code: `analysis/remote.py` (what is sent and where to), `analysis/rental.py` (the pod's life), `analysis/pod/` (what the pod is made of), `Library/RentedGPU.swift`.
+
+- **Two addresses only:** `https://api.runpod.io/v2` with the account key, `https://{pod}-8000.proxy.runpod.net` with that pod's own key. Certificates checked, no redirects, no proxies. `ollama.py` stays loopback-only.
+- **Keys** are in the Keychain and travel through stdin. Never in arguments, environment variables of this Mac, files, logs or the database. `analyze` never gets the account key.
+- **One seam:** `away.ask(…)` in `pipeline._inspect_crop`. `away=None` is the local path, unchanged. First looks are sent as soon as the close-ups are chosen and used in the usual order, so events and results don't depend on timing.
+- **Every failure** is a note in the live view and a question to the local model. One close-up waits at most 95 seconds, and after three failures in a row the pod is not asked again.
+- **`raw_json`:** each entry in `crops` gets `checks`, one per look: `{"on":"runpod"|"mac","sent":true|false,"model":"…"}`. `sent` is true when the pixels left this Mac, even if the answer then came from here. Absent when no rented GPU was involved.
+- **`rented-pod.json`** in the support folder exists while a pod may exist: name, id, state, price, no keys. It is written before the pod is asked for. A pod is deleted only when it is in this file and carries exactly that name.
+- The pod key is new for each pod. It is an environment variable of the pod, so it can be seen in the owner's Runpod account.
 
 ## Python boundary
-`imageorg.analysis.analyze_image(conn, image_row: sqlite3.Row, settings: dict, quick: bool, tell=None) -> dict` (`tell(kind=…, **fields)` gets the `live` events) returns
+`imageorg.analysis.analyze_image(conn, image_row: sqlite3.Row, settings: dict, quick: bool, tell=None, away=None) -> dict` (`tell(kind=…, **fields)` gets the `live` events) returns
 `{"analysis": {analyses columns except image_id}, "issues": [{issues columns except id,image_id}]}` and does not write to the DB.
 `imageorg.analysis.doctor_checks(settings) -> list[dict]`, `imageorg.analysis.setup_models(emit) -> Path`, `imageorg.analysis.list_vision_models() -> list[dict]`, `imageorg.analysis.preflight(settings) -> None` (raises `EngineError` with a plain message).
 `imageorg.common`: `EngineError`, `home() -> Path`, `emit(event, **fields)`, `DEFAULTS`.

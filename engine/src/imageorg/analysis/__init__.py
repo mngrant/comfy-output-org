@@ -1,4 +1,5 @@
-"""Local image analysis. Nothing in this package sends an image or a result off this Mac."""
+"""Image analysis on this Mac. Nothing here sends an image or a result anywhere, with one exception that is off
+until the person turns it on: remote.py can send close-ups to a GPU they rent."""
 from .doctor import doctor_checks, preflight
 from .facemodels import setup_models
 from .ollama import list_vision_models

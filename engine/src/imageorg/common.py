@@ -16,6 +16,19 @@ DEFAULTS: dict[str, str] = {
     "likeness_fail_cosine": "0.32",
     "sidecar_location": "beside",
     "keep_source_copies": "1",
+    # Close-ups on a rented GPU, see analysis/remote.py. Off until someone turns it on.
+    "remote_enabled": "0",
+    "remote_faces": "0",
+    "remote_max_price": "1.20",      # USD per hour
+    "remote_spend_limit": "1.00",    # USD per run
+    "remote_idle_minutes": "5",
+    "remote_max_minutes": "60",
+    "remote_min_images": "20",       # fewer than this are done before a pod has started
+    "remote_model": "Qwen/Qwen3.8-27B-FP8",
+    "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
+    "remote_gpus": "NVIDIA L40,NVIDIA L40S,NVIDIA RTX 6000 Ada Generation,NVIDIA RTX A6000,NVIDIA A40",
+    "remote_volume": "",
+    "remote_data_center": "",
 }
 
 

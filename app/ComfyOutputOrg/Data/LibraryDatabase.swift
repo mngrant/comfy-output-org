@@ -112,7 +112,7 @@ actor LibraryDatabase {
     func detail(id: Int64) throws -> ImageDetail? {
         let base = try connection.query("""
             SELECT i.negative_prompt, i.seed, i.steps, i.cfg, i.sampler, i.scheduler, i.likeness_method,
-                   a.summary, a.model, a.analyzed_at, a.error, a.likeness_cosine, a.likeness_reason, a.likeness_source_id
+                   a.summary, a.model, a.analyzed_at, a.error, a.likeness_cosine, a.likeness_reason, a.likeness_source_id, a.raw_json
             FROM images i LEFT JOIN analyses a ON a.image_id = i.id WHERE i.id = ?
             """, [.int(id)]) { row in
             var d = ImageDetail(id: id)
@@ -130,6 +130,7 @@ actor LibraryDatabase {
             d.likenessCosine = row.optDouble(11)
             d.likenessReason = row.text(12)
             d.likenessSourceID = row.optInt(13)
+            d.closeUps = CloseUpPlace.read(row.text(14))
             return d
         }
         guard var detail = base.first else { return nil }

@@ -1,0 +1,75 @@
+# Checking close-ups on a rented GPU
+
+Off by default. When you turn it on, close-ups are checked on a computer you rent by the second from [Runpod](https://www.runpod.io), several at once, while this Mac looks at the whole images. **It has been tested only against a pretend Runpod so far.** Work through [the first real run](#the-first-real-run) before you rely on it.
+
+## What is sent
+| Sent | Never sent |
+|---|---|
+| Close-ups of hands and mouths, as fresh JPEGs without metadata | Whole images |
+| The app's own fixed question | Your prompts, file names, folders, workflows |
+| Faces, only if you turn on **Send faces too** | Your Runpod key (it goes to Runpod's API only, never into the pod) |
+
+- A cropped face still shows who someone is. A mouth is part of a face, and a hand close-up can show clothing, background, or a face the app did not notice.
+- The connection is encrypted, but it ends at Runpod's web proxy, which runs on Cloudflare. Both could technically see what passes through ([Runpod's description](https://docs.runpod.io/pods/configuration/expose-ports)). The computer belongs to Runpod's Secure Cloud, in data centers, not to a private person.
+- The app keeps no log of close-ups in the pod, and the pod's disk is deleted with it.
+
+## Connect your account
+1. Create a Runpod account and add credit. Runpod wants at least one hour's worth before it rents out a GPU, so $5 is plenty to start. Leave automatic top-up off.
+2. In Runpod, open **Settings > API Keys** and create a **Restricted** key. Allow only: read the GPU catalog, read Pods, write Pods (`catalog:read`, `pods:read`, `pods:write`). Runpod recommends the fewest permissions possible ([docs](https://docs.runpod.io/get-started/credentials)).
+3. In Comfy Output Org, open **Settings > Rented GPU**, paste the key and press **Save Key**. It is kept in your Mac's Keychain.
+4. Press **Test Connection**. It asks for a price and rents nothing.
+5. Turn on **Check close-ups on a rented GPU**.
+
+From then on the app asks before every run of 20 images or more. Images you add to the queue later are checked on this Mac.
+
+## What it costs
+Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15, 2026 (Secure Cloud, per hour). The app shows the current price before each run.
+
+| GPU | Memory | Price |
+|---|---|---|
+| L40 | 48 GB | $0.82 |
+| L40S, RTX 6000 Ada | 48 GB | $1.09 |
+| RTX A6000 | 48 GB | $0.69 |
+| A40 | 48 GB | $0.59 |
+| RTX 4090 / RTX 3090 (smaller model, see below) | 24 GB | $0.89 / $0.50 |
+
+- You pay from the moment the pod starts, including the start itself. Our **estimate** is 4 to 10 minutes and $0.05 to $0.15 per start, because about 10 GB of software and 31 GB of model have to be downloaded. Close-ups are checked on this Mac until it is ready.
+- The standard limits are $1.20 an hour, $1.00 per run and 60 minutes. The amount shown is an estimate. Disk space adds less than one cent an hour.
+- Nothing costs anything between runs, unless you add a network volume.
+
+## How the pod gets deleted
+Deleted, not just stopped, so nothing keeps costing money:
+- by the app: at the end of the run, on **Stop**, on **Stop and Delete Pod**, when you quit, and when a limit is reached
+- by the engine, if the app crashes
+- at the next launch, if both crashed. The app deletes only the pod it noted down, and only if the name matches too
+- by the pod itself: after 3 minutes without hearing from this Mac, after 5 minutes without a close-up, and at the maximum time. This works even if your Mac is off
+- by Runpod, which stops the pod at the maximum time in any case
+
+If the app says that a pod could not be deleted, open [console.runpod.io](https://console.runpod.io), choose **Pods**, and delete the one whose name starts with `comfy-output-org-`.
+
+## Choices
+**Starting quickly.** The options we compared:
+
+| Option | Start (estimate) | Fixed cost | Drawback |
+|---|---|---|---|
+| **Download the model each time (standard)** | 4 to 10 min | none | slowest start |
+| [Network volume](https://docs.runpod.io/storage/network-volumes) of 40 GB with the model on it | 3 to 7 min | about $3.60 a month | tied to one data center, which may have no free GPU |
+| Own image with the model inside (about 41 GB) | similar to downloading, unless the host has it already | none | has to be published and kept up to date |
+
+To use a network volume, create it in Runpod and enter its ID and data center under **Advanced**. The first run fills it. Runpod's pages disagree on the price ($0.07 or $0.09 per GB each month).
+
+**Model.** [`Qwen/Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) is the official 8-bit version of the model used on this Mac. It is 31 GB and needs a 48 GB GPU. For a 24 GB GPU, [`avyukth/Qwen3.8-27B-AWQ-INT4`](https://huggingface.co/avyukth/Qwen3.8-27B-AWQ-INT4) (18.6 GB, version `5a2ee524cbc9f3ac5df12729ecf0c4b57f311192`) should fit. It is made by a community member, not by Qwen, and rougher. Set the GPU types to `NVIDIA GeForce RTX 4090,NVIDIA GeForce RTX 3090`. Change the version whenever you change the model.
+
+**The pod.** Defined in `engine/src/imageorg/analysis/pod/template.json`: the official `vllm/vllm-openai` image and a small program of ours (`gatekeeper.py`) that is sent along when the pod is created. Nothing has to be published. That program is the only thing reachable from outside, wants a key made for that one pod, and ends the pod when it is no longer needed. vLLM has a key check of its own, but it [leaves several addresses open](https://docs.vllm.ai/en/stable/usage/security.html).
+
+## The first real run
+These can only be checked with a real pod. Keep the Runpod console open.
+1. **Test Connection** shows a GPU and a price.
+2. Run 20 images. The orange bar changes from "starting" to "being sent". Note how long that takes.
+3. The console shows one pod: Secure Cloud, the right GPU, the price from the question.
+4. When the run ends, the pod disappears from the console within a minute.
+5. Start again and press **Stop and Delete Pod** while it is starting. The pod disappears.
+6. Start again and force-quit the app. The pod disappears.
+7. Start again and turn off Wi-Fi once it is ready. After about 3 minutes the pod disappears by itself (check on another device).
+8. The image details say which close-ups were checked on the rented GPU, and grades are about the same as before.
+9. The next day, check the charges under Billing.

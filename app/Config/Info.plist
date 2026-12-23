@@ -27,12 +27,12 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSDesktopFolderUsageDescription</key>
-	<string>Comfy Output Org runs its analysis engine from the project folder and reads image folders you add. If either is on your Desktop, it needs access. Nothing leaves this Mac.</string>
+	<string>Comfy Output Org runs its analysis engine from the project folder and reads image folders you add. If either is on your Desktop, it needs access. Images stay on this Mac unless you turn on Rented GPU.</string>
 	<key>NSDocumentsFolderUsageDescription</key>
-	<string>Comfy Output Org reads the image folders you add. If one is in Documents, it needs access. Nothing leaves this Mac.</string>
+	<string>Comfy Output Org reads the image folders you add. If one is in Documents, it needs access. Images stay on this Mac unless you turn on Rented GPU.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Comfy Output Org reads the image folders you add. If one is in Downloads, it needs access. Nothing leaves this Mac.</string>
+	<string>Comfy Output Org reads the image folders you add. If one is in Downloads, it needs access. Images stay on this Mac unless you turn on Rented GPU.</string>
 	<key>NSRemovableVolumesUsageDescription</key>
-	<string>Comfy Output Org reads the image folders you add. If one is on an external drive, it needs access. Nothing leaves this Mac.</string>
+	<string>Comfy Output Org reads the image folders you add. If one is on an external drive, it needs access. Images stay on this Mac unless you turn on Rented GPU.</string>
 </dict>
 </plist>

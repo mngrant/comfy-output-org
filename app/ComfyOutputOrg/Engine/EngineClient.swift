@@ -32,15 +32,16 @@ actor EngineClient {
     var isRunning: Bool { current != nil }
 
     /// The stream ends normally after a `result` or `cancelled` event, and throws `EngineFailure` otherwise.
+    /// `input` is for keys. Its pipe stays open until the engine ends, so the engine notices when this app is gone.
     func run(_ arguments: [String], executable: URL,
-             environment: [String: String] = ProcessInfo.processInfo.environment)
+             environment: [String: String] = ProcessInfo.processInfo.environment, input: Data? = nil)
         throws -> AsyncThrowingStream<EngineEvent, any Error> {
         guard current == nil else { throw EngineFailure.busy }
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             let directory = executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             throw EngineFailure.notInstalled(directory.path)
         }
-        let run = EngineRun(executable: executable, arguments: arguments, environment: environment)
+        let run = EngineRun(executable: executable, arguments: arguments, environment: environment, input: input)
         current = run
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: EngineEvent.self)
         do {
@@ -83,9 +84,11 @@ private final class EngineRun: @unchecked Sendable {
     private let process = Process()
     private let output = Pipe()
     private let errors = Pipe()
+    private let input: (pipe: Pipe, data: Data)?
     private let state = Mutex(State())
 
-    init(executable: URL, arguments: [String], environment: [String: String]) {
+    init(executable: URL, arguments: [String], environment: [String: String], input: Data?) {
+        self.input = input.map { (Pipe(), $0) }
         process.executableURL = executable
         process.arguments = arguments
         var env = environment
@@ -94,7 +97,7 @@ private final class EngineRun: @unchecked Sendable {
         process.environment = env
         process.standardOutput = output
         process.standardError = errors
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = self.input?.pipe ?? FileHandle.nullDevice
     }
 
     func start(continuation: AsyncThrowingStream<EngineEvent, any Error>.Continuation,
@@ -118,6 +121,12 @@ private final class EngineRun: @unchecked Sendable {
         } catch {
             state.withLock { $0.continuation = nil; $0.onFinish = nil }
             throw error
+        }
+
+        if let input {
+            let end = input.pipe.fileHandleForWriting
+            _ = fcntl(end.fileDescriptor, F_SETNOSIGPIPE, 1)  // an engine that is already gone must not end the app
+            try? end.write(contentsOf: input.data)
         }
 
         // Both pipes are drained on their own threads, so a chatty log can never block the engine.

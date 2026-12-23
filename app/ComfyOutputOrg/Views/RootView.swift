@@ -77,7 +77,7 @@ struct LibraryView: View {
         } detail: {
             content
                 .frame(minWidth: 420)
-                .safeAreaInset(edge: .bottom, spacing: 0) { StatusBar() }
+                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); StatusBar() } }
                 .inspector(isPresented: Binding(get: { model.showInspector && model.viewer != .live },
                                                 set: { if model.viewer != .live { model.showInspector = $0 } })) {
                     InspectorView()
@@ -89,6 +89,7 @@ struct LibraryView: View {
         .toolbar { LibraryToolbar() }
         .searchable(text: $model.query.search, placement: .toolbar, prompt: "Name, prompt, model, LoRA, subject")
         .background(KeyMonitor(model: model))
+        .modifier(RentedGPUQuestion())
         .confirmationDialog(trashTitle, isPresented: $model.isConfirmingTrash, titleVisibility: .visible) {
             let ids = model.trashable
             Button("Move \(AppModel.count(ids.count, "Image")) to Trash", role: .destructive) {
@@ -101,7 +102,7 @@ struct LibraryView: View {
         .confirmationDialog("Analyze \(AppModel.count(model.cloudAnalysisRequest?.count ?? 0, "image")) from iCloud?",
                             isPresented: Binding(get: { model.cloudAnalysisRequest != nil }, set: { if !$0 { model.cloudAnalysisRequest = nil } }),
                             titleVisibility: .visible, presenting: model.cloudAnalysisRequest) { ids in
-            Button("Analyze") { Task { await model.analyzeFromCloud(ids) } }
+            Button("Analyze") { model.startCloudAnalysis(ids) }
             Button("Cancel", role: .cancel) {}
         } message: { ids in
             Text("Images are downloaded \(AppModel.cloudBatch) at a time, graded, then removed from this Mac. The originals stay in iCloud. This downloads \(model.downloadSize(ids).formatted(.byteCount(style: .file))) in total and takes \(AppModel.analysisTime(ids.count)) plus download time. You can stop and continue later.")

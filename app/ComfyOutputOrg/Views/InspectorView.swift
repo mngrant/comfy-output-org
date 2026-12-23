@@ -110,6 +110,9 @@ private struct SingleImageDetails: View {
                 }
                 .accessibilityElement(children: .combine)
                 if let summary = detail?.summary, !summary.isEmpty { Text(summary).textSelection(.enabled) }
+                if let places = CloseUpPlace.summary(detail?.closeUps ?? []) {
+                    Label(places, systemImage: "network").font(.callout).foregroundStyle(.secondary)
+                }
             } else if item.analysisFailed {
                 Text(detail?.analysisError ?? "This image couldn’t be analyzed.")
                 Button("Try Again") { model.analyze([item.id], again: true) }.disabled(model.job != nil)

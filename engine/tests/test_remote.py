@@ -1,0 +1,760 @@
+"""The rented GPU, against a pretend Runpod and a pretend pod on 127.0.0.1. Nothing here can reach the internet."""
+import base64
+import io
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from imageorg import cli, db
+from imageorg.analysis import analyze_image, likeness, pipeline, prompts, remote, rental, vision
+from imageorg.common import DEFAULTS, EngineError
+from test_analysis import CLEAN, MODEL, FakeOllama, issue
+
+API_KEY, POD_KEY = "account-key-for-tests", "p" * 43
+SETTINGS = {**DEFAULTS, "vision_model": MODEL, "remote_enabled": "1"}
+HAND = {"hands": [{"fingers_visible": 5, "partly_hidden": False, "stray_fingertips": 0, "missing_in_plain_view": 0}], "issues": []}
+MOUTH = {"mouth": {"teeth_visible": True, "upper_teeth": 8, "separate": True, "regular": True}, "issues": []}
+FACE = {"issues": []}
+SECRET = "a secret prompt nobody else should read"
+FRAMES = [("face", (0.0, 0.0, 0.4, 0.4)), ("mouth", (0.1, 0.2, 0.2, 0.1)), ("hand", (0.6, 0.6, 0.3, 0.3)), ("hand", (0.1, 0.6, 0.3, 0.3))]
+REAL_API, REAL_POD = remote.API, remote.POD
+
+
+class FakeRunpod:
+    """The API and the pod's address in one server. Keeps everything it was sent."""
+
+    def __init__(self):
+        self.pods, self.log, self.asked, self.keys = {}, [], [], {}
+        self.answers = {"hand": HAND, "mouth": MOUTH, "face": FACE}
+        self.ready = self.create_answers = True
+        self.create_fails = []  # statuses for the next tries; "lost" makes the pod but drops the reply
+        self.delete_fails, self.chat, self.pause, self.cost = [], None, 0, None
+        self.offer = [("NVIDIA L40", 0.82, "LOW"), ("NVIDIA A40", 0.59, "HIGH"), ("NVIDIA H200", 3.9, "HIGH")]
+        self.together = self.most_together = 0
+        lock, fake = threading.Lock(), self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send(self, status, body=None):
+                data = b"" if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(status)
+                if status == 302:
+                    self.send_header("Location", f"http://127.0.0.1:{fake.port}/elsewhere")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def handle_one(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.loads(raw) if raw else None
+                with lock:
+                    fake.log.append((self.command, self.path, dict(self.headers), body))
+                if self.path.startswith("/pod/"):
+                    return self.pod(raw, body)
+                if self.headers["Authorization"] != f"Bearer {API_KEY}":
+                    return self.send(401, {})
+                if self.path.startswith("/api/catalog/gpus?"):
+                    return self.send(200, {"gpus": [
+                        {"id": n, "name": n.removeprefix("NVIDIA "), "secure": True, "price": {"secure": p}, "availability": a,
+                         "dataCenters": [{"id": "EU-1", "availability": a}]} for n, p, a in fake.offer]})
+                if self.path == "/api/pods" and self.command == "GET":
+                    return self.send(200, {"pods": list(fake.pods.values()), "pagination": {"hasNextPage": False}})
+                if self.path == "/api/pods":
+                    again = self.headers["Idempotency-Key"]
+                    fail = fake.create_fails.pop(0) if fake.create_fails else None
+                    if isinstance(fail, int):
+                        return self.send(fail, {})
+                    if fake.keys.get(again) not in fake.pods:
+                        pod_id = fake.keys[again] = f"pod{len(fake.log):05d}"
+                        fake.pods[pod_id] = {"id": pod_id, "name": body["name"], "status": "RUNNING", "cost": fake.cost or 0.82}
+                    return self.connection.close() if fail == "lost" else self.send(201, fake.pods[fake.keys[again]])
+                pod_id = self.path.rsplit("/", 1)[1]
+                if pod_id not in fake.pods:
+                    return self.send(404, {})
+                if self.command == "DELETE":
+                    if fake.delete_fails:
+                        return self.send(fake.delete_fails.pop(0), {})
+                    del fake.pods[pod_id]
+                    return self.send(204)
+                self.send(200, fake.pods[pod_id])
+
+            def pod(self, raw, body):
+                pod_id, _, path = self.path.removeprefix("/pod/").partition("/")
+                if pod_id not in fake.pods:
+                    return self.send(404, {})
+                if self.headers["Authorization"] != f"Bearer {POD_KEY}":
+                    return self.send(401, {})
+                if path == "health":
+                    return self.send(200, {"ready": fake.ready, "model": "m"})
+                with lock:
+                    fake.asked.append((raw, body))
+                    fake.together += 1
+                    fake.most_together = max(fake.most_together, fake.together)
+                time.sleep(fake.pause)
+                with lock:
+                    fake.together -= 1
+                if fake.chat:
+                    return self.send(*fake.chat)
+                answer = fake.answers[body["response_format"]["json_schema"]["name"]]
+                text = answer if isinstance(answer, str) else json.dumps(answer)
+                self.send(200, {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]})
+
+            do_GET = do_POST = do_DELETE = handle_one
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def calls(self, method, path):
+        return [x for x in self.log if x[0] == method and x[1].startswith(path)]
+
+
+@pytest.fixture(autouse=True)
+def no_internet(monkeypatch):
+    """Any connection that is not to this Mac fails the test, even one that is caught and turned into a fallback."""
+    real, tried = socket.create_connection, []
+
+    def connect(address, *args, **kwargs):
+        if address[0] not in ("127.0.0.1", "localhost"):
+            tried.append(address)
+            raise OSError("no internet in tests")
+        return real(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    monkeypatch.setattr(remote, "API", "http://127.0.0.1:1")
+    monkeypatch.setattr(remote, "POD", "http://127.0.0.1:1/{id}")
+    monkeypatch.setattr(rental, "POLL", 0.05)
+    monkeypatch.setattr(rental, "_PAUSE", 0.01)
+    yield
+    assert not tried
+
+
+@pytest.fixture
+def runpod(monkeypatch):
+    fake = FakeRunpod()
+    monkeypatch.setattr(remote, "API", f"http://127.0.0.1:{fake.port}/api")
+    monkeypatch.setattr(remote, "POD", f"http://127.0.0.1:{fake.port}/pod/{{id}}")
+    yield fake
+    fake.server.shutdown()
+    fake.server.server_close()
+
+
+@pytest.fixture
+def ollama(monkeypatch):
+    fake = FakeOllama()
+    monkeypatch.setenv("OLLAMA_HOST", fake.address)
+
+    class ByQuestion(list):  # the right answer for whatever was asked
+        def __getitem__(self, _):
+            wanted = fake.chats[-1]["format"]
+            return next(a for s, a in ((prompts.FULL_SCHEMA, CLEAN), (prompts.HAND_SCHEMA, HAND), (prompts.MOUTH_SCHEMA, MOUTH), (prompts.FACE_SCHEMA, FACE)) if s == wanted)
+
+    fake.replies = ByQuestion([None])
+    monkeypatch.setattr(likeness, "_models", None)
+    yield fake
+    fake.server.shutdown()
+    fake.server.server_close()
+
+
+@pytest.fixture
+def image(conn, tmp_path, monkeypatch):
+    """A made-up picture full of things that must stay here: name, folder, EXIF, comment and prompt."""
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: list(FRAMES))
+    folder = tmp_path / "Private Folder"
+    folder.mkdir()
+    path = folder / "private-name.jpg"
+    exif = Image.Exif()
+    exif[0x010E] = "private exif text"
+    Image.effect_noise((900, 700), 60).convert("RGB").save(path, exif=exif, comment=b"private comment", icc_profile=b"private profile")
+    conn.execute("INSERT INTO roots VALUES (1, ?, 0, 0)", (str(folder),))
+    conn.execute("""INSERT INTO images (root_id, path, filename, folder, ext, mtime, created_at, indexed_at, is_composite, positive_prompt, status)
+                    VALUES (1, ?, ?, ?, 'jpg', 0, 0, 0, 0, ?, 'present')""", (str(path), path.name, str(folder), SECRET))
+    return conn.execute("SELECT * FROM images").fetchone()
+
+
+def pod_is(runpod, state="ready", key=POD_KEY, pod_id="abc12345"):
+    name = remote.pod_name(key)
+    runpod.pods[pod_id] = {"id": pod_id, "name": name, "status": "RUNNING"}
+    rental._write_note({"name": name, "id": pod_id, "state": state, "model": "far-model", "gpu": "L40", "price": 0.82})
+
+
+def analyze(conn, image, settings=SETTINGS, away=True):
+    seen = []
+    result = analyze_image(conn, image, settings, False, lambda **e: seen.append(e), remote.CloseUps(POD_KEY, settings) if away else None)
+    assert result["analysis"]["error"] is None
+    return result, seen, json.loads(result["analysis"]["raw_json"])["crops"]
+
+
+# ---- privacy ----
+
+def test_only_pixels_and_the_fixed_question_leave(conn, image, runpod, ollama):
+    pod_is(runpod)
+    _, _, crops = analyze(conn, image)
+    assert len(runpod.asked) == 3 and [c["checks"][0]["on"] for c in crops] == ["mac", "runpod", "runpod", "runpod"]
+    assert all(m == "POST" and p == "/pod/abc12345/v1/chat/completions" for m, p, _, _ in runpod.log)
+    for raw, body in runpod.asked:
+        everything = raw.decode() + json.dumps([x[2] for x in runpod.log])
+        kind = body["response_format"]["json_schema"]["name"]
+        (picture, text) = body["messages"][1]["content"]
+        # Exactly these parts and nothing else.
+        assert set(body) == {"model", "temperature", "seed", "max_tokens", "messages", "response_format", "chat_template_kwargs"}
+        assert set(picture) == {"type", "image_url"} and set(picture["image_url"]) == {"url"}
+        assert body["messages"][0] == {"role": "system", "content": prompts.SYSTEM} and len(body["messages"]) == 2
+        assert text["text"].startswith({"hand": prompts._HAND, "mouth": prompts._MOUTH}[kind])
+        assert "<generation_prompt>" not in text["text"]
+        sent = base64.b64decode(picture["image_url"]["url"].removeprefix("data:image/jpeg;base64,"))
+        for private in (SECRET, "private", "Private", image["path"], API_KEY, os.uname().nodename):
+            assert private not in everything and private.encode() not in sent
+        with Image.open(io.BytesIO(sent)) as im:
+            assert max(im.size) <= 896 and set(im.info) <= {"jfif", "jfif_version", "jfif_unit", "jfif_density"} and not im.getexif()
+    # The model on this Mac still gets the prompt, and the whole picture never left.
+    assert SECRET in ollama.chats[0]["messages"][1]["content"] and len(ollama.chats) == 2
+
+
+def test_clean_jpeg_drops_whatever_a_picture_carries():
+    im = Image.new("RGB", (64, 64), (200, 10, 10))
+    im.info.update(exif=b"Exif\0\0private", comment=b"private", icc_profile=b"private", xmp=b"private")
+    im.encoderinfo = {"comment": b"private"}
+    assert b"private" not in remote.clean_jpeg(im)
+
+
+def test_faces_go_only_with_their_own_switch(conn, image, runpod, ollama):
+    pod_is(runpod)
+    analyze(conn, image, {**SETTINGS, "remote_faces": "1"})
+    assert sorted(b["response_format"]["json_schema"]["name"] for _, b in runpod.asked) == ["face", "hand", "hand", "mouth"]
+
+
+def test_a_hand_close_up_that_shows_a_face_stays_here(conn, image, runpod, ollama, monkeypatch):
+    pod_is(runpod)
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.6, 0.6, 0.3, 0.3)), ("hand", (0.1, 0.6, 0.3, 0.3))])
+    monkeypatch.setattr(vision, "detect", lambda im: vision.Detections(faces=[vision.Face((0.7, 0.7, 0.1, 0.1), 0.9)], hands=[], lone_wrists=[], aesthetic=None))
+    _, _, crops = analyze(conn, image)
+    assert [c["checks"][0] for c in crops] == [{"on": "mac", "sent": False}, {"on": "runpod", "sent": True, "model": "far-model"}]
+    assert len(runpod.asked) == 1
+
+
+@pytest.mark.parametrize("off", ["setting", "no list", "other image", "quick", "no key"])
+def test_nothing_is_sent_without_the_setting_and_a_yes_for_this_image(off, conn, image, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    for key, value in {**SETTINGS, "remote_enabled": "0" if off == "setting" else "1"}.items():
+        conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+    monkeypatch.setattr("imageorg.analysis.preflight", lambda s: None)
+    (tmp_path / "yes.txt").write_text("999" if off == "other image" else str(image["id"]))
+    where = conn.execute("PRAGMA database_list").fetchone()["file"]
+    with standard_input({} if off == "no key" else {"pod_key": POD_KEY}):
+        args = ["--db", where, "analyze", "--all", *(["--quick"] if off == "quick" else []), *([] if off == "no list" else ["--remote", str(tmp_path / "yes.txt")])]
+        assert cli.main(args) == 0
+    assert events()[-1]["analyzed"] == 1 and runpod.log == []
+    saved = conn.execute("SELECT raw_json FROM analyses").fetchone()[0]
+    assert "checks" not in saved
+
+
+def test_the_command_line_sends_close_ups_of_agreed_images(conn, image, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    for key, value in SETTINGS.items():
+        conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+    monkeypatch.setattr("imageorg.analysis.preflight", lambda s: None)
+    (tmp_path / "yes.txt").write_text(str(image["id"]))
+    with standard_input({"pod_key": POD_KEY}):
+        assert cli.main(["--db", conn.execute("PRAGMA database_list").fetchone()["file"], "analyze", "--all", "--remote", str(tmp_path / "yes.txt")]) == 0
+    assert len(runpod.asked) == 3 and events()[-1]["analyzed"] == 1
+    everything = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
+    assert POD_KEY.encode() not in everything  # not in the library, sidecars, notes or lists
+
+
+def test_real_addresses_are_https_and_only_runpods():
+    assert REAL_API == "https://api.runpod.io/v2" and REAL_POD == "https://{id}-8000.proxy.runpod.net"
+    for bad in ("abc.evil.example/", "a@b", "ABCDEFGH", "../../x", "", "abc-8000", "a" * 41, "abcdefg\n"):
+        with pytest.raises(remote.RemoteProblem):
+            remote.pod_address(bad)
+
+
+def test_redirects_and_proxies_are_not_followed(runpod, monkeypatch):
+    pod_is(runpod)
+    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    assert remote.call_pod("abc12345", POD_KEY, "/health")["ready"]
+    runpod.chat = (302, {})
+    with pytest.raises(remote.RemoteProblem):
+        remote.call_pod("abc12345", POD_KEY, "/v1/chat/completions", {"response_format": {}})
+    assert not runpod.calls("GET", "/elsewhere") and not runpod.calls("POST", "/elsewhere")
+
+
+def test_a_server_that_cannot_prove_who_it_is_gets_nothing(tmp_path, monkeypatch):
+    cert, key = tmp_path / "c.pem", tmp_path / "k.pem"
+    subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", cert],
+                   check=True, capture_output=True)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    got = []
+
+    def serve():
+        try:
+            with context.wrap_socket(listener.accept()[0], server_side=True) as s:
+                got.append(s.recv(1000))
+        except (OSError, ssl.SSLError):
+            pass
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        monkeypatch.setattr(remote, "POD", f"https://127.0.0.1:{listener.getsockname()[1]}/{{id}}")
+        with pytest.raises(remote.RemoteProblem, match="prove"):
+            remote.call_pod("abc12345", POD_KEY, "/health")
+        thread.join(5)
+    assert not any(got)
+
+
+# ---- falling back ----
+
+@pytest.mark.parametrize("trouble", ["starting", "ending", "gone", "other key", "error", "junk", "wrong shape", "cut off", "slow"])
+def test_any_trouble_falls_back_to_this_mac_with_a_note(trouble, conn, image, runpod, ollama, monkeypatch):
+    pod_is(runpod, state={"starting": "starting", "ending": "ending"}.get(trouble, "ready"), key="q" * 43 if trouble == "other key" else POD_KEY)
+    match trouble:
+        case "gone":
+            remote.note_path().unlink()
+        case "error":
+            runpod.chat = (500, {})
+        case "junk":
+            runpod.chat = (200, b"<html>")
+        case "wrong shape":
+            runpod.answers = {"hand": {"hands": "many", "issues": []}, "mouth": {"issues": []}}
+        case "cut off":
+            runpod.chat = (200, {"choices": [{"message": {"content": json.dumps(HAND)}, "finish_reason": "length"}]})
+        case "slow":
+            runpod.pause = 4
+            monkeypatch.setattr(remote, "PATIENCE", 1.5)
+    started = time.monotonic()
+    result, seen, crops = analyze(conn, image)
+    assert time.monotonic() - started < 15
+    assert result["analysis"]["grade"] and all(c["checks"][0]["on"] == "mac" and c.get("answer") for c in crops)
+    assert sum("This Mac checks the close-up instead." in e.get("text", "") for e in seen) == (1 if trouble != "slow" else len({e["text"] for e in seen if "instead" in e.get("text", "")}))
+    assert len(ollama.chats) == 5
+    assert crops[2]["checks"][0]["sent"] == (trouble in ("error", "junk", "wrong shape", "cut off", "slow"))
+
+
+def test_a_broken_pod_is_not_asked_forever(conn, image, runpod, ollama):
+    pod_is(runpod)
+    runpod.chat = (500, {})
+    away = remote.CloseUps(POD_KEY, SETTINGS)
+    for _ in range(4):
+        analyze_image(conn, image, SETTINGS, False, None, away)
+    assert len(runpod.asked) == 3
+
+
+def test_answers_are_checked_against_the_schema():
+    good = {**HAND, "issues": [issue()]}
+    assert remote.fits(good, prompts.HAND_SCHEMA)
+    for bad in ({**good, "more": 1}, {"issues": []}, {**good, "issues": [issue("likeness")]}, {**good, "issues": [issue(severity=9)]},
+                {**good, "issues": [issue(severity=True)]}, {**good, "issues": [issue()] * 13}, [], None):
+        assert not remote.fits(bad, prompts.HAND_SCHEMA)
+
+
+# ---- same result, same order ----
+
+def test_close_ups_go_together_and_events_keep_their_order(conn, image, runpod, ollama):
+    runpod.answers["hand"] = {**HAND, "issues": [issue(severity=2, description="A nail looks odd.")]}
+    here = ollama.replies
+    pod_is(runpod)
+    runpod.pause = 0.3
+    first, seen, crops = analyze(conn, image)
+    assert runpod.most_together == 3
+    for _ in range(3):
+        again, seen_again, _ = analyze(conn, image)
+        strip = lambda es: [{k: v for k, v in e.items() if k != "duration_s"} for e in es]
+        assert strip(seen_again) == strip(seen) and again["issues"] == first["issues"]
+    assert [e["step"] for e in seen if e["kind"] == "look"] == [1, 2, 3, 4, 5, 6]
+    at = [n for n, e in enumerate(seen) if e["kind"] == "look"]
+    for n in (3, 4):  # each hand's notes come between its own step and the next
+        assert [e["kind"] for e in seen[at[n]:at[n + 1]]] == ["look", "note", "found"]
+    assert here is ollama.replies
+
+
+def test_same_answer_gives_the_same_result_wherever_it_was_checked(conn, image, runpod, ollama):
+    local, seen_local, _ = analyze(conn, image, away=False)
+    pod_is(runpod)
+    far, seen_far, crops = analyze(conn, image)
+    assert far["issues"] == local["issues"] and far["analysis"]["grade"] == local["analysis"]["grade"]
+    assert [e["kind"] for e in seen_far] == [e["kind"] for e in seen_local]
+    for c in crops:
+        c.pop("checks")
+    assert crops == json.loads(local["analysis"]["raw_json"])["crops"]
+
+
+def test_second_look_at_a_hand_goes_there_too(conn, image, runpod, ollama, monkeypatch):
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.5, 0.5, 0.4, 0.4))])
+    pod_is(runpod)
+    runpod.answers["hand"] = {**HAND, "issues": [issue("anatomy", 5, description="Two fingers are fused.")]}
+    _, _, crops = analyze(conn, image)
+    assert len(runpod.asked) == 2 and [c["on"] for c in crops[0]["checks"]] == ["runpod", "runpod"] and "again" in crops[0]
+    assert len({raw for raw, _ in runpod.asked}) == 2
+
+
+# ---- renting and deleting ----
+
+@contextmanager
+def standard_input(keys, close=False):
+    """The engine reads keys from the real descriptor. The far end stays open, like the app's, unless told otherwise."""
+    read, write = os.pipe()
+    os.write(write, json.dumps(keys).encode() + b"\n")
+    if close:
+        os.close(write)
+    old = sys.stdin
+    sys.stdin = os.fdopen(read)
+    try:
+        yield write
+    finally:
+        if not close:
+            os.close(write)
+            time.sleep(0.05)
+        sys.stdin = old
+
+
+def rent(settings=SETTINGS, stop_after=None, close_after=None):
+    started = time.monotonic()
+    with standard_input({}) as write:
+        end = os.dup(write)
+        if close_after is not None:
+            # The app's end closes when the app is gone; no copy of it may stay open.
+            holder = sys.stdin.fileno()
+            read, app = os.pipe()
+            os.dup2(read, holder)
+            threading.Timer(close_after, os.close, (app,)).start()
+        try:
+            return rental.rent(API_KEY, POD_KEY, settings, lambda: stop_after is not None and time.monotonic() - started > stop_after)
+        finally:
+            os.close(end)
+
+
+def deleted(runpod, count=1):
+    assert runpod.pods == {} and len(runpod.calls("DELETE", "/api/pods/")) >= count and remote.read_note() is None
+    return True
+
+
+def test_what_is_rented(runpod, events):
+    result = rent({**SETTINGS, "remote_volume": "vol1", "remote_data_center": "EU-1"}, stop_after=0.4)
+    assert result["ended"] == "stopped" and deleted(runpod)
+    (_, _, headers, body), = runpod.calls("POST", "/api/pods")
+    assert body["cloud"] == "SECURE" and body["gpu"] == {"count": 1, "minCudaVersion": "13.0", "id": "NVIDIA L40"}
+    assert body["restarts"] == {"policy": "NEVER", "terminateOnExit": True} and body["ports"] == ["8000/http"]
+    assert body["name"].startswith(remote.PREFIX) and POD_KEY not in body["name"] and headers["Idempotency-Key"].startswith(body["name"])
+    assert body["mounts"] == {"network": [{"volumeId": "vol1", "path": "/weights"}]} and body["dataCenterIds"] == ["EU-1"]
+    assert "templateId" not in body and not body["startSsh"] and not body["startJupyter"] and "about" not in body
+    assert API_KEY not in json.dumps(body)  # the account key never goes into the pod
+    assert len(json.dumps(body)) < 60_000
+    assert abs(float(body["env"]["CLOSE_UPS_LIFETIME_SECONDS"]) - 3600) < 1
+    heard = events()
+    assert [e["state"] for e in heard][0] == "starting" and [e["state"] for e in heard][-2:] == ["ending", "ended"]
+    assert any(e["state"] == "ready" for e in heard) and API_KEY not in str(heard) and POD_KEY not in str(heard)
+
+
+def test_the_pods_own_clock_respects_the_spending_limit(runpod):
+    rent({**SETTINGS, "remote_spend_limit": "0.41"}, stop_after=0.2)
+    body = runpod.calls("POST", "/api/pods")[0][3]
+    assert abs(float(body["env"]["CLOSE_UPS_LIFETIME_SECONDS"]) - 1800) < 2
+
+
+def test_deleted_when_the_app_is_gone(runpod):
+    assert rent(close_after=0.3)["ended"] == "stopped" and deleted(runpod)
+
+
+def test_deleted_at_the_spending_limit(runpod, monkeypatch):
+    real = time.monotonic
+    monkeypatch.setattr(rental, "time", type("Clock", (), {"monotonic": staticmethod(lambda: real() * 10_000), "sleep": staticmethod(lambda s: time.sleep(s / 100)), "time": staticmethod(time.time)}))
+    result = rent({**SETTINGS, "remote_spend_limit": "0.30"})
+    assert result["cost"] <= 0.35 and result["ended"] == "The spending limit was reached." and deleted(runpod)
+
+
+def test_deleted_at_the_time_limit_and_when_it_never_starts(runpod, monkeypatch):
+    monkeypatch.setattr(rental, "START_LIMIT", 0.3)
+    runpod.ready = False
+    assert rent()["ended"] == "The rented GPU did not start in time." and deleted(runpod)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, MemoryError])
+def test_deleted_when_the_engine_itself_breaks(runpod, monkeypatch, error):
+    def broken(*args):
+        raise error
+    monkeypatch.setattr(rental, "_look_after", broken)
+    with pytest.raises(error):
+        rent()
+    assert deleted(runpod)
+
+
+def test_deleted_when_nobody_reads_the_output(runpod, monkeypatch):
+    def closed(*args, **kwargs):
+        raise BrokenPipeError
+    monkeypatch.setattr(rental, "emit", closed)
+    rent(stop_after=0.3)
+    assert deleted(runpod)
+
+
+def test_notices_a_pod_that_ended_by_itself(runpod):
+    threading.Timer(0.3, runpod.pods.clear).start()
+    assert rent()["ended"] == "The rented GPU ended by itself." and remote.read_note() is None
+
+
+def test_too_expensive_is_never_rented_or_is_deleted_at_once(runpod):
+    with pytest.raises(EngineError, match="No GPU"):
+        rent({**SETTINGS, "remote_max_price": "0.50"})
+    assert not runpod.calls("POST", "/api/pods")
+    runpod.cost = 2.5  # the catalog said less
+    with pytest.raises(EngineError, match="more than your limit"):
+        rent()
+    assert deleted(runpod)
+
+
+def test_next_gpu_when_one_cannot_be_had_and_no_pod_without_money(runpod):
+    runpod.create_fails = [400]
+    rent(stop_after=0.3)
+    assert [c[3]["gpu"]["id"] for c in runpod.calls("POST", "/api/pods")] == ["NVIDIA L40", "NVIDIA A40"] and deleted(runpod)
+    runpod.log.clear()
+    runpod.create_fails = [402]
+    with pytest.raises(EngineError, match="balance"):
+        rent()
+    assert len(runpod.calls("POST", "/api/pods")) == 1 and remote.read_note() is None
+
+
+def test_a_lost_reply_never_makes_a_second_pod(runpod):
+    runpod.create_fails = ["lost"]
+    rent(stop_after=0.4)
+    assert len(runpod.keys) == 1 and deleted(runpod)
+
+
+def test_a_pod_whose_id_never_arrived_is_found_by_name_and_deleted(runpod):
+    runpod.create_fails = ["lost"] * 3
+    runpod.pods["else0001"] = {"id": "else0001", "name": remote.PREFIX + "of-another-mac", "status": "RUNNING"}
+    with pytest.raises(EngineError):
+        rent()
+    assert list(runpod.pods) == ["else0001"] and remote.read_note() is None
+
+
+def test_deleting_is_tried_again_and_failure_is_loud(runpod):
+    runpod.delete_fails = [500, 429]
+    rent(stop_after=0.2)
+    assert deleted(runpod, 3)
+    runpod.delete_fails = [500] * 50
+    with pytest.raises(EngineError, match="may still cost money.*console.runpod.io"):
+        rent(stop_after=0.2)
+    assert remote.read_note() and runpod.pods  # remembered, for the next start
+    runpod.delete_fails = []
+    assert rental.clean_up(API_KEY) == {"deleted": 1} and deleted(runpod)
+
+
+def test_a_crash_leaves_a_note_and_the_next_start_deletes_the_pod(runpod, conn, events):
+    pod_is(runpod)
+    with standard_input({"api_key": API_KEY}):
+        assert cli.main(["--db", conn.execute("PRAGMA database_list").fetchone()["file"], "remote", "stop"]) == 0
+    assert events()[-1] == {"event": "result", "deleted": 1} and deleted(runpod)
+    assert rental.clean_up(API_KEY) == {"deleted": 0}
+
+
+def test_a_crash_before_the_id_was_known(runpod):
+    pod_is(runpod)
+    rental._write_note({**remote.read_note(), "id": None})
+    assert rental.clean_up(API_KEY) == {"deleted": 1} and deleted(runpod)
+
+
+def test_leftovers_go_before_a_new_pod_is_rented(runpod):
+    pod_is(runpod, key="old" * 15)
+    rent(stop_after=0.3)
+    order = [m for m, p, _, _ in runpod.log if m in ("POST", "DELETE") and p.startswith("/api/pods")]
+    assert order == ["DELETE", "POST", "DELETE"] and deleted(runpod)
+
+
+def test_other_pods_are_never_touched(runpod):
+    pod_is(runpod)
+    runpod.pods["abc12345"]["name"] = "my own training run"  # the id was reused, or the note is wrong
+    runpod.pods["else0001"] = {"id": "else0001", "name": remote.PREFIX + "of-another-mac", "status": "RUNNING"}
+    rental.clean_up(API_KEY)
+    assert len(runpod.pods) == 2 and not runpod.calls("DELETE", "/")
+    rental._write_note({"name": "my own training run", "id": "abc12345"})
+    rental.clean_up(API_KEY)
+    assert len(runpod.pods) == 2
+
+
+def test_note_is_private_and_holds_no_keys(runpod):
+    seen = []
+    real = rental._write_note
+    pytest.MonkeyPatch().setattr(rental, "_write_note", lambda n: (real(n), seen.append(remote.note_path().read_text() + oct(remote.note_path().stat().st_mode & 0o777))))
+    try:
+        rent(stop_after=0.3)
+    finally:
+        rental._write_note = real
+    assert '"id": null' in seen[0] and seen and all(API_KEY not in s and POD_KEY not in s and s.endswith("0o600") for s in seen)
+
+
+def test_connection_check_only_reads(runpod, conn, events):
+    with standard_input({"api_key": API_KEY}):
+        assert cli.main(["--db", conn.execute("PRAGMA database_list").fetchone()["file"], "remote", "check"]) == 0
+    assert events()[-1] == {"event": "result", "gpu": "NVIDIA L40", "name": "L40", "price": 0.82, "pods": 0}
+    assert {m for m, *_ in runpod.log} == {"GET"}
+    with standard_input({"api_key": "wrong"}):
+        assert cli.main(["--db", conn.execute("PRAGMA database_list").fetchone()["file"], "remote", "check"]) == 1
+    assert "did not accept the key" in events()[-1]["message"]
+
+
+def test_renting_needs_the_setting_a_key_and_sane_limits(runpod, conn, events):
+    where = conn.execute("PRAGMA database_list").fetchone()["file"]
+    with standard_input({"api_key": API_KEY, "pod_key": POD_KEY}):
+        assert cli.main(["--db", where, "remote", "run"]) == 1
+    assert "turned off" in events()[-1]["message"]
+    with standard_input({}):
+        assert cli.main(["--db", where, "remote", "check"]) == 1
+    assert "no Runpod key" in events()[-1]["message"]
+    for bad in ({"remote_spend_limit": "nan"}, {"remote_spend_limit": "-1"}, {"remote_max_price": "inf"}, {"remote_max_minutes": ""}):
+        with pytest.raises(EngineError, match="usable number"):
+            rent({**SETTINGS, **bad})
+    assert runpod.log == []
+
+
+def test_as_a_real_process_that_loses_its_app_or_is_told_to_stop(runpod, tmp_path, conn):
+    """The whole path the app uses: arguments without keys, a pipe, SIGTERM, and a pipe that closes."""
+    conn.execute("INSERT INTO settings VALUES ('remote_enabled', '1')")
+    code = (f"import sys; from imageorg import cli; from imageorg.analysis import remote, rental; rental.POLL = .05; "
+            f"remote.API = {remote.API!r}; remote.POD = {remote.POD!r}; sys.exit(cli.main())")
+    for how in ("close", "terminate"):
+        p = subprocess.Popen([sys.executable, "-c", code, "--db", conn.execute("PRAGMA database_list").fetchone()["file"], "remote", "run"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        p.stdin.write(json.dumps({"api_key": API_KEY, "pod_key": POD_KEY}) + "\n")
+        p.stdin.flush()
+        while '"ready"' not in p.stdout.readline():
+            assert p.poll() is None
+        assert runpod.pods
+        p.stdin.close() if how == "close" else p.terminate()
+        assert p.wait(20) == 0 and '"ended": "stopped"' in p.stdout.read() and deleted(runpod)
+        p.stdout.close()
+        runpod.keys.clear()
+
+
+# ---- the program inside the pod ----
+
+PROGRAM = Path(remote.__file__).parent / "pod/gatekeeper.py"
+VLLM = """
+import http.server, json, os, sys, time
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self): self.reply(b"{}")
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.reply(json.dumps({"path": self.path, "args": sys.argv[1:], "auth": self.headers["Authorization"],
+                               "env": [k for k in os.environ if "KEY" in k]}).encode())
+    def reply(self, data):
+        self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
+"""
+
+
+def free_port():
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def inside(tmp_path, monkeypatch):
+    """Starts the pod's program the way the template does, with a pretend vLLM."""
+    running = []
+    (tmp_path / "vllm.py").write_text(VLLM)
+
+    def start(**env):
+        port, plan = free_port(), rental.template()["request"]
+        serve = [sys.executable, str(tmp_path / "vllm.py"), "--flag"]
+        p = subprocess.Popen([sys.executable, *plan["entrypoint"][1:], *plan["cmd"]], stdout=subprocess.PIPE, text=True, env={
+            "PATH": os.environ["PATH"], "CLOSE_UPS_PROGRAM": base64.b64encode(PROGRAM.read_bytes()).decode(), "CLOSE_UPS_KEY": POD_KEY,
+            "RUNPOD_API_KEY": "the pod's own credential", "CLOSE_UPS_SERVE": json.dumps(serve), "CLOSE_UPS_MODEL": "some/model",
+            "CLOSE_UPS_REVISION": "abc", "CLOSE_UPS_PORT": str(port), "CLOSE_UPS_INSIDE_PORT": str(free_port()), **{k: str(v) for k, v in env.items()}})
+        running.append(p)
+        monkeypatch.setattr(remote, "POD", f"http://127.0.0.1:{port}/{{id}}".replace("/{id}", ""))
+        end = time.monotonic() + 20
+        while time.monotonic() < end and p.poll() is None:
+            try:
+                if remote.call_pod("abc12345", POD_KEY, "/health", timeout=2)["ready"]:
+                    break
+            except remote.RemoteProblem:
+                pass
+            time.sleep(0.05)
+        return p, port
+
+    yield start
+    for p in running:
+        p.terminate()
+        p.wait(10)
+        p.stdout.close()
+
+
+def test_pod_answers_only_with_its_key_and_only_what_is_needed(inside):
+    p, port = inside()
+    reply = remote.call_pod("abc12345", POD_KEY, "/v1/chat/completions", {"x": 1})
+    assert reply["path"] == "/v1/chat/completions" and reply["auth"] is None and reply["env"] == []
+    assert reply["args"][0:3] == ["some/model", "--revision", "abc"] and reply["args"][-4:-1] == ["--host", "127.0.0.1", "--port"]
+    for key, path, body, status in (("wrong", "/health", None, 401), ("", "/v1/chat/completions", {}, 401), (POD_KEY, "/metrics", None, 404),
+                                    (POD_KEY, "/invocations", {}, 404), (POD_KEY, "/v1/completions", {}, 404), (POD_KEY, "/v1/chat/completions?x", {}, 404),
+                                    (POD_KEY, "/v1/chat/completions", {"x": "y" * 8_100_000}, 413)):
+        with pytest.raises(remote.RemoteProblem) as e:
+            remote.call_pod("abc12345", key, path, body, timeout=10)
+        assert e.value.status == status or (status == 413 and e.value.status == 0)  # the pod may hang up on a huge body first
+    p.terminate()
+    assert p.wait(10) == 0
+
+
+@pytest.mark.parametrize("env, talks, why", [
+    ({"CLOSE_UPS_SILENCE_SECONDS": 1}, False, "nothing was heard from the Mac"),
+    ({"CLOSE_UPS_IDLE_SECONDS": 1}, True, "no close-up came for a while"),
+    ({"CLOSE_UPS_LIFETIME_SECONDS": 3}, True, "the maximum time is up"),
+])
+def test_pod_ends_itself(inside, env, talks, why):
+    p, _ = inside(**env)
+    end = time.monotonic() + 15
+    while p.poll() is None and time.monotonic() < end:
+        if talks:
+            try:
+                remote.call_pod("abc12345", POD_KEY, "/health", timeout=2)
+            except remote.RemoteProblem:
+                pass
+        time.sleep(0.1)
+    assert p.poll() == 0 and why in p.stdout.read()
+
+
+def test_pod_ends_when_the_model_server_dies(inside):
+    p, _ = inside(CLOSE_UPS_SERVE=json.dumps([sys.executable, "-c", "raise SystemExit(1)"]))
+    assert p.wait(15) == 0 and "the model server stopped" in p.stdout.read()
+
+
+def test_strangers_do_not_keep_the_pod_alive(inside):
+    p, _ = inside(CLOSE_UPS_SILENCE_SECONDS=1)
+    end = time.monotonic() + 15
+    while p.poll() is None and time.monotonic() < end:
+        with pytest.raises(remote.RemoteProblem):
+            remote.call_pod("abc12345", "wrong", "/health", timeout=2)
+        time.sleep(0.1)
+    assert p.poll() == 0
+
+
+def test_template_is_official_pinned_and_has_no_secrets():
+    plan = rental.template()
+    image, _, tag = plan["request"]["image"].partition(":")
+    assert image == "vllm/vllm-openai" and tag.startswith("v") and plan["request"]["cloud"] == "SECURE"
+    assert plan["request"]["restarts"] == {"policy": "NEVER", "terminateOnExit": True}
+    assert "KEY" not in json.dumps(plan["request"]["env"])
+
+
+def test_the_app_shows_the_same_defaults():
+    app = Path(__file__).parents[2] / "app/ComfyOutputOrg/Library/AppModel.swift"
+    if not app.exists():
+        pytest.skip("only in the full project")
+    text = app.read_text()
+    assert [k for k, v in DEFAULTS.items() if k.startswith("remote_") and f'"{k}": "{v}"' not in text] == []

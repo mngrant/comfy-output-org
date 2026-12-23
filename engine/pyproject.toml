@@ -1,7 +1,7 @@
 [project]
 name = "imageorg"
 version = "0.1.0"
-description = "Local-only indexing, grading, and organizing for ComfyUI outputs"
+description = "Indexing, grading, and organizing for ComfyUI outputs"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "numpy>=2",

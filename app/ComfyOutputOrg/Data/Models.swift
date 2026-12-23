@@ -196,6 +196,38 @@ struct NamedModel: Identifiable, Sendable, Equatable {
 }
 
 /// Everything the inspector and viewer show, loaded only for the image in focus.
+/// Where a close-up was checked. Recorded only for runs that used a rented GPU.
+struct CloseUpPlace: Sendable, Equatable {
+    let kind: String
+    let onRentedGPU: Bool
+    /// The pixels left this Mac, even if the answer then came from here.
+    let wasSent: Bool
+
+    static func read(_ raw: String?) -> [CloseUpPlace] {
+        guard let raw, let json = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8)) else { return [] }
+        return (json["crops"]?.array ?? []).compactMap { crop in
+            guard let kind = crop["kind"]?.string, let checks = crop["checks"]?.array, let first = checks.first else { return nil }
+            return CloseUpPlace(kind: kind, onRentedGPU: first["on"]?.string == "runpod", wasSent: checks.contains { $0["sent"]?.bool == true })
+        }
+    }
+
+    /// Nil when nothing is recorded.
+    static func summary(_ places: [CloseUpPlace]) -> String? {
+        func list(_ some: [CloseUpPlace]) -> String {
+            ["face", "mouth", "hand"].compactMap { kind in
+                let n = some.count { $0.kind == kind }
+                return n == 0 ? nil : AppModel.count(n, kind)
+            }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+        }
+        let away = places.filter(\.onRentedGPU), here = places.filter { !$0.onRentedGPU }, sent = here.filter(\.wasSent)
+        guard !places.isEmpty else { return nil }
+        var parts: [String] = []
+        if !away.isEmpty { parts.append("checked on a rented GPU: \(list(away))") }
+        if !here.isEmpty { parts.append("checked on this Mac: \(list(here))") }
+        return "Close-ups " + parts.joined(separator: "; ") + "." + (sent.isEmpty ? "" : " Sent without a usable answer: \(list(sent)).")
+    }
+}
+
 struct ImageDetail: Sendable, Equatable {
     let id: Int64
     var negativePrompt: String?
@@ -215,6 +247,7 @@ struct ImageDetail: Sendable, Equatable {
     var likenessCosine: Double?
     var likenessReason: String?
     var likenessSourceID: Int64?
+    var closeUps: [CloseUpPlace] = []
 
     /// The image to show beside this one: what likeness was compared to, else a face, reference, then any input.
     var bestSource: ImageSource? {

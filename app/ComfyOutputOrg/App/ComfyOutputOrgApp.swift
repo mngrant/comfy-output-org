@@ -6,7 +6,7 @@ struct ComfyOutputOrgApp: App {
     @State private var model: AppModel
 
     /// Unit tests run inside this app. They must never open the real library.
-    static let isTesting = NSClassFromString("XCTestCase") != nil
+    nonisolated static let isTesting = NSClassFromString("XCTestCase") != nil
         || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     init() {

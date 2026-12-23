@@ -119,6 +119,25 @@ struct LayoutSnapshotTests {
         try await draw(OrganizeSheet(ids: [1, 2, 3], previewsAtOnce: true).environment(model), "organize-preview", dark: false, size: CGSize(width: 760, height: 640))
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
 
+        try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1250))
+        let renting = try TestLibrary()
+        defer { renting.remove() }
+        try renting.create { db in
+            for id in 1...2 { try db.addImage(Int64(id)) }
+            try db.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_min_images', '1')")
+        }
+        try renting.writeEngine(RentedGPUTests.engine)
+        FileManager.default.createFile(atPath: renting.folder.appending(path: "hold").path, contents: nil)
+        let renter = renting.model(keys: MemoryKeyStore("key"))
+        await renter.start()
+        renter.analyze([1, 2])
+        while renter.rented.question == nil { try await Task.sleep(for: .milliseconds(20)) }
+        renter.rented.answer(try #require(renter.rented.question), useGPU: true)
+        while renter.rented.status?.state != .ready || renter.job == nil { try await Task.sleep(for: .milliseconds(20)) }
+        try await draw(RootView().environment(renter), "rented-gpu-badge", dark: false)
+        try FileManager.default.removeItem(at: renting.folder.appending(path: "hold"))
+        while renter.rented.status != nil || renter.job != nil { try await Task.sleep(for: .milliseconds(20)) }
+
         let empty = try TestLibrary()
         defer { empty.remove() }
         try empty.create { try $0.execute("DELETE FROM roots") }

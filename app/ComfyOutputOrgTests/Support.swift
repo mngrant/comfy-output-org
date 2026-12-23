@@ -36,7 +36,7 @@ struct TestLibrary {
     func writeEngine(_ body: String) throws {
         let script = """
         #!/bin/bash
-        DB="$2"; CMD="$3"; IDS=""; OUT=""
+        DB="$2"; CMD="$3"; IDS=""; OUT=""; ARGS="$*"
         echo "$@" >> "\(folder.path)/calls.txt"
         while [ $# -gt 0 ]; do case "$1" in --ids-file) IDS="$2";; --out) OUT="$2";; esac; shift; done
         [ -n "$IDS" ] && cp "$IDS" "\(folder.path)/ids-$CMD.txt"
@@ -49,11 +49,24 @@ struct TestLibrary {
     func text(_ name: String) -> String { (try? String(contentsOf: folder.appending(path: name), encoding: .utf8)) ?? "" }
 
     @MainActor
-    func model() -> AppModel {
+    func model(keys: any KeyStore = MemoryKeyStore()) -> AppModel {
         let defaults = MemoryDefaults()
         defaults.set(engine.path, forKey: EngineLocation.defaultsKey)
-        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults)
+        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys)
     }
+}
+
+/// Stands in for the Keychain.
+final class MemoryKeyStore: KeyStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var key: String?
+
+    init(_ key: String? = nil) { self.key = key }
+
+    var hasKey: Bool { lock.withLock { key != nil } }
+    func read() -> String? { lock.withLock { key } }
+    func save(_ key: String) { lock.withLock { self.key = key } }
+    func remove() { lock.withLock { key = nil } }
 }
 
 /// Preferences that are never written to disk, so tests leave nothing in ~/Library/Preferences.

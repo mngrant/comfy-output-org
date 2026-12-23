@@ -153,13 +153,15 @@ final class AppModel {
     @ObservationIgnored let undoManager = UndoManager()
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let engine = EngineClient()
+    let rented: RentedGPU
     @ObservationIgnored private var database: LibraryDatabase?
     @ObservationIgnored private var arrangeTask: Task<Void, Never>?
     @ObservationIgnored private var writeTask: Task<Void, Never>?
     /// Reviews changed while a reload was running. They win over what the reload read.
     @ObservationIgnored private var freshReviews: [Int64: Review] = [:]
 
-    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard) {
+    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard, keys: any KeyStore = KeychainKeyStore()) {
+        rented = RentedGPU(keys: keys)
         self.location = location
         self.defaults = defaults
         defaults.register(defaults: ["thumbnailSize": 180.0, "showIssueBoxes": true, "autoAdvance": true,
@@ -173,6 +175,7 @@ final class AppModel {
         engineDirectory = EngineLocation.directory(defaults)
         query = ViewQuery(groups: (defaults.stringArray(forKey: "groups") ?? []).compactMap(GroupKey.init),
                           sort: SortOrder(rawValue: defaults.string(forKey: "sort") ?? "") ?? .newest)
+        rented.model = self
     }
 
     // MARK: Starting and loading
@@ -194,6 +197,7 @@ final class AppModel {
                 self?.notice = Notice(text: "iCloud previews are paused until you reopen the app, because macOS was downloading full images to make them.",
                                       isProblem: true)
             }
+            Task { await rented.deleteLeftover() }
             await reload()
             if needsRegrade { scheduleBackgroundWork() }  // levels changed just before the last quit
             if !borrowed.isEmpty { Task { await returnLeftovers() } }  // the app quit during an iCloud analysis
@@ -593,7 +597,7 @@ final class AppModel {
                     result = value
                 case .cancelled(let done):
                     cancelled = .cancelled(done: done)
-                case .error, .unrecognized:
+                case .remote, .error, .unrecognized:
                     break
                 }
             }
@@ -608,11 +612,15 @@ final class AppModel {
     @ObservationIgnored private var jobReachedAnImage = false
 
     private func startEngine(_ arguments: [String]) async throws -> AsyncThrowingStream<EngineEvent, any Error> {
+        try await launch(arguments, on: engine, input: arguments.contains("--remote") ? rented.analyzeInput : nil)
+    }
+
+    func launch(_ arguments: [String], on engine: EngineClient, input: Data?) async throws -> AsyncThrowingStream<EngineEvent, any Error> {
         // The engine keeps models and source copies in its home folder, so it must use the same one as the app.
         var environment = ProcessInfo.processInfo.environment
         environment["IMAGEORG_HOME"] = location.home.path
         return try await engine.run(["--db", location.database.path] + arguments,
-                                    executable: EngineLocation.executable(in: engineDirectory), environment: environment)
+                                    executable: EngineLocation.executable(in: engineDirectory), environment: environment, input: input)
     }
 
     // MARK: Quiet work after edits
@@ -702,6 +710,7 @@ final class AppModel {
     func stopJob() {
         guard job != nil else { return }
         job?.isStopping = true
+        rented.stop()
         Task { await engine.cancel() }
     }
 
@@ -723,6 +732,7 @@ final class AppModel {
             job?.isStopping = true
             await engine.cancel()
         }
+        await rented.endBeforeQuitting()
         await finishWrites()
         startBackgroundWork()
         // Usually instant. The engine finishes on its own if it needs longer.
@@ -949,8 +959,10 @@ final class AppModel {
     func requestCloudAnalysis(_ ids: [Int64]) {
         let ids = cloudToAnalyze(ids)
         guard !ids.isEmpty, job == nil else { return }
-        if ids.count == 1 { Task { await analyzeFromCloud(ids) } } else { cloudAnalysisRequest = ids }
+        if ids.count == 1 { startCloudAnalysis(ids) } else { cloudAnalysisRequest = ids }
     }
+
+    func startCloudAnalysis(_ ids: [Int64]) { rented.offer(for: ids) { [weak self] in await self?.analyzeFromCloud(ids) } }
 
     /// Downloads a few images, grades them, removes those copies, and goes on to the next few.
     func analyzeFromCloud(_ ids: [Int64]) async {
@@ -1039,7 +1051,7 @@ final class AppModel {
             queueFile = nil
             try? FileManager.default.removeItem(at: file)
         }
-        return await run("", ["analyze", "--ids-file", file.path, "--follow"] + (quickAnalysis ? ["--quick"] : []), partFrom: offset)
+        return await run("", ["analyze", "--ids-file", file.path, "--follow"] + (quickAnalysis ? ["--quick"] : []) + rented.analyzeArguments, partFrom: offset)
     }
 
     /// Removes the borrowed copies that have arrived. Edited files are kept, and ones still downloading wait for the next try.
@@ -1160,7 +1172,7 @@ final class AppModel {
             alert = AlertMessage(title: "Nothing to analyze", text: "These images aren’t on this Mac, or were already graded. To grade an iCloud image again, download it first.")
             return
         }
-        Task { await analyzeHere(ids, again: again) }
+        rented.offer(for: ids) { [weak self] in await self?.analyzeHere(ids, again: again) }
     }
 
     /// Images on this Mac that have no grade yet, in the whole library.
@@ -1194,7 +1206,7 @@ final class AppModel {
         openQueue(ids, again: again)
         queueFile = file
         var finished = false
-        await perform("Analyzing images", ["analyze", "--ids-file", file.path, "--follow"] + (again ? ["--force"] : []) + (quickAnalysis ? ["--quick"] : []),
+        await perform("Analyzing images", ["analyze", "--ids-file", file.path, "--follow"] + (again ? ["--force"] : []) + (quickAnalysis ? ["--quick"] : []) + rented.analyzeArguments,
                       failure: failure) { result in
             finished = true
             let analyzed = result["analyzed"]?.int ?? 0, failed = result["failed"]?.int ?? 0, skipped = result["skipped"]?.int ?? 0
@@ -1306,6 +1318,11 @@ final class AppModel {
     static let settingDefaults = [
         "vision_model": "qwen3.8:27b-mxfp8", "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
+        "remote_enabled": "0", "remote_faces": "0", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
+        "remote_max_minutes": "60", "remote_min_images": "20",
+        "remote_model": "Qwen/Qwen3.8-27B-FP8", "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
+        "remote_gpus": "NVIDIA L40,NVIDIA L40S,NVIDIA RTX 6000 Ada Generation,NVIDIA RTX A6000,NVIDIA A40",
+        "remote_volume": "", "remote_data_center": "",
     ]
 
     func setSetting(_ key: String, _ value: String) {

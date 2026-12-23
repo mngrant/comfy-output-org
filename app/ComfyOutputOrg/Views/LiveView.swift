@@ -60,7 +60,7 @@ struct LiveView: View {
                 Label(live.modelName, systemImage: "cpu")
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .help("The vision model in use. It runs on this Mac. Change it in Settings.")
+                    .help("The vision model in use. It runs on this Mac. Change it in Settings. Close-ups go to a rented GPU only while the orange bar says so.")
             } else {
                 Spacer()
             }

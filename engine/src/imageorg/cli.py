@@ -58,6 +58,7 @@ def cmd_analyze(conn, a) -> dict | None:
     from . import analysis
 
     settings = db.settings(conn)
+    away, agreed = _close_ups(conn, a, settings)
     if a.model:
         settings["vision_model"] = a.model
     started = time.time()
@@ -86,7 +87,7 @@ def cmd_analyze(conn, a) -> dict | None:
         iid = todo.pop(0)
         handled.add(iid)
         row = conn.execute("SELECT * FROM images WHERE id=?", (iid,)).fetchone()
-        result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]))
+        result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]), **({"away": away} if iid in agreed else {}))
         save_analysis(conn, iid, result)
         if err := result["analysis"].get("error"):
             failed += 1
@@ -104,6 +105,31 @@ def cmd_analyze(conn, a) -> dict | None:
                 pass  # keep going with the list from before
         emit("progress", done=len(handled), total=len(handled) + len(todo), path=row["path"], image_id=iid)
     return {"analyzed": good, "failed": failed, "skipped": sum(not ok for ok in usable.values()), "seconds": round(time.time() - started, 1)}
+
+
+def _close_ups(conn, a, settings: dict):
+    """The rented GPU and the images whose close-ups may go there, when the person turned it on and agreed to this run."""
+    if not a.remote or a.quick or settings["remote_enabled"] != "1":
+        return None, frozenset()
+    from .analysis import remote
+    pod_key = remote.read_keys().get("pod_key")
+    return (remote.CloseUps(pod_key, settings), frozenset(db.read_ids(conn, a.remote))) if pod_key else (None, frozenset())
+
+
+def cmd_remote(conn, a) -> dict:
+    """The pod itself. `run` keeps going until it is stopped, its standard input closes, or a limit is reached."""
+    from .analysis import remote, rental
+
+    key, settings = remote.read_keys(), db.settings(conn)
+    if not key.get("api_key"):
+        raise EngineError("There is no Runpod key yet. Add it in Settings.")
+    if a.action == "stop":  # works even when the feature has been turned off since
+        return rental.clean_up(key["api_key"])
+    if a.action == "check":
+        return rental.check(key["api_key"], settings)
+    if settings["remote_enabled"] != "1":
+        raise EngineError("Using a rented GPU is turned off in Settings.")
+    return rental.rent(key["api_key"], key.get("pod_key", ""), settings, stopped)
 
 
 def cmd_remove_folder(conn, a) -> dict:
@@ -234,6 +260,8 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--follow", action="store_true", help="read the ids file again before each image, so it can be edited while this runs")
     q.add_argument("--model")
     q.add_argument("--limit", type=int)
+    q.add_argument("--remote", metavar="IDS_FILE", help="only for these images, close-ups may go to the rented GPU; the pod's key comes on standard input")
+    add("remote", help="rent, delete or check a GPU on Runpod; keys come on standard input").add_argument("action", choices=("run", "stop", "check"))
     q = add("plan")
     q.add_argument("--template", required=True)
     q.add_argument("--dest", required=True)
@@ -274,6 +302,8 @@ def run(a) -> dict | None:
                 return result
             case "analyze":
                 return cmd_analyze(conn, a)
+            case "remote":
+                return cmd_remote(conn, a)
             case "plan":
                 return cmd_plan(conn, a)
             case "apply":
