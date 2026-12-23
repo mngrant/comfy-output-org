@@ -214,17 +214,21 @@ def test_crops_map_back_and_failed_crop_is_survivable(conn, picture, fake, monke
 
 # ---- watching live ----
 
-def test_serious_hand_complaint_has_to_come_back_in_a_second_look(conn, picture, fake, monkeypatch):
+def test_every_hand_is_looked_at_twice(conn, picture, fake, monkeypatch):
     monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.5, 0.5, 0.4, 0.4))])
     hands = [{"fingers_visible": 5, "partly_hidden": True, "stray_fingertips": 0, "missing_in_plain_view": 0}]
     fused = {"hands": hands, "issues": [issue("anatomy", 4, description="The ring finger has melted onto the ladder.")]}
+    bent = {"hands": hands, "issues": [issue("anatomy", 4, description="The wrist bends backward.")]}
+    fine = {"hands": hands, "issues": []}
     row = add(conn, picture)
-    for second, severity in ((fused, 3), ({"hands": hands, "issues": []}, 2), ("junk", 2)):
+    for first, second, severity in ((fused, fused, 3), (fused, fine, 2), (fused, "junk", 2), (fine, bent, 3), (bent, bent, 4)):
         fake.chats.clear()
-        fake.replies[:] = [CLEAN, fused, second]
+        fake.replies[:] = [CLEAN, first, second]
         notes = []
         result = analyze_image(conn, row, SETTINGS, tell=lambda **e: notes.append(e))
-        assert [i["severity"] for i in result["issues"]] == [severity]
+        assert {i["severity"] for i in result["issues"]} == {severity}
+        if (first, second) == (fine, bent):
+            assert [result["issues"][0][k] for k in "xywh"] == pytest.approx([0.756, 0.616, 0.056, 0.056])  # mirrored back
         saved = json.loads(result["analysis"]["raw_json"])["crops"][0]
         assert ("again" in saved) == (second != "junk")
         assert len(fake.chats) >= 3 and any("Looking again" in e.get("text", "") for e in notes)
@@ -452,7 +456,7 @@ def test_no_close_ups_of_bystanders():
 def test_older_fused_finger_claims_count_less_when_the_fingers_were_counted():
     def severity(text, *counts):
         answer = {"hands": [{"fingers_visible": n} for n in counts]}
-        return findings.doubt(answer, [findings.make_issue("anatomy", 5, 0.9, text, "vlm:hand", (0, 0, 1, 1))], None)[0]["severity"]
+        return findings.doubt(answer, [findings.make_issue("anatomy", 5, 0.9, text, "vlm:hand", (0, 0, 1, 1))])[0]["severity"]
 
     assert severity("The ring finger has melted onto the ladder, the hand along with it.", 5) == 2
     assert severity("All fingers melted into a lump.", 4) == severity("The hand melted into the lamp.", 5, 4) == 3
@@ -460,15 +464,24 @@ def test_older_fused_finger_claims_count_less_when_the_fingers_were_counted():
     assert severity("The hand has six fingers fused together.", 6) == severity("The wrist bends backward.", 5) == 5
 
 
-def test_second_look_has_to_confirm_the_same_kind_of_problem():
-    def severity(text, again, count=5):
-        first = [findings.make_issue("anatomy", 5, 0.9, text, "vlm:hand", (0, 0, 1, 1))]
-        return findings.doubt({"hands": [{"fingers_visible": count}]}, first, {"issues": [issue("anatomy", 4, description=t) for t in again]})[0]["severity"]
+def test_it_takes_both_views_of_a_hand_to_fail_an_image():
+    from imageorg.analysis import prompts
+
+    def severity(wide, near, count=5):
+        view = lambda text: {"hands": [{"fingers_visible": count, "partly_hidden": True}], "issues": [issue("anatomy", 5, description=text)] if text else []}
+        record = {"answer": view(wide), "again": view(near), "box": (0.2, 0.2, 0.4, 0.4)}
+        return max([i["severity"] for i in findings.close_up_issues("hand", record, prompts.HAND_CATEGORIES)[0]], default=0)
 
     one, mass, bent = "The ring finger has melted onto the ladder.", "All fingers melted into a lump.", "The wrist bends backward."
-    assert severity(one, []) == severity(one, [bent]) == severity(mass, []) == severity(bent, []) == 2
-    assert severity(one, [one]) == 3 and severity(one, [one], count=2) == 5
-    assert severity(mass, ["The hand has no structure."]) == severity(bent, [bent]) == 5
+    assert severity("", "") == 0
+    assert severity(one, "") == 2 and severity("", one) == severity(one, one) == 3 and severity(one, one, count=2) == 5
+    assert severity(mass, "") == severity("", mass) == severity(bent, "") == severity("", bent) == 3
+    assert severity(mass, "The hand has no structure.") == severity(bent, bent) == 5
+
+    middle = lambda text, level: {"hands": [], "issues": [issue("hands", level, box=(400, 400, 600, 600), description=text)]}
+    record = {"answer": middle("A bent finger.", 5), "again": middle("The ring finger bends backward.", 4), "box": (0, 0, 1, 1)}
+    (merged,) = findings.close_up_issues("hand", record, prompts.HAND_CATEGORIES)[0]
+    assert merged["severity"] == 5 and merged["description"] == "The ring finger bends backward."
 
 
 def test_enlarged_faces_are_not_called_waxy():
