@@ -10,7 +10,7 @@ struct SettingsView: View {
             Tab("Rented GPU", systemImage: "network") { RemoteSettings() }
             Tab("Health Check", systemImage: "stethoscope") { HealthPane() }
         }
-        .frame(width: 580, height: 480)
+        .frame(width: 700, height: 560)  // wide enough for every tab
     }
 }
 
