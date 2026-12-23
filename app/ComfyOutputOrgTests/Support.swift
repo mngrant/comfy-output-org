@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -144,5 +145,17 @@ extension ImageItem {
         edit(&item)
         item.finalize()
         return item
+    }
+}
+
+/// A real window that is never seen. macOS moves windows with a title bar back onto the screen, so it is transparent
+/// and lets clicks through too. Its content can still be drawn to a picture.
+final class OffscreenWindow: NSWindow {
+    init(size: CGSize, styleMask: NSWindow.StyleMask = [.titled, .resizable, .fullSizeContentView]) {
+        super.init(contentRect: CGRect(origin: CGPoint(x: -20_000, y: -20_000), size: size), styleMask: styleMask, backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        animationBehavior = .none
+        alphaValue = 0
+        ignoresMouseEvents = true
     }
 }

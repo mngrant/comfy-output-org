@@ -27,6 +27,7 @@ struct ComfyOutputOrgApp: App {
             }
         }
         .defaultSize(width: 1360, height: 860)
+        .defaultLaunchBehavior(Self.isTesting ? .suppressed : .automatic)
         .commands { AppCommands(model: model) }
 
         Settings {
@@ -48,6 +49,11 @@ private struct WindowReopener: View {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var model: AppModel?
     static var reopen: () -> Void = {}
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Tests stay out of the way: no Dock icon, and the focus stays where it is.
+        if ComfyOutputOrgApp.isTesting { NSApp.setActivationPolicy(.accessory) }
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !ComfyOutputOrgApp.isTesting }
 

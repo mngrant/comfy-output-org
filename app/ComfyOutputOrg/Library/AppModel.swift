@@ -776,10 +776,12 @@ final class AppModel {
         }
         await rented.endBeforeQuitting()
         await finishWrites()
-        startBackgroundWork()
         // Usually instant. The engine finishes on its own if it needs longer.
         let deadline = ContinuousClock.now + .seconds(3)
-        while backgroundTask != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+        for _ in 1...2 {  // twice, because the first may be work that began before the last edit
+            startBackgroundWork()
+            while backgroundTask != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+        }
         await closeLibraryFile()
     }
 

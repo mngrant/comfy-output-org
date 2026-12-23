@@ -11,9 +11,9 @@ private struct ArrangedNarrow: View { var body: some View { GridView() } }
 struct LayoutSnapshotTests {
     private nonisolated static let directory = ProcessInfo.processInfo.environment["IMAGEORG_SNAPSHOT_DIR"]
 
-    @Test(.enabled(if: directory != nil)) func drawScreens() async throws {
+    /// Thirty graded images with source photos, sorted into groups.
+    private func filled() async throws -> (library: TestLibrary, model: AppModel) {
         let library = try TestLibrary()
-        defer { library.remove() }
         try library.create { db in
             let subjects = ["Subject One", "Subject Two", nil], letters = ["A", "B", "C", "D", "F"]
             for id in 1...30 {
@@ -54,9 +54,17 @@ struct LayoutSnapshotTests {
         await model.start()
         model.query = ViewQuery(groups: [.subject, .model], sort: .worst)
         await model.settle()
-        let first: Int64 = 9
         model.click(first, command: false, shift: false)
+        return (library, model)
+    }
 
+    private let first: Int64 = 9
+
+    // In parts, so scripts/test can run them side by side. Drawing keeps one processor core busy.
+
+    @Test(.enabled(if: directory != nil)) func drawGrid() async throws {
+        let (library, model) = try await filled()
+        defer { library.remove() }
         try await draw(RootView().environment(model), "grid-light", dark: false)
         try await draw(RootView().environment(model), "grid-dark", dark: true)
         model.query.groups = [.source]
@@ -74,6 +82,11 @@ struct LayoutSnapshotTests {
         try await draw(InspectorView().environment(model), "inspector", dark: false, size: CGSize(width: 310, height: 1000))
         try await draw(SidebarView().environment(model), "sidebar", dark: false, size: CGSize(width: 230, height: 620))
         try await draw(ArrangedNarrow().environment(model), "narrow", dark: false, size: CGSize(width: 440, height: 400))
+    }
+
+    @Test(.enabled(if: directory != nil)) func drawViewer() async throws {
+        let (library, model) = try await filled()
+        defer { library.remove() }
         model.openViewer(first)
         try await draw(RootView().environment(model), "viewer", dark: true)
         model.closeViewer()
@@ -82,6 +95,11 @@ struct LayoutSnapshotTests {
         model.openCompare()
         try await draw(RootView().environment(model), "compare", dark: false)
         model.closeViewer()
+    }
+
+    @Test(.enabled(if: directory != nil)) func drawLive() async throws {
+        let (library, model) = try await filled()
+        defer { library.remove() }
         let watched = try #require(model.item(9))
         func event(_ kind: String, _ rest: String) -> String { #"echo '{"event":"live","image_id":9,"path":"\#(watched.path)","kind":"\#(kind)"\#(rest)}'"# }
         let looking = [
@@ -92,18 +110,25 @@ struct LayoutSnapshotTests {
             event("look", #","step":3"#), event("note", #","text":"Hand: 6 fingers visible""#),
             event("found", #","issue":{"category":"hands","severity":5,"confidence":0.9,"description":"The left hand has six fingers.","x":0.14,"y":0.56,"w":0.14,"h":0.15}"#),
         ].joined(separator: "\n")
-        try library.writeEngine("echo '{\"event\":\"start\",\"total\":8}'\n\(looking)\nsleep 6\necho '{\"event\":\"result\",\"analyzed\":1}'")
+        let hold = library.folder.appending(path: "hold")
+        try Data().write(to: hold)
+        try library.writeEngine("echo '{\"event\":\"start\",\"total\":8}'\n\(looking)\nwhile [ -e \"\(hold.path)\" ]; do sleep 0.05; done\necho '{\"event\":\"result\",\"analyzed\":1}'")
         model.analyze([9, 10, 12, 3, 14, 5, 16, 18], again: true)
         while model.live?.issues.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
         try await draw(RootView().environment(model), "live-button", dark: false)
         model.openLive()
         try await draw(RootView().environment(model), "live", dark: true)
+        try FileManager.default.removeItem(at: hold)
         while model.job != nil { try await Task.sleep(for: .milliseconds(50)) }
         try library.writeEngine("\(looking)\n\(event("graded", #","grade":34,"letter":"F","verdict":"fail","summary":"The left hand has six fingers, plus 1 other issue.","issues":[]"#))\necho '{\"event\":\"result\",\"analyzed\":1}'")
         model.analyze([9], again: true)
         while model.live?.graded == nil || model.job != nil { try await Task.sleep(for: .milliseconds(50)) }
         try await draw(RootView().environment(model), "live-graded", dark: false)
-        model.closeViewer()
+    }
+
+    @Test(.enabled(if: directory != nil)) func drawSheets() async throws {
+        let (library, model) = try await filled()
+        defer { library.remove() }
         try await draw(OrganizeSheet(ids: model.arrangement.order).environment(model), "organize", dark: false, size: CGSize(width: 760, height: 640))
         try library.writeEngine(#"""
         cat > "$OUT" <<END
@@ -127,6 +152,9 @@ struct LayoutSnapshotTests {
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
 
         try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1250))
+    }
+
+    @Test(.enabled(if: directory != nil)) func drawOtherLibraries() async throws {
         let renting = try TestLibrary()
         defer { renting.remove() }
         try renting.create { db in
@@ -169,20 +197,39 @@ struct LayoutSnapshotTests {
         try await draw(WelcomeView().environment(fresh), "welcome-chosen", dark: false, size: CGSize(width: 900, height: 760))
     }
 
+    private static func isSame(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep) -> Bool {
+        guard let one = a.bitmapData, let two = b.bitmapData, a.bytesPerPlane == b.bytesPerPlane else { return false }
+        return memcmp(one, two, a.bytesPerPlane) == 0
+    }
+
     private func draw(_ view: some View, _ name: String, dark: Bool, size: CGSize = CGSize(width: 1360, height: 860)) async throws {
-        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -4000, y: -4000), size: size),
-                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
+        let window = OffscreenWindow(size: size)
+        defer { window.close() }
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.contentView = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
         window.orderFrontRegardless()
-        try await Task.sleep(for: .seconds(1.5))
         let content = try #require(window.contentView?.superview ?? window.contentView)
-        let bitmap = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
-        content.cacheDisplay(in: content.bounds, to: bitmap)
+        /// `scale` 0.25 is much quicker, and enough to see whether something changed.
+        func picture(scale: Double) throws -> NSBitmapImageRep {
+            let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(content.bounds.width * scale), pixelsHigh: Int(content.bounds.height * scale),
+                                                       bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            bitmap.size = content.bounds.size
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            return bitmap
+        }
+        // Done when nothing has changed for a while. Screens with a spinner never stand still, so there is a limit.
+        try await Task.sleep(for: .milliseconds(150))
+        var last = try picture(scale: 0.25), still = 0
+        let limit = ContinuousClock.now + .seconds(1.5)
+        while still < 3, ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(50))
+            let next = try picture(scale: 0.25)
+            still = Self.isSame(next, last) ? still + 1 : 0
+            last = next
+        }
+        let bitmap = try picture(scale: 2)
         let folder = URL(fileURLWithPath: try #require(Self.directory))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try #require(bitmap.representation(using: .png, properties: [:])).write(to: folder.appending(path: "\(name).png"))
-        window.close()
     }
 }

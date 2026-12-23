@@ -266,8 +266,7 @@ struct ViewerClickTests {
         model.openViewer(1)
 
         let size = CGSize(width: 900, height: 600)
-        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -4000, y: -4000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
+        let window = OffscreenWindow(size: size, styleMask: [.borderless])
         window.contentView = NSHostingView(rootView: ViewerView().environment(model).frame(width: size.width, height: size.height))
         window.orderFrontRegardless()
         defer { window.close() }

@@ -107,11 +107,11 @@ The first of these that gives a readable name. No face recognition or image anal
 | Public test images | `samples/` (from ComfyUI's official examples; not checked in) |
 
 ## Tests
-```sh
-cd engine && .venv/bin/python -m pytest -n 6 -m "not live"   # fast
-cd engine && .venv/bin/python -m pytest -m live              # uses Ollama and the face models
+```bash
+scripts/test          # everything that doesn't need Ollama, in well under a minute
+scripts/test --live   # also the tests that use Ollama and the face models
 ```
-In Xcode, press Command-U for the app tests.
+It builds apart from Xcode, so the app can stay open. In Xcode, press Command-U for the app tests.
 
 ## License
 The code is under the [MIT License](LICENSE). The models are separate downloads with their own licenses.

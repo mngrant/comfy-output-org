@@ -654,10 +654,21 @@ def test_deleted_when_the_app_is_gone(runpod):
 
 
 def test_deleted_at_the_spending_limit(runpod, monkeypatch):
-    real = time.monotonic
-    monkeypatch.setattr(rental, "time", type("Clock", (), {"monotonic": staticmethod(lambda: real() * 10_000), "sleep": staticmethod(lambda s: time.sleep(s / 100)), "time": staticmethod(time.time)}))
+    class Clock:
+        """Moves only while the code waits, so a busy Mac can't make the pod look more expensive."""
+        now, time = 1000.0, staticmethod(time.time)
+
+        @classmethod
+        def monotonic(cls):
+            return cls.now
+
+        @classmethod
+        def sleep(cls, seconds):
+            cls.now += seconds
+
+    monkeypatch.setattr(rental, "time", Clock)
     result = rent({**SETTINGS, "remote_spend_limit": "0.30"})
-    assert result["cost"] <= 0.35 and result["ended"] == "The spending limit was reached." and deleted(runpod)
+    assert 0.28 < result["cost"] <= 0.30 and result["ended"] == "The spending limit was reached." and deleted(runpod)
 
 
 def test_deleted_at_the_time_limit_and_when_it_never_starts(runpod, monkeypatch):

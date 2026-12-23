@@ -1,0 +1,38 @@
+#!/bin/bash
+# Runs every test that doesn't need Ollama: one build, then the slow parts side by side.
+#   scripts/test                 app and engine
+#   scripts/test --live          also the engine tests that use Ollama
+#   PICTURES=/some/folder scripts/test   keep the drawn screens
+# Build products stay in $BUILD_DIR, apart from Xcode's own, so this never disturbs a running app.
+cd "$(dirname "$0")/.." || exit 1
+root=$PWD; build=${BUILD_DIR:-${TMPDIR:-/tmp}/comfy-output-org-tests}; logs=$build/logs
+rm -rf "$logs"; mkdir -p "$logs"
+export TEST_RUNNER_IMAGEORG_SNAPSHOT_DIR=${PICTURES:-$build/pictures}
+xcode() { xcodebuild "$@" -project "$root/app/ComfyOutputOrg.xcodeproj" -scheme ComfyOutputOrg -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$build/build"; }
+
+part() {  # part NAME COMMAND...
+  local name=$1 start=$SECONDS; shift
+  if "$@" > "$logs/$name.txt" 2>&1; then result=ok; else result=FAILED; touch "$logs/failed"; fi
+  printf '%-10s %-7s %3ds  %s\n' "$name" "$result" $((SECONDS - start)) "$(grep -E 'Test run with|[0-9]+ passed' "$logs/$name.txt" | tail -1 | sed -E 's/^[^A-Za-z0-9]*//')"
+  if [ $result = FAILED ]; then grep -E 'recorded an issue|error:|^FAILED' "$logs/$name.txt" | sort -u | head -15; echo "  $logs/$name.txt"; fi
+  [ $result = ok ]
+}
+T=ComfyOutputOrgTests
+DISK="$T/LibraryMoveTests/worksOnARealDiskImage(format:encrypted:)"
+only() { local a=() t; for t in "$@"; do a+=("-only-testing:$T/$t"); done; xcode test-without-building -resultBundlePath "$logs/$name.xcresult" "${a[@]}"; }
+
+(cd engine && part engine .venv/bin/python -m pytest -q -n 8 -m "not live") &
+[ "$1" = --live ] && (cd engine && part live .venv/bin/python -m pytest -q -m live) &
+if part build xcode build-for-testing -quiet; then
+  part grid only "LayoutSnapshotTests/drawGrid()" &
+  part viewer only "LayoutSnapshotTests/drawViewer()" "LayoutSnapshotTests/drawOtherLibraries()" &
+  part live-view only "LayoutSnapshotTests/drawLive()" &
+  part sheets only "LayoutSnapshotTests/drawSheets()" &
+  part moving xcode test-without-building -resultBundlePath "$logs/moving.xcresult" -only-testing:$T/LibraryMoveTests "-skip-testing:$DISK" &
+  part disk-image only "${DISK#$T/}" &
+  # Everything else, so a new suite is never forgotten.
+  part rest xcode test-without-building -resultBundlePath "$logs/rest.xcresult" -skip-testing:$T/LayoutSnapshotTests -skip-testing:$T/LibraryMoveTests &
+fi
+wait
+echo "Total: ${SECONDS}s"
+[ ! -e "$logs/failed" ]

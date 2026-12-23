@@ -550,7 +550,7 @@ struct AppModelTests {
         let library = try TestLibrary()
         defer { library.remove() }
         let model = try await ready(library) { for id in 1...2 { try $0.addImage(Int64(id), subject: "Auto") } }
-        let window = NSWindow(contentRect: CGRect(x: -3000, y: -3000, width: 310, height: 900), styleMask: .titled, backing: .buffered, defer: false)
+        let window = OffscreenWindow(size: CGSize(width: 310, height: 900), styleMask: .titled)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: InspectorView().environment(model))
         window.orderFrontRegardless()
@@ -603,6 +603,7 @@ struct AppModelTests {
         let release = library.folder.appending(path: "release")
         try library.writeEngine(#"""
         if [ "$CMD" = index ]; then while [ ! -f "\#(release.path)" ]; do sleep 0.02; done; fi
+        [ "$CMD" = sidecars ] && sleep 0.4
         echo '{"event":"result"}'
         """#)
         async let job: Void = model.index(["/x"])
@@ -615,8 +616,10 @@ struct AppModelTests {
         try await wait("sidecars run after the job") { calls(library, "sidecars") == 1 }
         #expect(model.alert == nil)
 
+        // Changed while the first one is still being written, and then quit at once.
         model.backgroundDelay = .seconds(60)
         model.review(ReviewChange(decision: .keep), for: [2], named: "Keep")
+        #expect(model.backgroundTask != nil)
         await model.prepareToQuit()
         #expect(library.text("ids-sidecars.txt") == "2\n")
     }
