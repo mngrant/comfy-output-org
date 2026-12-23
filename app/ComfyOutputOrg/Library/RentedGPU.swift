@@ -8,6 +8,21 @@ final class RentedGPU {
     struct Status: Equatable {
         enum State: String { case starting, ready, ending }
         var state = State.starting
+        /// What the start is waiting for, in this order. Runpod already calls the pod running after the first.
+        enum Step: String, CaseIterable {
+            case software, model, loading
+
+            var text: String {
+                switch self {
+                case .software: "Runpod is downloading the software"
+                case .model: "The pod is running and downloading the model"
+                case .loading: "The pod is loading the model and warming up"
+                }
+            }
+
+            var number: String { "Step \((Self.allCases.firstIndex(of: self) ?? 0) + 1) of \(Self.allCases.count)" }
+        }
+        var step = Step.software
         var gpu = ""
         /// Runpod's name for it. Nil until Runpod has made one.
         var pod: String?
@@ -234,6 +249,7 @@ final class RentedGPU {
     private func apply(_ event: JSONValue) {
         guard var new = status, let state = event["state"]?.string.flatMap(Status.State.init) else { return }
         if new.state != .ending { new.state = state }
+        if let step = event["step"]?.string.flatMap(Status.Step.init) { new.step = step }
         if let gpu = event["gpu"]?.string { new.gpu = gpu }
         if let pod = event["pod"]?.string { new.pod = pod }
         if let price = event["price"]?.double { new.price = price }

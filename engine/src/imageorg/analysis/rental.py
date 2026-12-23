@@ -22,6 +22,7 @@ from ..common import EngineError, emit, home
 from .remote import PREFIX, RemoteProblem, call_api, call_pod, note_path, pod_name, read_note
 
 POLL = 5.0
+STEPS = ("software", "model", "loading")  # of starting. Nothing answers during the first, and Runpod calls the pod running after it
 START_LIMIT = 20 * 60  # a pod that is not ready by then won't be
 SILENCE = 180  # the pod ends itself when this Mac says nothing for so long
 _TRIES = 6
@@ -271,7 +272,7 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
                 _write_note(note)
                 price = note["price"] = max(price, float(pod.get("cost") or 0))
                 _write_note(note)
-                _tell(state="starting", pod=note["id"], gpu=note["gpu"], price=price, limit=limit, cost=0.0, seconds=0)
+                _tell(state="starting", pod=note["id"], gpu=note["gpu"], price=price, limit=limit, cost=0.0, seconds=0, step=STEPS[0])
                 if price > most:
                     failure = RemoteProblem(f"Runpod wanted ${price:.2f} an hour, more than your limit, so the pod was deleted again.")
                 else:
@@ -291,7 +292,7 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
 
 
 def _look_after(key: str, pod_key: str, note: dict, started: float, price: float, limit: float, longest: float, watch: _Watch) -> str:
-    ready, silent = False, 0
+    ready, silent, step = False, 0, STEPS[0]
     while not watch:
         seconds = time.monotonic() - started
         cost = seconds / 3600 * price
@@ -304,6 +305,8 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, price: float
         try:
             health = call_pod(note["id"], pod_key, "/health", timeout=10)
             silent = 0
+            if health.get("step") in STEPS:
+                step = health["step"]
             if not ready and health.get("ready") is True:
                 ready, note["state"] = True, "ready"
                 _write_note(note)
@@ -318,6 +321,7 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, price: float
                     return "The rented GPU ended by itself."
             if ready and silent * POLL > 60:
                 return "The rented GPU stopped answering."
-        _tell(state="ready" if ready else "starting", pod=note["id"], gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), seconds=round(seconds))
+        _tell(state="ready" if ready else "starting", pod=note["id"], gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), seconds=round(seconds),
+              **({} if ready else {"step": step}))
         watch.sleep(POLL)
     return "stopped"

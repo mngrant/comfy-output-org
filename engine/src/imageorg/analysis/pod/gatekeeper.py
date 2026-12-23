@@ -33,6 +33,7 @@ MAX_BODY = 8_000_000
 
 started = heard = asked = time.monotonic()
 ready = False
+step = "model"  # what the pod is doing until it is ready: "model" (downloading it), then "loading"
 busy = 0
 server = None  # the vLLM process
 lock = threading.Lock()
@@ -95,7 +96,7 @@ class Door(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.allowed():
             if self.path == "/health":
-                self.answer(200, json.dumps({"ready": ready, "model": MODEL}).encode())
+                self.answer(200, json.dumps({"ready": ready, "step": step, "model": MODEL}).encode())
             else:
                 self.answer(404, b"{}")
 
@@ -128,13 +129,14 @@ class Door(BaseHTTPRequestHandler):
 
 
 def weights():
-    """Where vLLM should read the model from. On a network volume the weights stay for the next pod."""
+    """Downloads the model and says where vLLM should read it from. On a network volume the weights stay for the next pod."""
+    from huggingface_hub import snapshot_download  # comes with vLLM
     if not VOLUME:
+        snapshot_download(MODEL, revision=REVISION or None)  # vLLM would do it too, but then nobody could tell how far it is
         return [MODEL] + (["--revision", REVISION] if REVISION else [])
     kept = os.path.join(VOLUME, "close-ups", MODEL.replace("/", "--"), REVISION or "main")
     mark = os.path.join(kept, ".complete")
     if not os.path.exists(mark):
-        from huggingface_hub import snapshot_download  # comes with vLLM
         snapshot_download(MODEL, revision=REVISION or None, local_dir=kept)
         with open(mark, "w") as file:
             file.write("ok")
@@ -142,7 +144,7 @@ def weights():
 
 
 def main():
-    global server, ready, asked
+    global server, ready, asked, step
     for sign in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sign, lambda *_: leave("asked to stop"))
     threading.Thread(target=watch, daemon=True).start()
@@ -154,6 +156,7 @@ def main():
     except Exception as e:  # noqa: BLE001 - whatever went wrong, a pod without a model must not stay
         print("The model could not be downloaded:", type(e).__name__, flush=True)
         leave("there is no model")
+    step = "loading"
     server = subprocess.Popen(SERVE[:2] + source + SERVE[2:] + ["--host", "127.0.0.1", "--port", str(INSIDE)], start_new_session=True)
     while not ready:
         time.sleep(1)

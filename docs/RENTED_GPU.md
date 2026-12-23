@@ -1,6 +1,6 @@
 # Checking close-ups on a rented GPU
 
-Off by default. When you turn it on, close-ups are checked on a computer you rent by the second from [Runpod](https://www.runpod.io), several at once, while this Mac looks at the whole images. **It has been tested only against a pretend Runpod so far.** Work through [the first real run](#the-first-real-run) before you rely on it.
+Off by default. When you turn it on, close-ups are checked on a computer you rent by the second from [Runpod](https://www.runpod.io), several at once, while this Mac looks at the whole images. **A first real run has started a pod and sent it close-ups. The rest has been tested only against a pretend Runpod.** Work through [the first real run](#the-first-real-run) before you rely on it.
 
 ## What is sent
 | Sent | Never sent |
@@ -36,7 +36,7 @@ Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15,
 | A40 | 48 GB | $0.59 |
 | RTX 4090 / RTX 3090 (smaller model, see below) | 24 GB | $0.89 / $0.50 |
 
-- You pay from the moment the pod starts, including the start itself. Our **estimate** is 4 to 10 minutes and $0.05 to $0.15 per start, because about 10 GB of software and 31 GB of model have to be downloaded. Close-ups are checked on this Mac until it is ready.
+- You pay from the moment the pod starts, including the start itself. Expect 4 to 10 minutes and $0.05 to $0.15 per start. The first real one took 8 minutes on an RTX 6000 Ada: 5:20 until Runpod had downloaded and unpacked the software, half a minute to download the model, and about 2 minutes to start the server, load the model and warm up. Runpod's console already shows a green light after the first part. The app shows which step it is at. Close-ups are checked on this Mac until it is ready.
 - The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac, while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.34 to $0.68. **These are our estimates**, not measurements.
 - The standard limits are $1.20 an hour, $1.00 per run and 60 minutes. The amount shown is an estimate. Disk space adds less than one cent an hour.
 - Nothing costs anything between runs, unless you add a network volume.
@@ -57,7 +57,7 @@ If the app says that a pod could not be deleted, open [console.runpod.io](https:
 | Option | Start (estimate) | Fixed cost | Drawback |
 |---|---|---|---|
 | **Download the model each time (standard)** | 4 to 10 min | none | slowest start |
-| [Network volume](https://docs.runpod.io/storage/network-volumes) of 40 GB with the model on it | 3 to 7 min | about $3.60 a month | tied to one data center, which may have no free GPU |
+| [Network volume](https://docs.runpod.io/storage/network-volumes) of 40 GB with the model on it | about half a minute less | about $3.60 a month | tied to one data center, which may have no free GPU |
 | Own image with the model inside (about 41 GB) | similar to downloading, unless the host has it already | none | has to be published and kept up to date |
 
 To use a network volume, create it in Runpod and enter its ID and data center under **Advanced**. The first run fills it. Runpod's pages disagree on the price ($0.07 or $0.09 per GB each month).
@@ -69,7 +69,7 @@ To use a network volume, create it in Runpod and enter its ID and data center un
 ## The first real run
 These can only be checked with a real pod. Keep the Runpod console open.
 1. **Test Connection** shows a GPU and a price.
-2. Run 20 images. The orange bar changes from "starting" to "being sent". Note how long that takes.
+2. Run 20 images. The orange bar counts through the three steps of starting, then says "being sent". Note how long that takes.
 3. The console shows one pod: Secure Cloud, the right GPU, the price from the question.
 4. When the run ends, the pod disappears from the console within a minute.
 5. Start again and press **Stop and Delete Pod** while it is starting. The pod disappears.

@@ -162,7 +162,7 @@ struct RentedGPUBadge: View {
 
     private func title(_ status: RentedGPU.Status) -> String {
         switch status.state {
-        case .starting: "Rented GPU (\(status.gpu)) is starting. Close-ups stay on this Mac until it is ready."
+        case .starting: "Rented GPU (\(status.gpu)) is starting. \(status.step.number): \(status.step.text)."
         case .ready: "Close-ups are being sent to a rented GPU (\(status.gpu))"
         case .ending: "Deleting the rented GPU…"
         }
@@ -184,6 +184,16 @@ struct RentedGPUPanel: View {
                     SettingsLink { Text("Settings…") }.controlSize(.small)
                 }
                 if let status = rented.status {
+                    if status.state == .starting {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(status.step.number): \(status.step.text)").foregroundStyle(.primary)
+                                Text("\(Duration.seconds(max(0, context.date.timeIntervalSince(status.since))).formatted(.time(pattern: .minuteSecond))) so far. Starting usually takes 4 to 10 minutes. Until then, close-ups are checked on this Mac.")
+                                    .monospacedDigit()
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     Text("\(status.gpu) on Runpod, \(RentedGPU.money(status.price)) an hour")
                     if let pod = status.pod {
                         HStack(spacing: 6) {

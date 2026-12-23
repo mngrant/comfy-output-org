@@ -24,6 +24,7 @@ struct RentedGPUTests {
         finish() { trap '' TERM; [ -f "$D/crash-ending" ] && exit 3; echo "$1" > "$D/ended.txt"; rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"stopped","cost":0.21}'; exit 0; }
         trap 'finish term' TERM
         touch "$D/rented-pod.json"
+        while [ -f "$D/step" ]; do echo '{"event":"remote","state":"starting","pod":"abc123","gpu":"L40","price":0.82,"limit":1.0,"seconds":200,"step":"'"$(cat "$D/step")"'"}'; sleep 0.05; done
         echo '{"event":"remote","state":"ready","pod":"abc123","gpu":"L40","price":0.82,"limit":1.0,"cost":0.01,"seconds":60}'
         [ -f "$D/crash" ] && exit 3
         [ -f "$D/limit" ] && { echo '{"event":"result","ended":"The spending limit was reached.","cost":1}'; rm -f "$D/rented-pod.json"; echo limit > "$D/ended.txt"; exit 0; }
@@ -82,6 +83,28 @@ struct RentedGPUTests {
         #expect(!library.text("calls.txt").contains("remote"))
         let reason = try #require(model.rented.explanation)
         #expect(reason.contains(why == "few" ? "only rented for 2 or more" : why == "quick" ? "Quick" : "no Runpod key"))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func followsEveryStepOfTheStart() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        try touch(library, "hold")
+        let step = library.folder.appending(path: "step")
+        try Data("software".utf8).write(to: step, options: .atomic)
+        model.analyze([1, 2])
+        try await until("asking") { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until("step 1") { model.rented.status?.pod != nil && model.rented.status?.step == .software }
+        for next in [RentedGPU.Status.Step.model, .loading] {
+            try Data(next.rawValue.utf8).write(to: step, options: .atomic)
+            try await until(next.rawValue) { model.rented.status?.step == next }
+            #expect(model.rented.status?.state == .starting)
+        }
+        #expect(model.rented.status?.step.number == "Step 3 of 3")
+        try FileManager.default.removeItem(at: step)
+        try await until("ready") { model.rented.status?.state == .ready }
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until("deleted") { model.rented.status == nil }
     }
 
     @Test(.timeLimit(.minutes(1))) func asksThenRentsAndDeletesAtTheEnd() async throws {

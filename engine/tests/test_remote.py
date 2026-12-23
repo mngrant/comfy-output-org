@@ -41,6 +41,7 @@ class FakeRunpod:
         self.pods, self.log, self.asked, self.keys = {}, [], [], {}
         self.answers = {"hand": HAND, "mouth": MOUTH, "face": FACE}
         self.ready = self.create_answers = True
+        self.step = None
         self.create_fails = []  # statuses for the next tries; "lost" makes the pod but drops the reply
         self.delete_fails, self.chat, self.pause, self.cost = [], None, 0, None
         self.fails = lambda text: False  # by the question asked
@@ -102,7 +103,7 @@ class FakeRunpod:
                 if self.headers["Authorization"] != f"Bearer {POD_KEY}":
                     return self.send(401, {})
                 if path == "health":
-                    return self.send(200, {"ready": fake.ready, "model": "m"})
+                    return self.send(200, {"ready": fake.ready, "step": fake.step, "model": "m"}) if fake.step != "silent" else self.send(502, {})
                 with lock:
                     fake.asked.append((raw, body))
                     fake.together += 1
@@ -659,6 +660,25 @@ def test_what_is_rented(runpod, events):
     assert any(e["state"] == "ready" for e in heard) and API_KEY not in str(heard) and POD_KEY not in str(heard)
 
 
+def test_says_which_step_of_starting_it_is_at(runpod, events, monkeypatch):
+    monkeypatch.setattr(rental, "POLL", 0.02)
+    runpod.ready, runpod.step = False, "silent"
+
+    def progress():
+        for step in ("model", "silent", "nonsense", "loading"):
+            time.sleep(0.25)
+            runpod.step = step
+        time.sleep(0.25)
+        runpod.ready = True
+
+    threading.Thread(target=progress, daemon=True).start()
+    rent(stop_after=2)
+    heard = [(e["state"], e.get("step")) for e in events()]
+    changes = [e for i, e in enumerate(heard) if not i or heard[i - 1] != e]
+    # A pod that is silent for a moment, or says something unknown, stays at the step it had reached.
+    assert changes == [("starting", "software"), ("starting", "model"), ("starting", "loading"), ("ready", None), ("ending", None), ("ended", None)]
+
+
 def test_the_pods_own_clock_respects_the_spending_limit(runpod):
     rent({**SETTINGS, "remote_spend_limit": "0.41"}, stop_after=0.2)
     body = runpod.calls("POST", "/api/pods")[0][3]
@@ -896,6 +916,15 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])
 """
 
 
+HUB = """
+import json, os, time
+def snapshot_download(model, **options):
+    open(os.environ["HUB_LOG"], "a").write(json.dumps([model, options]) + "\\n")
+    while os.path.exists(os.environ["HUB_LOG"] + ".hold"): time.sleep(0.05)
+    if os.environ.get("HUB_FAILS"): raise OSError("no such model")
+"""
+
+
 def free_port():
     with socket.create_server(("127.0.0.1", 0)) as s:
         return s.getsockname()[1]
@@ -906,12 +935,13 @@ def inside(tmp_path, monkeypatch):
     """Starts the pod's program the way the template does, with a pretend vLLM."""
     running = []
     (tmp_path / "vllm.py").write_text(VLLM)
+    (tmp_path / "huggingface_hub.py").write_text(HUB)
 
     def start(**env):
         port, plan = free_port(), rental.template()["request"]
         serve = [sys.executable, str(tmp_path / "vllm.py"), "--flag"]
         p = subprocess.Popen([sys.executable, *plan["entrypoint"][1:], *plan["cmd"]], stdout=subprocess.PIPE, text=True, env={
-            "PATH": os.environ["PATH"], "CLOSE_UPS_PROGRAM": base64.b64encode(PROGRAM.read_bytes()).decode(), "CLOSE_UPS_KEY": POD_KEY,
+            "PATH": os.environ["PATH"], "PYTHONPATH": str(tmp_path), "HUB_LOG": str(tmp_path / "downloads.txt"), "CLOSE_UPS_PROGRAM": base64.b64encode(PROGRAM.read_bytes()).decode(), "CLOSE_UPS_KEY": POD_KEY,
             "RUNPOD_API_KEY": "the pod's own credential", "CLOSE_UPS_SERVE": json.dumps(serve), "CLOSE_UPS_MODEL": "some/model",
             "CLOSE_UPS_REVISION": "abc", "CLOSE_UPS_PORT": str(port), "CLOSE_UPS_INSIDE_PORT": str(free_port()), **{k: str(v) for k, v in env.items()}})
         running.append(p)
@@ -964,6 +994,36 @@ def test_pod_ends_itself(inside, env, talks, why):
                 pass
         time.sleep(0.1)
     assert p.poll() == 0 and why in p.stdout.read()
+
+
+def test_pod_downloads_the_model_first_and_says_so(inside, tmp_path):
+    hold = tmp_path / "downloads.txt.hold"
+    hold.touch()
+    seen, done = [], threading.Event()
+
+    def listen():
+        while not done.is_set():
+            try:
+                health = remote.call_pod("abc12345", POD_KEY, "/health", timeout=2)
+                seen.append((health["step"], health["ready"]))
+                if len(seen) == 3:
+                    hold.unlink()
+            except (remote.RemoteProblem, AssertionError):
+                pass
+            time.sleep(0.02)
+
+    listener = threading.Thread(target=listen, daemon=True)
+    listener.start()
+    inside()
+    done.set()
+    listener.join(5)
+    assert seen[:3] == [("model", False)] * 3 and ("loading", False) in seen
+    assert json.loads((tmp_path / "downloads.txt").read_text()) == ["some/model", {"revision": "abc"}]
+
+
+def test_pod_ends_when_the_model_cannot_be_downloaded(inside):
+    p, _ = inside(HUB_FAILS=1)
+    assert p.wait(15) == 0 and "there is no model" in p.stdout.read()
 
 
 def test_pod_ends_when_the_model_server_dies(inside):

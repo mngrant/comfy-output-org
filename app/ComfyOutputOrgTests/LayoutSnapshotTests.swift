@@ -184,7 +184,13 @@ struct LayoutSnapshotTests {
         await renter.start()
         renter.analyze([1, 2])
         while renter.rented.question == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let step = renting.folder.appending(path: "step")
+        try Data("model".utf8).write(to: step)
         renter.rented.answer(try #require(renter.rented.question), useGPU: true)
+        while renter.rented.status?.step != .model || renter.live?.current == nil { try await Task.sleep(for: .milliseconds(20)) }
+        renter.openLive()
+        try await draw(RootView().environment(renter), "rented-gpu-starting", dark: false)
+        try FileManager.default.removeItem(at: step)
         while renter.rented.status?.state != .ready || renter.job == nil { try await Task.sleep(for: .milliseconds(20)) }
         try await draw(RootView().environment(renter), "rented-gpu-badge", dark: false)
         while renter.rented.tally.sentCount != 2 { try await Task.sleep(for: .milliseconds(20)) }
