@@ -26,6 +26,7 @@ enum VaultProblem: Error, Equatable, Sendable {
     case openElsewhere(String)
     case anotherApp
     case notALibrary
+    case notEncrypted
     case damaged
     case failed(String)
 }
@@ -112,8 +113,8 @@ final class LibraryVault {
         guard let container = chosen ?? record.map({ URL(fileURLWithPath: $0.container) }) else { return }
         guard takeLock() else { throw .anotherApp }
         if images.isOpen(mountPoint) {
-            // Left open by a crash. Use it only if it is the right one.
-            if chosen == nil, let id = insideID(mountPoint), id == record?.id {
+            // Left open by a crash. Use it only if it is the right one. Otherwise it is closed and opened again.
+            if chosen == nil, let id = insideID(mountPoint), id == record?.id, await images.isEncrypted(container), await images.isOpen(mountPoint, from: container) {
                 password = typed ?? (try? passwords.password(for: id)) ?? nil
                 isOpen = true
                 return
@@ -131,6 +132,8 @@ final class LibraryVault {
             try await images.attach(container, at: mountPoint, password: secret)
         } catch DiskImageFailure.wrongPassword {
             throw .wrongPassword
+        } catch DiskImageFailure.notEncrypted {
+            throw .notEncrypted
         } catch DiskImageFailure.openElsewhere(let place) {
             throw .openElsewhere(place)
         } catch DiskImageFailure.failed(let reason) {
@@ -170,10 +173,11 @@ final class LibraryVault {
         return closed
     }
 
-    /// False once the drive was pulled out or something else closed the volume.
-    var isStillThere: Bool {
+    /// False once the drive was pulled out or something else closed the volume. Looks in the background, because a sleeping drive takes a while to answer.
+    func isStillThere() async -> Bool {
         guard let record else { return true }
-        return images.isOpen(mountPoint) && FileManager.default.fileExists(atPath: record.container)
+        let images = images, mountPoint = mountPoint
+        return await Task.detached { images.isOpen(mountPoint) && FileManager.default.fileExists(atPath: record.container) }.value
     }
 
     private func insideID(_ place: URL) -> String? {
@@ -209,8 +213,6 @@ final class LibraryVault {
         /// The new disk image, before and after it gets its final name.
         var container: String?
         var final: String?
-        /// Made by macOS for each image. Only an image with this mark is ever removed.
-        var mark: String?
         /// The folder of a new plain copy, and whether it was being put in place.
         var incoming: String?
         var isPlacing: Bool?
@@ -236,16 +238,16 @@ final class LibraryVault {
         var final = folder.appending(path: "\(Self.fileName).sparsebundle"), n = 1
         while files.fileExists(atPath: final.path) { n += 1; final = folder.appending(path: "\(Self.fileName) \(n).sparsebundle") }
         let container = folder.appending(path: "\(Self.fileName) \(id.prefix(8)) (incomplete).sparsebundle")
-        var setup = Setup(id: id, container: container.path, final: final.path)
-        try Self.write(setup, to: setupFile)
+        try Self.write(Setup(id: id, container: container.path, final: final.path), to: setupFile)
         do {
             try await images.create(container, name: Self.fileName, password: password)
-            setup.mark = Self.mark(container)
-            try Self.write(setup, to: setupFile)
+            try Data().write(to: Self.mark(id, in: container))
             try await reached(.created)
             try await images.attach(container, at: setupMountPoint, password: password)
         } catch DiskImageFailure.failed(let reason) {
             throw SetupFailure(text: "The encrypted library couldn’t be created: \(reason)")
+        } catch DiskImageFailure.notEncrypted {
+            throw SetupFailure(text: "macOS couldn’t confirm that the new library is encrypted, so it won’t be used. The library is unchanged.")
         } catch is DiskImageFailure {
             throw SetupFailure(text: "The encrypted library couldn’t be opened after it was created.")
         }
@@ -282,7 +284,7 @@ final class LibraryVault {
             guard await close() else { throw SetupFailure(text: "The library is in use by another program. Try again.") }
         }
         try await reached(.closedOld)
-        guard rename(draft.container.path, draft.final.path) == 0 else { throw SetupFailure(text: "The new library couldn’t be given its name.") }
+        guard !FileManager.default.fileExists(atPath: draft.final.path), rename(draft.container.path, draft.final.path) == 0 else { throw SetupFailure(text: "The new library couldn’t be given its name.") }
         try await reached(.renamed)
         do {
             try await images.attach(draft.final, at: mountPoint, password: draft.password)
@@ -294,6 +296,7 @@ final class LibraryVault {
         try save(VaultRecord(id: draft.id, container: draft.final.path, leftovers: (record?.leftovers ?? []) + [leftover]))
         password = draft.password
         isOpen = true
+        try? FileManager.default.removeItem(at: Self.mark(draft.id, in: draft.final))
         try? FileManager.default.removeItem(at: setupFile)
     }
 
@@ -303,10 +306,8 @@ final class LibraryVault {
         if isEncrypted, !isOpen { try await open() }
     }
 
-    private static func mark(_ container: URL) -> String? {
-        guard let data = try? Data(contentsOf: container.appending(path: "Info.plist")) else { return nil }
-        return (try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])?["uuid"] as? String
-    }
+    /// A file in the image's bundle until it is in use. Only an image with this file is ever removed.
+    private static func mark(_ id: String, in container: URL) -> URL { container.appending(path: "comfy-setup-\(id)") }
 
     /// Clears away what an interrupted setup left. Only ever removes files that setup made itself.
     func clearInterruptedSetup() async {
@@ -315,8 +316,8 @@ final class LibraryVault {
         if images.isOpen(setupMountPoint) { _ = await close(setupMountPoint) }
         if setup.id != record?.id, setup.incoming == nil {
             if images.isOpen(mountPoint), insideID(mountPoint) == setup.id { await close() }  // stopped just before the switch
-            for path in [setup.container, setup.final].compactMap({ $0 }) where setup.mark != nil && Self.mark(URL(fileURLWithPath: path)) == setup.mark {
-                try? files.removeItem(atPath: path)
+            for url in [setup.container, setup.final].compactMap({ $0 }).map({ URL(fileURLWithPath: $0) }) where files.fileExists(atPath: Self.mark(setup.id, in: url).path) {
+                try? files.removeItem(at: url)
             }
             try? passwords.remove(for: setup.id)
         }

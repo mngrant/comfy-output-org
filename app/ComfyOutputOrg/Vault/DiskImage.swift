@@ -2,6 +2,8 @@ import Foundation
 
 enum DiskImageFailure: Error, Equatable {
     case wrongPassword
+    /// macOS didn't confirm that the image is encrypted. A plain image opens with any password, so opening proves nothing.
+    case notEncrypted
     /// Already open somewhere else, for example after a double-click in Finder.
     case openElsewhere(String)
     case failed(String)
@@ -13,6 +15,10 @@ protocol DiskImaging: Sendable {
     func attach(_ container: URL, at mountPoint: URL, password: String) async throws
     func detach(_ mountPoint: URL, force: Bool) async throws
     func isOpen(_ mountPoint: URL) -> Bool
+    /// True only when macOS says so. No answer counts as no.
+    func isEncrypted(_ container: URL) async -> Bool
+    /// True only when what is open at `mountPoint` comes from this image.
+    func isOpen(_ mountPoint: URL, from container: URL) async -> Bool
 }
 
 /// Uses the tools that come with macOS. `diskutil image` replaces `hdiutil`, which is deprecated, but macOS 15 needs
@@ -23,24 +29,60 @@ protocol DiskImaging: Sendable {
 struct DiskImageTool: DiskImaging {
     var prefersOlderTool: Bool = { if #available(macOS 26, *) { false } else { true } }()
 
+    /// Runs a tool with something on its standard input. Tests replace it with tools that give wrong answers.
+    var tool: @Sendable (_ path: String, _ arguments: [String], _ input: String) async -> Output = { await run($0, $1, input: $2) }
+
     /// The most the library can grow to. An empty image takes a few megabytes.
     private static let size = "500g"
 
     func create(_ container: URL, name: String, password: String) async throws {
-        var last = Output(status: 1, text: "", errors: "")
+        // Whatever is removed below was made below.
+        guard !FileManager.default.fileExists(atPath: container.path) else { throw DiskImageFailure.failed("A file with that name is already there.") }
+        var last = Output(status: 1, text: "", errors: ""), wasMade = false
         for older in [prefersOlderTool, !prefersOlderTool] {
             last = older
-                ? await Self.run("/usr/bin/hdiutil", ["create", "-quiet", "-stdinpass", "-encryption", "AES-256", "-type", "SPARSEBUNDLE", "-fs", "APFS",
-                                                      "-size", Self.size, "-volname", name, "-nospotlight", container.path], input: password)
-                : await Self.run("/usr/sbin/diskutil", ["image", "create", "--stdinpassphrase", "blank", "--encrypt", "--format", "UDSB", "--size", Self.size,
-                                                        "--volumeName", name, container.path], input: password)
-            if last.status == 0, FileManager.default.fileExists(atPath: container.appending(path: "Info.plist").path) { return }
-            try? FileManager.default.removeItem(at: container)  // half-made, and only just started here
+                ? await tool("/usr/bin/hdiutil", ["create", "-quiet", "-stdinpass", "-encryption", "AES-256", "-type", "SPARSEBUNDLE", "-fs", "APFS",
+                                                      "-size", Self.size, "-volname", name, "-nospotlight", container.path], password)
+                : await tool("/usr/sbin/diskutil", ["image", "create", "--stdinpassphrase", "blank", "--encrypt", "--format", "UDSB", "--size", Self.size,
+                                                        "--volumeName", name, container.path], password)
+            wasMade = last.status == 0 && FileManager.default.fileExists(atPath: container.appending(path: "Info.plist").path)
+            if wasMade, await refusesWrongPassword(container) { return }
+            try? FileManager.default.removeItem(at: container)
         }
-        throw DiskImageFailure.failed(last.message)
+        throw wasMade ? DiskImageFailure.notEncrypted : .failed(last.message)
+    }
+
+    /// The proof that a new image is protected: macOS calls it encrypted, and another password is turned down for being wrong.
+    private func refusesWrongPassword(_ container: URL) async -> Bool {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "imageorg-check-\(UUID().uuidString)"), place = folder.appending(path: "Volume")
+        defer { rmdir(folder.path) }
+        do {
+            try await attach(container, at: place, password: RecoveryPassword.make())
+            try? await detach(place, force: true)
+            return false
+        } catch {
+            return error as? DiskImageFailure == .wrongPassword
+        }
+    }
+
+    func isEncrypted(_ container: URL) async -> Bool {
+        let answer = await tool("/usr/bin/hdiutil", ["isencrypted", "-plist", container.path], "")
+        return answer.status == 0 && answer.list?["encrypted"] as? Bool == true
+    }
+
+    func isOpen(_ mountPoint: URL, from container: URL) async -> Bool {
+        guard isOpen(mountPoint) else { return false }
+        func real(_ path: String) -> String? { realpath(path, nil).map { defer { free($0) }; return String(cString: $0) } }
+        let answer = await tool("/usr/bin/hdiutil", ["info", "-plist"], "")
+        guard answer.status == 0, let place = real(mountPoint.path), let file = real(container.path) else { return false }
+        return (answer.list?["images"] as? [[String: Any]] ?? []).contains { image in
+            (image["image-path"] as? String).flatMap(real) == file
+                && (image["system-entities"] as? [[String: Any]] ?? []).contains { ($0["mount-point"] as? String).flatMap(real) == place }
+        }
     }
 
     func attach(_ container: URL, at mountPoint: URL, password: String) async throws {
+        guard await isEncrypted(container) else { throw DiskImageFailure.notEncrypted }
         let files = FileManager.default
         try files.createDirectory(at: mountPoint.deletingLastPathComponent(), withIntermediateDirectories: true)
         // On the opened volume every user of this Mac counts as the owner, so the folder above it keeps others out.
@@ -49,10 +91,10 @@ struct DiskImageTool: DiskImaging {
         for older in [prefersOlderTool, !prefersOlderTool, prefersOlderTool] {
             try? files.createDirectory(at: mountPoint, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             last = older
-                ? await Self.run("/usr/bin/hdiutil", ["attach", "-stdinpass", "-nobrowse", "-noautoopen", "-plist", "-mountpoint", mountPoint.path, container.path],
-                                 input: password)
-                : await Self.run("/usr/sbin/diskutil", ["image", "attach", "--stdinpassphrase", "--plist", "--nobrowse", "--mountPoint", mountPoint.path, container.path],
-                                 input: password)
+                ? await tool("/usr/bin/hdiutil", ["attach", "-stdinpass", "-nobrowse", "-noautoopen", "-plist", "-mountpoint", mountPoint.path, container.path],
+                                 password)
+                : await tool("/usr/sbin/diskutil", ["image", "attach", "--stdinpassphrase", "--plist", "--nobrowse", "--mountPoint", mountPoint.path, container.path],
+                                 password)
             if isOpen(mountPoint) { return }
             rmdir(mountPoint.path)
             if last.isWrongPassword { throw DiskImageFailure.wrongPassword }
@@ -68,12 +110,12 @@ struct DiskImageTool: DiskImaging {
         var last = Output(status: 1, text: "", errors: "")
         for older in [prefersOlderTool, !prefersOlderTool] {
             if older {
-                last = await Self.run("/usr/bin/hdiutil", ["detach"] + (force ? ["-force"] : []) + [mountPoint.path])
+                last = await tool("/usr/bin/hdiutil", ["detach"] + (force ? ["-force"] : []) + [mountPoint.path], "")
             } else if force {
-                last = await Self.run("/usr/sbin/diskutil", ["unmount", "force", mountPoint.path])
-                if let device { _ = await Self.run("/usr/sbin/diskutil", ["eject", device]) }
+                last = await tool("/usr/sbin/diskutil", ["unmount", "force", mountPoint.path], "")
+                if let device { _ = await tool("/usr/sbin/diskutil", ["eject", device], "") }
             } else {
-                last = await Self.run("/usr/sbin/diskutil", ["eject", mountPoint.path])
+                last = await tool("/usr/sbin/diskutil", ["eject", mountPoint.path], "")
             }
             if !isOpen(mountPoint) { rmdir(mountPoint.path); return }  // only ever removes an empty folder
             if !force { break }
@@ -96,19 +138,21 @@ struct DiskImageTool: DiskImaging {
 
     // MARK: Running the tools
 
-    private struct Output: Sendable {
+    struct Output: Sendable {
         var status: Int32
         var text: String
         var errors: String
 
         var isWrongPassword: Bool { errors.contains("Incorrect passphrase") || errors.contains("Authentication error") }
 
+        var list: [String: Any]? {
+            guard let start = text.range(of: "<?xml") else { return nil }
+            return try? PropertyListSerialization.propertyList(from: Data(text[start.lowerBound...].utf8), format: nil) as? [String: Any]
+        }
+
         /// macOS answers with the existing place when the image is open already.
         var mountedAt: String? {
-            guard let start = text.range(of: "<?xml"),
-                  let list = try? PropertyListSerialization.propertyList(from: Data(text[start.lowerBound...].utf8), format: nil) as? [String: Any]
-            else { return nil }
-            return (list["system-entities"] as? [[String: Any]])?.compactMap { $0["mount-point"] as? String }.first
+            (list?["system-entities"] as? [[String: Any]])?.compactMap { $0["mount-point"] as? String }.first
         }
 
         var message: String {
@@ -116,7 +160,7 @@ struct DiskImageTool: DiskImaging {
         }
     }
 
-    private static func run(_ tool: String, _ arguments: [String], input: String = "", patience: Double = 120) async -> Output {
+    static func run(_ tool: String, _ arguments: [String], input: String, patience: Double = 120) async -> Output {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process(), inlet = Pipe(), outlet = Pipe(), errors = Pipe()

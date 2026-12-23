@@ -86,12 +86,42 @@ enum RecoveryPassword {
         let all = Array(characters)
         return stride(from: 0, to: all.count, by: 5).map { String(all[$0..<min($0 + 5, all.count)]) }.joined(separator: "-")
     }
+}
 
-    /// Marked as secret, so clipboard managers that follow the convention don't keep it.
-    @MainActor static func copy(_ password: String) {
-        let board = NSPasteboard.general
-        board.clearContents()
-        board.setString(password, forType: .string)
+/// Copies the recovery password without leaving it around: it stays on this Mac, and is cleared after a minute and at quit.
+@MainActor @Observable
+final class SecretClipboard {
+    /// True until it is cleared.
+    private(set) var isHolding = false
+    @ObservationIgnored private let board: NSPasteboard
+    @ObservationIgnored private let keeps: Duration
+    @ObservationIgnored private var change: Int?
+    @ObservationIgnored private var timer: Task<Void, Never>?
+
+    init(board: NSPasteboard = .general, keeps: Duration = .seconds(60)) {
+        self.board = board
+        self.keeps = keeps
+    }
+
+    func copy(_ secret: String) {
+        timer?.cancel()
+        board.prepareForNewContents(with: .currentHostOnly)  // or Universal Clipboard offers it to the user's other devices
+        board.setString(secret, forType: .string)
+        // Clipboard managers that follow this convention don't keep it.
         board.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        change = board.changeCount
+        isHolding = true
+        timer = Task { [weak self, keeps] in
+            try? await Task.sleep(for: keeps)
+            if !Task.isCancelled { self?.clear() }
+        }
+    }
+
+    /// Does nothing when something else was copied since.
+    func clear() {
+        timer?.cancel()
+        if let change, board.changeCount == change { board.clearContents() }
+        change = nil
+        isHolding = false
     }
 }

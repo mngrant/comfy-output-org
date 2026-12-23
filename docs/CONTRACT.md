@@ -15,7 +15,19 @@ Review, grade, group, organize, and purge ComfyUI outputs on one Mac. All AI is 
 
 Database: `~/Library/Application Support/ImageOrg/library.sqlite` (WAL, busy timeout 5000 ms, foreign keys ON). Override: `--db` or env `IMAGEORG_DB`.
 Support folder override: env `IMAGEORG_HOME` (holds `library.sqlite`, `models/`, `sources/`, `config.json`).
+Encrypted library: see below. Then `library.sqlite` and `sources/` are inside the encrypted volume, and everything else stays in the support folder.
 Schema: `engine/src/imageorg/schema.sql`. `PRAGMA user_version = 1`.
+
+## Encrypted library
+Optional. The container is an AES-256 sparse bundle (APFS inside), made and opened by the app with `diskutil image` or `hdiutil`. The engine never sees the password.
+
+- `library.json` in the support folder means the library is encrypted: `{"version":1,"id":"…","container":"/…/Comfy Output Org Library.sparsebundle","leftovers":[…]}`. Only the app writes it. Replacing or removing it is the moment of the switch. `id` is also in `library-id` inside the volume and names the Keychain item.
+- The volume always opens at `<support folder>/Unlocked/Library` (`Unlocked` is 0700; the volume is hidden from Finder), because `image_sources.resolved_path` holds full paths. The engine works there whenever it is open. If it is closed, commands fail with a message to open the app, and nothing is created. A damaged `library.json` is an error, never a plain library.
+- The password goes to the tools through stdin only, and is kept in the Keychain on this device only.
+- A container is used only when `hdiutil isencrypted -plist` says `encrypted` is true; any other answer, or none, refuses it. macOS opens a plain image with any password, so opening one proves nothing. A new container must also turn down a wrong password before anything is copied into it.
+- Switching: checkpoint, hold a write lock on the old library, `copy-library` into a new image at `Unlocked/Setup`, close, reopen with the password read back from the Keychain, `check-library`, rename, open in place, write `library.json`. `library-setup.json` lists what an unfinished setup made; the next launch removes only that. A new image has a `comfy-setup-<id>` file in its bundle until it is in use, and only an image with that file is ever deleted.
+- `library.lock` is held (flock) while the app is open.
+- The app's id lists and plans (`work/`) and its record of borrowed iCloud files (`borrowed.json`) are inside the volume too.
 
 ## CLI
 `engine/.venv/bin/imageorg [--db PATH] COMMAND`. Stdout is JSON Lines only. Logs go to stderr. Exit 0 on success, 1 on failure.
@@ -45,6 +57,9 @@ Every line has `event`:
 | `trash --ids-file F` | `batch_id, trashed, failed` |
 | `undo [--batch ID]` (default: latest not undone) | `batch_id, restored, failed` |
 | `sidecars [--all \| --ids-file F]` | `written` |
+| `trash-sidecars [--count]` | `found, trashed, kept`. Moves a sidecar to the Trash only when the library holds the same content. Each kept file is a `warning`. `--count` only counts, by name |
+| `copy-library --to DIR --opens-at DIR` | `images, reviews, source_photos, rows`. SQLite backup plus source photo copies, then the same check as below. `--opens-at` is where DIR's contents will be used, for the stored paths |
+| `check-library --to DIR --opens-at DIR` | same fields. Compares the copy with the library: integrity, schema, rows and contents of every table, SHA-256 of every source photo |
 | `remove-folder PATH [--source]` | `removed, images`. Forgets a library folder (or a source photo folder). Never touches files |
 | `regrade` | `regraded, pass_at, fail_below`. Applies current pass marks to finished analyses without viewing images again; run after changing thresholds |
 | `calibrate` | `reviewed, agreement, suggested_fail_below, suggested_pass_at, note` |
@@ -55,14 +70,14 @@ PLAN.json: `{"version":1,"template":"…","dest":"/…","moves":[{"image_id":1,"
 Template tokens: `{subject} {model} {family} {date} {month} {source} {prompt} {lora} {grade} {verdict} {decision} {workflow}`, nested with `/`, e.g. `{subject}/{model}/{date}`. Missing values become `Unknown …`. Unsafe filename characters are replaced. Name collisions get ` (2)`; nothing is ever overwritten.
 
 ## Sidecar
-`IMAGE.png.imageorg.json` beside the image. Setting `sidecar_location` = `beside` (default) | `hidden` (`.imageorg/` in the same folder) | `off`. Written after analyze/apply/sidecars; travels with the image on move and trash.
+`IMAGE.png.imageorg.json` beside the image. Setting `sidecar_location` = `off` (written into every new library) | `beside` (what an older library without this setting means) | `hidden` (`.imageorg/` in the same folder). Written after analyze/apply/sidecars; travels with the image on move and trash.
 Fields: `schema:1, image{filename,sha256,width,height}, generation{model,family,loras[],seed,steps,cfg,sampler,scheduler,positive_prompt,negative_prompt}, sources[{filename,role,match_status}], grouping{subject,source,prompt_group,prompt_label,workflow_sig}, analysis{…analyses columns except raw_json…,issues[]}, review{decision,rating,notes}`.
 
 ## Settings (`settings` table; engine applies defaults)
-`vision_model` (default `qwen3.8:27b-mxfp8`), `pass_at` 80, `fail_below` 55, `likeness_pass_cosine` 0.50, `likeness_fail_cosine` 0.32, `sidecar_location` beside, `keep_source_copies` 1. The app may write this table too.
+`vision_model` (default `qwen3.8:27b-mxfp8`), `pass_at` 80, `fail_below` 55, `likeness_pass_cosine` 0.50, `likeness_fail_cosine` 0.32, `sidecar_location` beside (new libraries start with `off`), `keep_source_copies` 1. The app may write this table too. With an encrypted library it also keeps `app_organize_template` and `app_organize_destination` here.
 
 ## Python boundary
 `imageorg.analysis.analyze_image(conn, image_row: sqlite3.Row, settings: dict, quick: bool, tell=None) -> dict` (`tell(kind=…, **fields)` gets the `live` events) returns
 `{"analysis": {analyses columns except image_id}, "issues": [{issues columns except id,image_id}]}` and does not write to the DB.
 `imageorg.analysis.doctor_checks(settings) -> list[dict]`, `imageorg.analysis.setup_models(emit) -> Path`, `imageorg.analysis.list_vision_models() -> list[dict]`, `imageorg.analysis.preflight(settings) -> None` (raises `EngineError` with a plain message).
-`imageorg.common`: `EngineError`, `home() -> Path`, `emit(event, **fields)`, `DEFAULTS`.
+`imageorg.common`: `EngineError`, `home() -> Path`, `library() -> Path` (where `library.sqlite` and `sources/` are; raises when locked), `emit(event, **fields)`, `DEFAULTS`.

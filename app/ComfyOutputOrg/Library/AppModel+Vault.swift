@@ -119,7 +119,7 @@ extension AppModel {
     }
 
     func checkLibraryIsThere() async {
-        guard phase == .ready, vault.isEncrypted, !vault.isStillThere else { return }
+        guard phase == .ready, vault.isEncrypted, await !vault.isStillThere(), phase == .ready else { return }
         libraryWatch?.cancel()
         let problem = vault.drive.map(VaultProblem.driveMissing) ?? .failed("The library was closed by another program or its drive stopped responding.")
         phase = .locked(problem)
@@ -137,7 +137,10 @@ extension AppModel {
         librarySummary = nil
         if job != nil, move.stopsJob { stopJob() }
         while job != nil { try? await Task.sleep(for: .milliseconds(100)) }
-        guard phase == .ready, !location.isFixed else { return }
+        guard phase == .ready, !location.isFixed else {
+            librarySummary = LibrarySummary(title: "The library wasn’t changed", lines: ["It isn’t open right now. The main window shows why."], isProblem: true)
+            return
+        }
         let title = switch move.kind {
         case .encrypt: "Encrypting the library"
         case .relocate: "Moving the library"
@@ -160,6 +163,7 @@ extension AppModel {
             job = nil
             librarySummary = LibrarySummary(title: wasStopped ? "Stopped" : "The library wasn’t changed",
                                             lines: [wasStopped ? "Your library is as it was." : (error as? LibraryVault.SetupFailure)?.text ?? Self.plain(error)], isProblem: true)
+            if move.kind == .encrypt { librarySummary?.lines.append("The recovery password you just saved isn’t in use. You get a new one next time.") }
             return announce()
         }
 
@@ -169,6 +173,9 @@ extension AppModel {
         await start()
         guard phase == .ready else {
             job = nil
+            summary.lines.append("It couldn’t be opened again just now. The main window shows why. Nothing was moved to the Trash.")
+            summary.isProblem = true
+            librarySummary = summary
             return
         }
         organizeChoice = choice

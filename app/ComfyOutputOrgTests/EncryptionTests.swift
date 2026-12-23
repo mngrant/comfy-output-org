@@ -34,9 +34,9 @@ final class Scene {
     func connectDrive() async throws { try await tool.attach(driveImage, at: drive, password: "DRIVE") }
     func pullDrive() async throws { try await tool.detach(drive, force: true) }
 
-    func model() -> AppModel {
-        let model = AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": home.path]), defaults: defaults, passwords: passwords)
-        model.backgroundDelay = .milliseconds(20)
+    func model(images: any DiskImaging = DiskImageTool()) -> AppModel {
+        let model = AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": home.path]), defaults: defaults, images: images, passwords: passwords)
+        model.backgroundDelay = .seconds(600)  // so nothing rewrites a sidecar in the middle of a test
         model.vault.closePause = .milliseconds(100)
         model.vault.moveToTrash = { [bin] in try FileManager.default.moveItem(at: $0, to: bin.appending(path: $0.lastPathComponent)) }
         models.append(model)
@@ -315,6 +315,22 @@ struct EncryptionTests {
             await second.start()
             await model.moveLibrary(move)
             try expectRefused("Another copy")
+        }
+    }
+
+    @Test(.timeLimit(.minutes(4)), arguments: [DiskImageToolTests.Lie.bothMakePlain, .plainCalledEncrypted, .unknownAnswer])
+    func nothingMovesIntoAnImageThatIsNotProvenEncrypted(_ lie: DiskImageToolTests.Lie) async throws {
+        try await scene { s in
+            let model = s.model(images: DiskImageToolTests.lying(lie))
+            try await s.fill(model)
+            var steps: [LibraryVault.Step] = []
+            model.vault.reached = { steps.append($0) }
+            await model.moveLibrary(LibraryMove(kind: .encrypt, folder: s.drive, password: s.password, trashesOld: true, trashesSidecars: true))
+            try s.expectComplete(model, encrypted: false)
+            #expect(steps.isEmpty)  // not even "created"
+            #expect(model.librarySummary?.lines.contains { $0.contains("couldn’t confirm") } == true, "\(String(describing: model.librarySummary))")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: s.drive.path).filter { $0.hasSuffix(".sparsebundle") } == [])
+            #expect(!s.exists(s.home.appending(path: "library.json").path) && s.passwords.items.withLock { $0.isEmpty })
         }
     }
 

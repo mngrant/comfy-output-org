@@ -156,6 +156,7 @@ final class AppModel {
     /// Changes when the library is encrypted, moved or opened.
     var location: LibraryLocation
     let vault: LibraryVault
+    @ObservationIgnored var clipboard = SecretClipboard()
     /// What the last move of the library did.
     var librarySummary: LibrarySummary?
     @ObservationIgnored var libraryWatch: Task<Void, Never>?
@@ -558,6 +559,7 @@ final class AppModel {
             if isAnalysis { live = LiveAnalysis() }
         }
         jobReachedAnImage = false
+        let showsParts = phase == .moving || arguments.first == "trash-sidecars"
         defer {
             if !isPart {
                 job = nil
@@ -582,11 +584,11 @@ final class AppModel {
             for try await event in events {
                 switch event {
                 case .start(_, let total):
-                    if !isPart || phase == .moving { job?.total = total }
+                    if !isPart || showsParts { job?.total = total }
                 case .progress(let done, let total, _, let id):
                     jobReachedAnImage = true
                     if let offset {
-                        if arguments.first == "analyze" { job?.done = offset + done } else if phase == .moving { job?.done = done }
+                        if arguments.first == "analyze" { job?.done = offset + done } else if showsParts { job?.done = done }
                     } else {
                         job?.done = done
                         if let total { job?.total = total }
@@ -736,6 +738,7 @@ final class AppModel {
 
     /// Saves pending reviews and asks a running job to stop cleanly before the app quits.
     func prepareToQuit() async {
+        clipboard.clear()
         if job != nil {
             job?.isStopping = true
             await engine.cancel()
@@ -1306,6 +1309,10 @@ final class AppModel {
     }
 
     func writeSidecars(_ ids: [Int64]?) {
+        guard setting("sidecar_location") != "off" else {
+            alert = AlertMessage(title: "Sidecar files are turned off", text: "To write them, first choose where to save them in Settings > General. Anyone who can open that folder can read them.")
+            return
+        }
         Task {
             await perform("Writing sidecar files", ["sidecars"] + (ids == nil ? ["--all"] : []), ids: ids,
                           failure: "The sidecar files couldn’t be written") { result in

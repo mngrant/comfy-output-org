@@ -80,7 +80,6 @@ struct LibraryMoveSheet: View {
     @State private var folder: URL?
     @State private var password = RecoveryPassword.make()
     @State private var hasSaved = false
-    @State private var hasCopied = false
     @State private var trashesOld = true
     @State private var trashesSidecars = true
     @State private var stopsJob = false
@@ -212,12 +211,15 @@ struct LibraryMoveSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Recovery password").font(.headline)
             HStack {
-                Text(password).font(.body.monospaced()).textSelection(.enabled).accessibilityLabel("Recovery password")
+                Text(password).font(.body.monospaced()).accessibilityLabel("Recovery password")
                 Spacer()
-                Button(hasCopied ? "Copied" : "Copy") { RecoveryPassword.copy(password); hasCopied = true }
+                Button(model.clipboard.isHolding ? "Copied" : "Copy") { model.clipboard.copy(password) }
             }
             .padding(10)
             .background(.quaternary, in: .rect(cornerRadius: 8))
+            Text("A copied password is cleared from the clipboard after a minute and when you quit. It isn’t sent to your other devices. Paste it before then.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             Text("This is shown only once. This Mac remembers it in the Keychain, so you won’t need to type it here. You need it on another Mac, or if the Keychain entry is lost. If you lose both, nobody can open the library, and there is no way to reset it.")
                 .fixedSize(horizontal: false, vertical: true)
             Toggle("I saved this password in a safe place", isOn: $hasSaved)
@@ -469,6 +471,8 @@ struct LockedView: View {
             ("Comfy Output Org is already open", "Another copy of the app is using this library. Quit that copy, then try again.", "macwindow.on.rectangle")
         case .notALibrary:
             ("This isn’t a Comfy Output Org library", "The file opened, but there is no library in it. Choose another, or restore the library from a backup.", "questionmark.folder")
+        case .notEncrypted:
+            ("This library isn’t encrypted", "macOS couldn’t confirm that the file is encrypted, so it wasn’t opened. It may have been replaced or damaged. Try again, or choose another file.", "lock.slash")
         case .damaged:
             ("The app doesn’t know where the library is", "The file that remembers its place is damaged. Your library itself isn’t affected. Choose Locate Library, then enter the recovery password.", "exclamationmark.triangle")
         case .failed(let text):

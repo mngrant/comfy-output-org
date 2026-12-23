@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import Synchronization
 import Testing
 @testable import ComfyOutputOrg
@@ -42,6 +43,10 @@ final class FakeImages: DiskImaging {
         }
         if let container { try FileManager.default.moveItem(at: mountPoint, to: container.appending(path: "contents")) }
     }
+
+    func isEncrypted(_ container: URL) async -> Bool { FileManager.default.fileExists(atPath: container.appending(path: "password").path) }
+
+    func isOpen(_ mountPoint: URL, from container: URL) async -> Bool { state.withLock { $0.open[mountPoint.path]?.path == container.path } }
 
     func isOpen(_ mountPoint: URL) -> Bool { state.withLock { $0.open[mountPoint.path] != nil } }
 }
@@ -90,10 +95,63 @@ struct VaultPartsTests {
         #expect(LibraryPlace.facts(library.folder.appending(path: "none")) == nil)
     }
 
+    /// Lays the new screens out without drawing them.
+    @MainActor @Test func screensCanBeShown() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        try library.create { try $0.addImage(1) }
+        let model = library.model()
+        await model.start()
+        model.librarySummary = LibrarySummary(title: "Done", lines: ["One"], kept: ["a.json: Kept"])
+        let problems: [VaultProblem] = [.driveMissing("Backup"), .notFound("/x"), .needsPassword, .wrongPassword, .openElsewhere("/Volumes/x"), .anotherApp, .notALibrary, .notEncrypted, .damaged, .failed("x")]
+        func show(_ view: some View) -> CGSize {
+            let host = NSHostingView(rootView: view.environment(model))
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize
+        }
+        #expect(show(LibrarySettings()).width >= 0)
+        #expect(show(LibraryMoveSheet(kind: .encrypt)) == CGSize(width: 540, height: 620))
+        #expect(show(LibraryMoveSheet(kind: .decrypt)) == CGSize(width: 540, height: 380) && show(LibraryMoveSheet(kind: .relocate)).height == 380)
+        for problem in problems {
+            #expect(show(LockedView(problem: problem)).height > 0 && !LockedView.explain(problem).text.isEmpty)
+        }
+        #expect(show(LibraryMovingView()).height > 0)
+    }
+
     @Test func missingDrivesAreNamed() {
         #expect(LibraryPlace.missingDrive(of: "/Volumes/Backup/a/b.sparsebundle") { _ in false } == "Backup")
         #expect(LibraryPlace.missingDrive(of: "/Volumes/Backup/a/b.sparsebundle") { _ in true } == nil)
         #expect(LibraryPlace.missingDrive(of: "/Users/someone/b.sparsebundle") { _ in false } == nil)
+    }
+
+    /// On a pasteboard of its own, never the user's clipboard.
+    @MainActor @Test func aCopiedPasswordIsClearedUnlessSomethingElseWasCopied() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let clipboard = SecretClipboard(board: board, keeps: .milliseconds(150))
+        clipboard.copy("AAAAA-BBBBB")
+        #expect(board.string(forType: .string) == "AAAAA-BBBBB" && clipboard.isHolding)
+        #expect(board.types?.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) == true)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(board.string(forType: .string) == nil && !clipboard.isHolding)
+
+        clipboard.copy("AAAAA-BBBBB")
+        board.clearContents()
+        board.setString("something of the user's", forType: .string)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(board.string(forType: .string) == "something of the user's" && !clipboard.isHolding)
+        clipboard.clear()
+        #expect(board.string(forType: .string) == "something of the user's")
+    }
+
+    @MainActor @Test func aCopiedPasswordIsClearedAtQuit() async throws {
+        let library = try TestLibrary(), board = NSPasteboard.withUniqueName()
+        defer { library.remove(); board.releaseGlobally() }
+        let model = library.model()
+        model.clipboard = SecretClipboard(board: board)
+        model.clipboard.copy("AAAAA-BBBBB")
+        await model.prepareToQuit()
+        #expect(board.string(forType: .string) == nil)
     }
 
     /// Uses the real Keychain, under a name made up for this test. Runs only when asked: TEST_RUNNER_IMAGEORG_KEYCHAIN_TEST=1
@@ -149,9 +207,11 @@ struct VaultOpeningTests {
         try await setUp()
         let vault = vault()
         #expect(await problem(vault) == nil)
-        #expect(vault.isOpen && vault.isStillThere && FileManager.default.fileExists(atPath: vault.mountPoint.appending(path: "library.sqlite").path))
+        #expect(await vault.isStillThere())
+        #expect(vault.isOpen && FileManager.default.fileExists(atPath: vault.mountPoint.appending(path: "library.sqlite").path))
         #expect(await vault.close())
-        #expect(!vault.isOpen && !vault.isStillThere)
+        #expect(await !vault.isStillThere())
+        #expect(!vault.isOpen)
     }
 
     @Test func missingKeychainEntryAsksForThePasswordOnce() async throws {
@@ -255,6 +315,76 @@ struct VaultOpeningTests {
 
 /// The real tools, on images in a temporary folder.
 @Suite(.serialized) struct DiskImageToolTests {
+    enum Lie: CaseIterable { case oneToolMakesPlain, bothMakePlain, plainCalledEncrypted, noAnswer, unknownAnswer, failedAnswer }
+
+    /// Real tools, except that some leave encryption out or answer wrongly, while reporting success.
+    static func lying(_ lie: Lie) -> DiskImageTool {
+        var tool = DiskImageTool()
+        let first = tool.prefersOlderTool ? "/usr/bin/hdiutil" : "/usr/sbin/diskutil"
+        tool.tool = { path, arguments, input in
+            typealias Output = DiskImageTool.Output
+            if arguments.first == "isencrypted" {
+                switch lie {
+                case .plainCalledEncrypted: return Output(status: 0, text: #"<?xml version="1.0"?><plist version="1.0"><dict><key>encrypted</key><true/></dict></plist>"#, errors: "")
+                case .noAnswer: return Output(status: 0, text: "", errors: "")
+                case .unknownAnswer: return Output(status: 0, text: #"<?xml version="1.0"?><plist version="1.0"><dict><key>other</key><true/></dict></plist>"#, errors: "")
+                case .failedAnswer: return Output(status: 1, text: #"<?xml version="1.0"?><plist version="1.0"><dict><key>encrypted</key><true/></dict></plist>"#, errors: "")
+                case .oneToolMakesPlain, .bothMakePlain: break
+                }
+            }
+            let makesPlain = lie == .bothMakePlain || lie == .plainCalledEncrypted || (lie == .oneToolMakesPlain && path == first)
+            guard makesPlain, arguments.contains("create") else { return await DiskImageTool.run(path, arguments, input: input) }
+            return await DiskImageTool.run(path, arguments.filter { !["-stdinpass", "-encryption", "AES-256", "--stdinpassphrase", "--encrypt"].contains($0) }, input: "")
+        }
+        return tool
+    }
+
+    @Test(.timeLimit(.minutes(3)), arguments: Lie.allCases) func onlyProvenEncryptionIsAccepted(_ lie: Lie) async throws {
+        let library = try TestLibrary(), tool = Self.lying(lie), real = DiskImageTool()
+        defer { library.remove() }
+        let container = library.folder.appending(path: "L.sparsebundle"), neighbor = library.folder.appending(path: "Other.sparsebundle")
+        try FileManager.default.createDirectory(at: neighbor, withIntermediateDirectories: true)
+        if lie == .oneToolMakesPlain {
+            try await tool.create(container, name: "L", password: "AAAAA")
+            #expect(await real.isEncrypted(container))
+        } else {
+            await #expect(throws: DiskImageFailure.notEncrypted) { try await tool.create(container, name: "L", password: "AAAAA") }
+            #expect(!FileManager.default.fileExists(atPath: container.path))
+        }
+        #expect(FileManager.default.fileExists(atPath: neighbor.path))
+        // Something already in that place is never taken for a failed attempt.
+        await #expect(throws: DiskImageFailure.self) { try await tool.create(neighbor, name: "L", password: "AAAAA") }
+        #expect(FileManager.default.fileExists(atPath: neighbor.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path).filter { $0.hasPrefix("imageorg-check-") } == [])
+    }
+
+    /// A plain image put in the library's place would open with any password.
+    @MainActor @Test(.timeLimit(.minutes(3))) func aPlainImageInTheLibrarysPlaceIsRefused() async throws {
+        let library = try TestLibrary(), tool = DiskImageTool(), passwords = FakePasswords()
+        defer { library.remove() }
+        let container = library.folder.appending(path: "L.sparsebundle")
+        let made = await DiskImageTool.run("/usr/sbin/diskutil", ["image", "create", "blank", "--format", "UDSB", "--size", "100m", "--volumeName", "L", container.path], input: "")
+        #expect(made.status == 0)
+        try passwords.save("AAAAA", for: "one")
+        try JSONEncoder().encode(VaultRecord(id: "one", container: container.path)).write(to: library.folder.appending(path: "library.json"))
+        let vault = LibraryVault(home: library.folder, images: tool, passwords: passwords)
+        try vault.readRecord()
+        await #expect(throws: VaultProblem.notEncrypted) { try await vault.open() }
+        await #expect(throws: VaultProblem.notEncrypted) { try await vault.open(container, password: "AAAAA") }
+        #expect(!vault.isOpen && !tool.isOpen(vault.mountPoint))
+
+        // Already open in the library's place, with the right id inside, as if left by a crash.
+        try FileManager.default.createDirectory(at: vault.mountPoint, withIntermediateDirectories: true)
+        _ = await DiskImageTool.run("/usr/sbin/diskutil", ["image", "attach", "--nobrowse", "--mountPoint", vault.mountPoint.path, container.path], input: "")
+        #expect(tool.isOpen(vault.mountPoint))
+        #expect(await tool.isOpen(vault.mountPoint, from: container))
+        #expect(await !tool.isOpen(vault.mountPoint, from: library.folder.appending(path: "Other.sparsebundle")))
+        try Data("one".utf8).write(to: vault.mountPoint.appending(path: "library-id"))
+        try library.create(at: vault.mountPoint.appending(path: "library.sqlite"))
+        await #expect(throws: VaultProblem.notEncrypted) { try await vault.open() }
+        #expect(!vault.isOpen && !tool.isOpen(vault.mountPoint))
+    }
+
     @Test(.timeLimit(.minutes(3)), arguments: [true, false]) func createsOpensAndCloses(older: Bool) async throws {
         let library = try TestLibrary(), tool = DiskImageTool(prefersOlderTool: older), password = RecoveryPassword.make()
         defer { library.remove() }
