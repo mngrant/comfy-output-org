@@ -172,21 +172,20 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
 
     record["answer"], factor = look(im, frame, _listener(tell, categories, f"vlm:{kind}", frame))
     record["enlarged"] = round(factor, 2)
-    found = findings.close_up_issues(kind, {**record, "again": record["answer"]}, categories)[0]
-    if kind == "hand" and findings.serious(found):
+    if kind == "hand":
         if tell:
-            tell(kind="note", text="Looking again from closer to make sure.")
-        x, y, w, h = frame
-        # Tighter and mirrored: a slip rarely survives a different view, a broken hand does.
-        closer = (1 - x - w * 0.85, y + h * 0.15, w * 0.7, h * 0.7)
+            tell(kind="note", text="Looking again from closer.")
+        # Mirrored as well: a slip rarely survives a different view, a broken hand does.
         try:
-            record["again"] = look(ImageOps.mirror(im), closer, None)[0]
+            record["again"] = look(ImageOps.mirror(im), findings.mirrored(findings.closer_frame(frame)), None)[0]
         except ollama.BadReply:
             pass  # the first look stands
-        else:
-            found = findings.close_up_issues(kind, record, categories)[0]
-            if tell:
-                tell(kind="note", text="The second look agrees." if findings.serious(found) else "The second look does not agree, so this counts for little.")
+    found = findings.close_up_issues(kind, record, categories)[0]
+    if kind == "hand" and tell and "again" in record:
+        alone = findings.close_up_issues(kind, {k: v for k, v in record.items() if k != "again"}, categories)[0]
+        if findings.serious(found) or findings.serious(alone):
+            both = any(i["severity"] >= 4 for i in found)
+            tell(kind="note", text="Both views show a problem." if both else "Only a possible problem, so this asks for a look.")
     return found
 
 
