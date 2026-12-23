@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 
 from PIL import Image, ImageOps
 
@@ -15,6 +18,7 @@ from .images import CROP_SIDE, Box, ImageProblem, View, clamp_box, covered, crop
 from .people import People, face_frame
 
 _FULL_SIDE = 1536
+_WHOLE = (0.0, 0.0, 1.0, 1.0)
 _MAX_FACES = 3
 _MAX_HANDS = 4
 _MIN_FACE_PX = 24
@@ -27,8 +31,71 @@ _BLURRY = 40.0  # sharpness below this: even the sharpest parts are soft
 Tell = Callable[..., None]  # called with kind=… and details as each part of the work happens
 
 
+@dataclass
+class Prepared:
+    """What is known about an image before any model has written about it."""
+    im: Image.Image
+    seen: vision.Detections
+    faces: list | None
+    face_seen: bool
+    frames: list[tuple[str, Box]]
+
+
+# Finding faces and comparing them happens in two threads when images are prepared ahead.
+_one_at_a_time = threading.Lock()
+
+
+def _prepare(image, quick: bool, away: remote.Sending | None) -> Prepared:
+    """Everything that needs no written answer. Ends by sending what may be sent."""
+    im = load_rgb(image["path"])
+    with _one_at_a_time:
+        seen = vision.detect(im)
+        faces = likeness.find_faces(im)
+    face_seen = bool(seen.faces)
+    # The two detectors miss different faces; either one is reason enough for a close look.
+    for face in faces or []:
+        if not any(iou(face.box, f.box) > 0.2 or covered(face.box, f.box) > 0.6 for f in seen.faces):
+            seen.faces.append(vision.Face(face.box, round(face.confidence, 4)))
+    seen.faces.sort(key=lambda f: f.box[2] * f.box[3], reverse=True)
+    frames = [] if quick else choose_crops(seen, im)
+    if away:
+        views = [view for kind, frame in frames for view in close_up_views(kind, im, frame)]
+        away.start(([_whole_view(im, image["is_composite"])] if away.whole else []) + views, [f.box for f in seen.faces])
+    return Prepared(im, seen, faces, face_seen, frames)
+
+
+class Ahead:
+    """Prepares the next images and gets their pictures on the way while the current one is finished. Worth it only when
+    whole images may be sent: otherwise the model on this Mac is what everything waits for."""
+
+    IMAGES = 3  # with their close-ups, enough to keep the pod busy, and not much to lose when the person stops
+
+    def __init__(self, away: remote.CloseUps):
+        self._away, self._worker = away, ThreadPoolExecutor(1)
+        self._ready: dict[int, tuple[remote.Sending, Future]] = {}
+
+    def plan(self, images: list) -> None:
+        """The image that is next, and up to `IMAGES` after it."""
+        for image in images:
+            if not self._away.pod()[0]:
+                return
+            if image["id"] not in self._ready:
+                sending = self._away.begin(image["id"])
+                self._ready[image["id"]] = sending, self._worker.submit(_prepare, image, False, sending)
+
+    def take(self, image_id: int) -> tuple[remote.Sending, Future] | None:
+        return self._ready.pop(image_id, None)
+
+    def close(self) -> dict[int, list[dict]]:
+        """Stops sending. Returns what had been sent of each image that nobody took any more."""
+        for _, future in self._ready.values():
+            future.cancel()
+        self._worker.shutdown(wait=True)
+        return {image_id: sending.sent() for image_id, (sending, _) in self._ready.items()}
+
+
 def analyze_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: dict, quick: bool = False,
-                  tell: Tell | None = None, away: remote.CloseUps | None = None) -> dict:
+                  tell: Tell | None = None, away: remote.CloseUps | None = None, ahead: Ahead | None = None) -> dict:
     """`away` is None unless the person agreed to send this image's close-ups to a rented GPU. Never raises for a bad image. Raises EngineError when no image could be analyzed at all."""
     settings = {**DEFAULTS, **{k: v for k, v in settings.items() if v not in (None, "")}}
     started = time.time()
@@ -40,17 +107,17 @@ def analyze_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: di
         "error": None, "raw_json": None,
     }
     issues: list[dict] = []
-    if away:
-        away.begin(image_row["id"])
+    ready = ahead.take(image_row["id"]) if ahead else None
+    sending = ready[0] if ready else away.begin(image_row["id"]) if away else None
     try:
-        issues = _analyze(conn, image_row, settings, quick, analysis, tell, away)
+        issues = _analyze(conn, image_row, settings, quick, analysis, tell, sending, ready and ready[1])
     except EngineError:
         raise
     except (ImageProblem, ollama.BadReply) as e:
         analysis["error"] = str(e)
     except Exception as e:  # noqa: BLE001 - one odd file must not stop a batch
         analysis["error"] = f"Unexpected problem while analyzing: {type(e).__name__}: {e}"
-    if away and analysis["error"] and (crops := away.sent()):
+    if sending and analysis["error"] and (crops := sending.sent()):
         analysis["raw_json"] = json.dumps({"crops": crops})  # nothing else is kept of a failed image, but this has to be
     analysis["duration_s"] = round(time.time() - started, 3)
     analysis["analyzed_at"] = time.time()
@@ -93,42 +160,39 @@ def _count(n, word: str) -> str:
 
 
 def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tell | None,
-             away: remote.CloseUps | None) -> list[dict]:
+             away: remote.Sending | None, prepared: Future | None = None) -> list[dict]:
     model, prompt = settings["vision_model"], image["positive_prompt"]
     say = tell or (lambda **_: None)
     say(kind="open", model=model)
-    im = load_rgb(image["path"])
-    seen = vision.detect(im)
-    faces = likeness.find_faces(im)
-    face_seen = bool(seen.faces)
-    # The two detectors miss different faces; either one is reason enough for a close look.
-    for face in faces or []:
-        if not any(iou(face.box, f.box) > 0.2 or covered(face.box, f.box) > 0.6 for f in seen.faces):
-            seen.faces.append(vision.Face(face.box, round(face.confidence, 4)))
-    seen.faces.sort(key=lambda f: f.box[2] * f.box[3], reverse=True)
+    ready = prepared.result() if prepared else _prepare(image, quick, away)
+    im, seen, faces, face_seen, frames = ready.im, ready.seen, ready.faces, ready.face_seen, ready.frames
     analysis["sharpness"], analysis["aesthetic"] = sharpness(im), seen.aesthetic
-
-    frames = [] if quick else choose_crops(seen, im)
     say(kind="plan", faces=[f.box for f in seen.faces], hands=[h.box for h in seen.hands],
         crops=[{"part": part, "box": frame} for part, frame in frames])
 
-    if away:
-        away.start([view for kind, frame in frames for view in close_up_views(kind, im, frame)], [f.box for f in seen.faces])
     say(kind="look", step=1)
-    def look(view: Image.Image, heard) -> dict:
-        return ollama.ask(model, prompts.SYSTEM, prompts.full(prompt, image["is_composite"]), jpeg(fit(view, _FULL_SIDE)), prompts.FULL_SCHEMA, heard)
+    whole = {"kind": "full", "box": list(_WHOLE)}
 
-    answer = look(im, _listener(tell, prompts.FULL_CATEGORIES, "vlm:full"))
+    def look(name: str, heard) -> dict:
+        view = _whole_view(im, image["is_composite"], name)
+
+        def here() -> dict:
+            return ollama.ask(model, prompts.SYSTEM, prompts.full(prompt, image["is_composite"]), jpeg(view.part), prompts.FULL_SCHEMA, heard)
+
+        return away.ask(view, whole, heard, tell, here) if away and away.whole else here()
+
+    answer = look("whole", _listener(tell, prompts.FULL_CATEGORIES, "vlm:full"))
     again = None
     if not quick and any(findings.needs_second_look(i) for i in findings.combine(answer, [], prompts.CATEGORIES, [f.box for f in seen.faces])[0]):
         say(kind="note", text="Looking again to make sure.")
         try:
-            again = look(ImageOps.mirror(im), None)
+            again = look("mirrored", None)
         except ollama.BadReply:
             pass  # the first look stands
     subject = " ".join(str(answer.get("subject") or "").split())[:60] or None
     raw = {
         "subject": subject, "quick": bool(quick), "full": answer, "again": again, "crops": [], "vision": seen.as_dict(), "likeness": None,
+        **({"whole": whole} if "checks" in whole else {}),
     }
 
     for step, (kind, frame) in enumerate(frames, 2):
@@ -150,7 +214,8 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         issues.append(findings.make_issue("blur", 2, 0.6, "The whole image is soft or blurry.", "vision"))
 
     say(kind="look", step=len(frames) + 2)
-    match = likeness.compare(conn, image, im, settings, faces, face_seen)
+    with _one_at_a_time:
+        match = likeness.compare(conn, image, im, settings, faces, face_seen)
     if match.verdict == "fail":
         text = (f"The face does not match the source photo {match.source_name}." if match.cosine is not None
                 else f"{match.reason}.")
@@ -164,6 +229,12 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
     )
     say(kind="graded", issues=issues, ruled_out=[i["description"] for i in dropped], likeness=match.verdict, **{k: analysis[k] for k in ("grade", "letter", "verdict", "summary")})
     return issues
+
+
+def _whole_view(im: Image.Image, sheet: int | None, name: str = "whole") -> View:
+    """The whole image as the model is shown it. "mirrored" is for a second look."""
+    small = fit(im, _FULL_SIDE)
+    return View("full", name, _WHOLE, _WHOLE, ImageOps.mirror(small) if name == "mirrored" else small, 1.0, sheet)
 
 
 def close_up_views(kind: str, im: Image.Image, frame: Box) -> list[View]:
@@ -181,7 +252,7 @@ def close_up_views(kind: str, im: Image.Image, frame: Box) -> list[View]:
 
 
 def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, frame: Box, record: dict,
-                  tell: Tell | None, away: remote.CloseUps | None = None, hand_model: str = judge.OFF) -> list[dict]:
+                  tell: Tell | None, away: remote.Sending | None = None, hand_model: str = judge.OFF) -> list[dict]:
     ask, schema, categories = {
         "face": (prompts.face, prompts.FACE_SCHEMA, prompts.FACE_CATEGORIES),
         "hand": (prompts.hand, prompts.HAND_SCHEMA, prompts.HAND_CATEGORIES),

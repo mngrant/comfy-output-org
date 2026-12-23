@@ -50,10 +50,10 @@ struct TestLibrary {
     func text(_ name: String) -> String { (try? String(contentsOf: folder.appending(path: name), encoding: .utf8)) ?? "" }
 
     @MainActor
-    func model(keys: any KeyStore = MemoryKeyStore(), ring: MemoryKeyRing = MemoryKeyRing()) -> AppModel {
+    func model(keys: any KeyStore = MemoryKeyStore(), podKeys: any KeyStore = MemoryKeyStore(), ring: MemoryKeyRing = MemoryKeyRing()) -> AppModel {
         let defaults = MemoryDefaults()
         defaults.set(engine.path, forKey: EngineLocation.defaultsKey)
-        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys, libraryKeys: ring.store)
+        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys, podKeys: podKeys, libraryKeys: ring.store)
     }
 }
 

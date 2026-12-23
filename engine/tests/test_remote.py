@@ -39,9 +39,9 @@ class FakeRunpod:
 
     def __init__(self):
         self.pods, self.log, self.asked, self.keys = {}, [], [], {}
-        self.answers = {"hand": HAND, "mouth": MOUTH, "face": FACE}
+        self.answers = {"hand": HAND, "mouth": MOUTH, "face": FACE, "full": CLEAN}
         self.ready = self.create_answers = True
-        self.step = None
+        self.step, self.idle = None, 0
         self.create_fails = []  # statuses for the next tries; "lost" makes the pod but drops the reply
         self.delete_fails, self.chat, self.pause, self.cost = [], None, 0, None
         self.fails = lambda text: False  # by the question asked
@@ -103,7 +103,7 @@ class FakeRunpod:
                 if self.headers["Authorization"] != f"Bearer {POD_KEY}":
                     return self.send(401, {})
                 if path == "health":
-                    return self.send(200, {"ready": fake.ready, "step": fake.step, "model": "m"}) if fake.step != "silent" else self.send(502, {})
+                    return self.send(200, {"ready": fake.ready, "step": fake.step, "idle": fake.idle, "model": "m"}) if fake.step != "silent" else self.send(502, {})
                 with lock:
                     fake.asked.append((raw, body))
                     fake.together += 1
@@ -602,6 +602,224 @@ def test_same_answer_gives_the_same_result_wherever_it_was_checked(conn, image, 
     assert crops == json.loads(local["analysis"]["raw_json"])["crops"]
 
 
+# ---- whole images ----
+
+WHOLE = {**SETTINGS, "remote_whole": "1"}
+
+
+def asked_kinds(runpod):
+    return sorted(b["response_format"]["json_schema"]["name"] for _, b in runpod.asked)
+
+
+def test_whole_images_go_only_with_their_own_switch_and_without_the_prompt(conn, image, runpod, ollama):
+    pod_is(runpod)
+    analyze(conn, image, {**SETTINGS, "remote_faces": "1"})
+    assert "full" not in asked_kinds(runpod) and ollama.chats
+    runpod.asked.clear()
+    ollama.chats.clear()
+    result, seen, _ = analyze(conn, image, WHOLE)
+    assert asked_kinds(runpod) == ["face", "full"] + ["hand"] * 4 + ["mouth"] and not ollama.chats  # nothing is left for the model here
+    whole = next(b for _, b in runpod.asked if b["response_format"]["json_schema"]["name"] == "full")
+    picture, text = whole["messages"][1]["content"]
+    assert text["text"] == prompts.full(None, 0) and "<generation_prompt>" not in text["text"]
+    sent = base64.b64decode(picture["image_url"]["url"].removeprefix("data:image/jpeg;base64,"))
+    everything = json.dumps([x[1:] for x in runpod.log])
+    for private in (SECRET, "private", "Private", image["path"], API_KEY):
+        assert private not in everything and private.encode() not in sent
+    with Image.open(io.BytesIO(sent)) as im:
+        assert max(im.size) <= 1536 and not im.getexif()
+    raw = json.loads(result["analysis"]["raw_json"])
+    assert raw["whole"]["checks"] == [{"view": "whole", "on": "runpod", "sent": True, "model": "far-model"}]
+    first = next(e for e in seen if e["kind"] == "checked")
+    assert (first["part"], first["view"], first["on"]) == ("full", "whole", "runpod")
+
+
+def test_a_second_look_at_the_whole_image_goes_too(conn, image, runpod, ollama):
+    pod_is(runpod)
+    runpod.answers["full"] = {**CLEAN, "issues": [issue("limbs", severity=5, confidence=0.9, description="A third arm.")]}
+    result, _, _ = analyze(conn, image, WHOLE)
+    assert [c["view"] for c in json.loads(result["analysis"]["raw_json"])["whole"]["checks"]] == ["whole", "mirrored"]
+    assert asked_kinds(runpod).count("full") == 2 and not ollama.chats
+
+
+def test_a_whole_image_falls_back_to_this_mac(conn, image, runpod, ollama):
+    pod_is(runpod)
+    runpod.fails = lambda text: text.startswith(prompts._FULL)
+    result, seen, _ = analyze(conn, image, WHOLE)
+    assert len(ollama.chats) == 1 and SECRET in ollama.chats[0]["messages"][1]["content"]
+    assert json.loads(result["analysis"]["raw_json"])["whole"]["checks"] == [{"view": "whole", "on": "mac", "sent": True}]
+    assert any("This Mac checks the image instead." in e.get("text", "") for e in seen)
+
+
+@pytest.fixture
+def images(conn, image, tmp_path):
+    """Six pictures in one library."""
+    for n in range(2, 7):
+        path = tmp_path / "Private Folder" / f"private-{n}.jpg"
+        Image.effect_noise((900, 700), 60).convert("RGB").save(path)
+        conn.execute("""INSERT INTO images (id, root_id, path, filename, folder, ext, mtime, created_at, indexed_at, is_composite, positive_prompt, status)
+                        VALUES (?, 1, ?, ?, ?, 'jpg', 0, 0, 0, 0, ?, 'present')""", (n, str(path), path.name, str(path.parent), SECRET))
+    return conn.execute("SELECT * FROM images").fetchall()
+
+
+def wholes(conn, image, tmp_path, monkeypatch, images, yes=None, **settings):
+    run = cli_ready(conn, image, tmp_path, monkeypatch, **{"remote_whole": "1", **settings})
+    (tmp_path / "yes.txt").write_text("\n".join(str(i["id"]) for i in images if yes is None or i["id"] in yes))
+    return run
+
+
+def test_the_next_images_are_on_their_way_while_one_is_finished(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    runpod.pause = 0.4
+    monkeypatch.setattr(remote, "AT_ONCE", 30)
+    run = wholes(conn, image, tmp_path, monkeypatch, images)
+    assert run() == 0
+    heard = events()
+    assert heard[-1]["analyzed"] == 6 and not ollama.chats and len(runpod.asked) == 6 * 7
+    assert runpod.most_together > 7  # more than one image can ask for
+    # The live view still follows one image after the other.
+    order = [e["image_id"] for e in heard if e["event"] == "live"]
+    assert len([1 for a, b in zip(order, order[1:]) if a != b]) == 5
+    assert conn.execute("SELECT COUNT(*) FROM analyses WHERE grade IS NOT NULL AND error IS NULL").fetchone()[0] == 6
+
+
+def test_images_without_a_yes_stay_here_among_others_that_go(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    run = wholes(conn, image, tmp_path, monkeypatch, images, yes={1, 4})
+    assert run() == 0 and events()[-1]["analyzed"] == 6
+    assert asked_kinds(runpod).count("full") == 2 and len(runpod.asked) == 14
+    sent = {r["image_id"] for r in conn.execute("SELECT image_id, raw_json FROM analyses") if "runpod" in r["raw_json"]}
+    assert sent == {1, 4}
+
+
+def test_stopping_keeps_the_record_of_what_was_on_its_way(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    runpod.pause = 0.5
+    run = wholes(conn, image, tmp_path, monkeypatch, images)
+    monkeypatch.setattr(cli, "stopped", lambda: conn.execute("SELECT COUNT(*) FROM analyses WHERE grade IS NOT NULL").fetchone()[0] >= 2)
+    run()
+    assert any(e["event"] == "cancelled" for e in events())
+    time.sleep(0.2)
+    rows = {r["image_id"]: r for r in conn.execute("SELECT * FROM analyses")}
+    asked = sum(1 for _ in runpod.asked)
+    on_record = 0
+    for r in rows.values():
+        raw = json.loads(r["raw_json"])
+        checks = [k for c in raw["crops"] + ([raw["whole"]] if "whole" in raw else []) for k in c["checks"]]
+        on_record += sum(k["sent"] for k in checks)
+        assert r["grade"] is not None or (r["error"] == cli._CUT_SHORT and any(k["sent"] for k in checks))
+    assert on_record == asked and sum(r["grade"] is not None for r in rows.values()) == 2
+
+
+def test_without_a_pod_nothing_is_prepared_ahead(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    run = wholes(conn, image, tmp_path, monkeypatch, images)
+    assert run() == 0 and events()[-1]["analyzed"] == 6 and not runpod.asked
+    assert not any("sent\": true" in r["raw_json"] for r in conn.execute("SELECT raw_json FROM analyses"))
+
+
+# ---- a pod that waits for the next launch ----
+
+KEEP = {**SETTINGS, "remote_keep_minutes": "10"}
+
+
+def test_a_kept_pod_outlives_the_app_and_is_picked_up(runpod, events):
+    assert rent(KEEP, close_after=0.4)["ended"] == "kept"
+    assert len(runpod.pods) == 1 and remote.read_note()["state"] == "ready" and not runpod.calls("DELETE", "/api/pods")
+    body = runpod.calls("POST", "/api/pods")[0][3]
+    assert body["env"]["CLOSE_UPS_SILENCE_SECONDS"] == body["env"]["CLOSE_UPS_IDLE_SECONDS"] == "600"
+    made = remote.read_note()["created"]
+    assert remote.read_note().keys() >= {"id", "gpu", "model", "price", "limit", "created", "state"}  # RentedGPU.PodNote reads these
+    events()
+    result = rent(resume=True, stop_after=0.5)
+    heard = events()
+    assert result["ended"] == "stopped" and deleted(runpod) and len(runpod.calls("POST", "/api/pods")) == 1  # the same pod, no second one
+    assert heard[0]["state"] == "ready" and heard[0]["pod"] and 0 < heard[0]["left"] <= 600 and heard[0]["seconds"] >= 0 and made
+
+
+def test_the_real_engine_keeps_the_pod_when_the_app_is_killed(conn, runpod):
+    """Both pipes close at once, as when Xcode stops the app. The next launch goes on with the same pod."""
+    for key, value in KEEP.items():
+        conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+    where = conn.execute("PRAGMA database_list").fetchone()["file"]
+
+    def engine(action):
+        code = (f"import sys; from imageorg import cli; from imageorg.analysis import remote, rental; "
+                f"remote.API = {remote.API!r}; remote.POD = {remote.POD!r}; rental.POLL = 0.05; sys.exit(cli.main())")
+        p = subprocess.Popen([sys.executable, "-c", code, "--db", where, "remote", action], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p.stdin.write(json.dumps({"api_key": API_KEY, "pod_key": POD_KEY}).encode() + b"\n")
+        p.stdin.flush()
+        for line in p.stdout:
+            if json.loads(line).get("state") == "ready":
+                return p
+        raise AssertionError("never ready")
+
+    p = engine("run")
+    p.stdout.close()
+    p.stdin.close()
+    p.wait(20)
+    assert len(runpod.pods) == 1 and not runpod.calls("DELETE", "/api/pods") and remote.read_note()["state"] == "ready"
+    p = engine("resume")
+    p.terminate()  # the button
+    assert json.loads(p.communicate(timeout=20)[0].splitlines()[-1])["ended"] == "stopped"
+    assert deleted(runpod) and len(runpod.calls("POST", "/api/pods")) == 1
+
+
+def test_a_pod_that_is_still_starting_is_picked_up_too(runpod, events):
+    runpod.ready, runpod.step = False, "model"
+    rent(KEEP, close_after=0.3)
+    assert remote.read_note()["state"] == "starting"
+    threading.Timer(0.3, lambda: setattr(runpod, "ready", True)).start()
+    events()
+    rent(resume=True, stop_after=0.8)
+    assert [s for s in dict.fromkeys(e["state"] for e in events())] == ["starting", "ready", "ending", "ended"] and deleted(runpod)
+
+
+def test_a_kept_pod_goes_when_the_person_says_so(runpod):
+    assert rent(KEEP, stop_after=0.3)["ended"] == "stopped" and deleted(runpod)
+
+
+@pytest.mark.parametrize("change", ["other key", "other program", "not kept", "ended", "gone", "ending"])
+def test_a_pod_that_does_not_fit_is_deleted_and_none_is_rented(change, runpod, monkeypatch):
+    rent(KEEP, close_after=0.3)
+    note = remote.read_note()
+    if change == "other program":
+        monkeypatch.setattr(rental, "_version", lambda: "newer")
+    elif change == "not kept":
+        rental._write_note({**note, "keep": False})
+    elif change == "ending":
+        rental._write_note({**note, "state": "ending"})
+    elif change == "ended":
+        runpod.pods[note["id"]]["status"] = "EXITED"
+    elif change == "gone":
+        runpod.pods.clear()
+    result = rent(resume=True, stop_after=5, key="q" * 43 if change == "other key" else POD_KEY)
+    assert "from before" in result["ended"] and deleted(runpod, 0) and len(runpod.calls("POST", "/api/pods")) == 1
+
+
+def test_an_unused_pod_is_deleted_and_the_reason_is_given(runpod):
+    runpod.idle = 599.95
+    assert rent(KEEP, stop_after=5)["ended"] == "The rented GPU was unused for 10 minutes." and deleted(runpod)
+
+
+def test_the_limits_go_on_counting_over_launches(runpod):
+    rent({**KEEP, "remote_spend_limit": "0.50"}, close_after=0.3)
+    note = remote.read_note()
+    rental._write_note({**note, "created": note["created"] - 0.49 / 0.82 * 3600 - 60})
+    assert rent(resume=True, stop_after=5)["ended"] == "The spending limit was reached." and deleted(runpod)
+
+
+def test_nothing_to_pick_up(runpod):
+    assert rent(resume=True, stop_after=5)["ended"] == "none" and not runpod.log
+
+
+def test_only_official_server_software(runpod):
+    rent({**SETTINGS, "remote_image": "vllm/vllm-openai:v0.35.0-x86_64-zstd"}, stop_after=0.2)
+    assert runpod.calls("POST", "/api/pods")[0][3]["image"] == "vllm/vllm-openai:v0.35.0-x86_64-zstd"
+    with pytest.raises(EngineError, match="official"):
+        rent({**SETTINGS, "remote_image": "someone/else:latest"}, stop_after=0.2)
+    assert deleted(runpod)
+
+
 # ---- renting and deleting ----
 
 @contextmanager
@@ -622,7 +840,7 @@ def standard_input(keys, close=False):
         sys.stdin = old
 
 
-def rent(settings=SETTINGS, stop_after=None, close_after=None):
+def rent(settings=SETTINGS, stop_after=None, close_after=None, resume=False, key=POD_KEY):
     started = time.monotonic()
     with standard_input({}) as write:
         end = os.dup(write)
@@ -633,7 +851,8 @@ def rent(settings=SETTINGS, stop_after=None, close_after=None):
             os.dup2(read, holder)
             threading.Timer(close_after, os.close, (app,)).start()
         try:
-            return rental.rent(API_KEY, POD_KEY, settings, lambda: stop_after is not None and time.monotonic() - started > stop_after)
+            stopped = lambda: stop_after is not None and time.monotonic() - started > stop_after
+            return rental.resume(API_KEY, key, stopped) if resume else rental.rent(API_KEY, key, settings, stopped)
         finally:
             os.close(end)
 
@@ -1029,6 +1248,14 @@ def test_pod_ends_when_the_model_cannot_be_downloaded(inside):
 def test_pod_ends_when_the_model_server_dies(inside):
     p, _ = inside(CLOSE_UPS_SERVE=json.dumps([sys.executable, "-c", "raise SystemExit(1)"]))
     assert p.wait(15) == 0 and "the model server stopped" in p.stdout.read()
+
+
+def test_pod_says_how_long_it_was_unused(inside):
+    inside()
+    time.sleep(0.5)
+    waited = remote.call_pod("abc12345", POD_KEY, "/health")["idle"]
+    remote.call_pod("abc12345", POD_KEY, "/v1/chat/completions", {"x": 1})
+    assert waited >= 0.4 and remote.call_pod("abc12345", POD_KEY, "/health")["idle"] < waited
 
 
 def test_strangers_do_not_keep_the_pod_alive(inside):

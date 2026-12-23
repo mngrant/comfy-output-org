@@ -203,8 +203,9 @@ final class AppModel {
     @ObservationIgnored private var freshReviews: [Int64: Review] = [:]
 
     init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard, keys: any KeyStore = KeychainKeyStore(),
+         podKeys: any KeyStore = KeychainKeyStore(service: "pod", account: "Rented pod key", label: "Rented pod key"),
          libraryKeys: @escaping @Sendable (String) -> any KeyStore = { KeychainKeyStore.library($0) }) {
-        rented = RentedGPU(keys: keys)
+        rented = RentedGPU(keys: keys, podKeys: podKeys)
         self.libraryKeys = libraryKeys
         self.location = location
         store = LibraryStore(home: location.home)
@@ -228,7 +229,7 @@ final class AppModel {
 
     func start() async {
         phase = .starting
-        Task { await rented.deleteLeftover() }  // doesn't need the library, and costs money until it is done
+        Task { await rented.pickUp() }  // doesn't need the library, and costs money
         guard findLibraryFile() else { return }
         if !FileManager.default.fileExists(atPath: location.database.path) {
             guard await createLibrary() else { return }
@@ -788,7 +789,7 @@ final class AppModel {
     func stopJob() {
         guard job != nil else { return }
         job?.isStopping = true
-        rented.stop()
+        rented.runWasStopped()
         Task { await engine.cancel() }
     }
 
@@ -802,6 +803,7 @@ final class AppModel {
         }
         var text = "Images are still being analyzed.\(progress) Finished grades are saved. To grade the rest, choose Analyze again later."
         if !borrowed.isEmpty { text += " Copies downloaded from iCloud for this are removed the next time you open the app." }
+        if rented.isKept { text += " The rented GPU stays on for up to \(Self.count(rented.keepMinutes, "minute")), so you can go on with it." }
         return ("Quit and stop analyzing?", text)
     }
 
@@ -1410,11 +1412,11 @@ final class AppModel {
         "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
         "app_keep_previews": "1",
-        "remote_enabled": "0", "remote_faces": "0", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
+        "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_keep_minutes": "0", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
         "remote_max_minutes": "60", "remote_min_images": "20",
         "remote_model": "Qwen/Qwen3.8-27B-FP8", "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
         "remote_gpus": "NVIDIA L40,NVIDIA L40S,NVIDIA RTX 6000 Ada Generation,NVIDIA RTX A6000,NVIDIA A40",
-        "remote_volume": "", "remote_data_center": "",
+        "remote_image": "", "remote_volume": "", "remote_data_center": "",
     ]
 
     func setSetting(_ key: String, _ value: String) {

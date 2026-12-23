@@ -19,13 +19,14 @@ struct RentedGPUTests {
       check) [ -f "$D/no-gpu" ] && { echo '{"event":"error","message":"No GPU from your list can be rented."}'; exit 1; }
              echo '{"event":"result","gpu":"NVIDIA L40","name":"L40","price":0.82,"pods":0}';;
       stop) rm -f "$D/rented-pod.json"; echo '{"event":"result","deleted":1}';;
-      run)
+      run|resume)
+        [ "$ACTION" = resume ] && [ -f "$D/gone" ] && { rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"The rented GPU from before had ended by itself.","cost":0.4}'; exit 0; }
         # The app may ask twice, and macOS also signals the commands this script starts. The real engine starts none.
         finish() { trap '' TERM; [ -f "$D/crash-ending" ] && exit 3; echo "$1" > "$D/ended.txt"; rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"stopped","cost":0.21}'; exit 0; }
         trap 'finish term' TERM
-        touch "$D/rented-pod.json"
+        echo '{"id":"abc123","name":"n","state":"ready","gpu":"L40","model":"Qwen/Qwen3.8-27B-FP8","price":0.82,"limit":1.0,"created":'"$(date +%s)"'}' > "$D/rented-pod.json"
         while [ -f "$D/step" ]; do echo '{"event":"remote","state":"starting","pod":"abc123","gpu":"L40","price":0.82,"limit":1.0,"seconds":200,"step":"'"$(cat "$D/step")"'"}'; sleep 0.05; done
-        echo '{"event":"remote","state":"ready","pod":"abc123","gpu":"L40","price":0.82,"limit":1.0,"cost":0.01,"seconds":60}'
+        echo '{"event":"remote","state":"ready","pod":"abc123","gpu":"L40","price":0.82,"limit":1.0,"cost":0.01,"seconds":60,"left":600,"model":"Qwen/Qwen3.8-27B-FP8"}'
         [ -f "$D/crash" ] && exit 3
         [ -f "$D/limit" ] && { echo '{"event":"result","ended":"The spending limit was reached.","cost":1}'; rm -f "$D/rented-pod.json"; echo limit > "$D/ended.txt"; exit 0; }
         trap 'finish closed' USR1
@@ -256,6 +257,121 @@ struct RentedGPUTests {
 
         model.analyze([3])  // the next run is too small, and starts counting again
         try await until { model.job == nil && model.rented.explanation?.contains("This run has 1 image.") == true }
+    }
+
+    // MARK: A pod that waits for the next run
+
+    private static let keeping = ["remote_enabled": "1", "remote_min_images": "2", "remote_keep_minutes": "10"]
+
+    private func kept(_ podKeys: MemoryKeyStore) async throws -> (TestLibrary, AppModel) {
+        let (library, _) = try await prepared(Self.keeping)
+        let model = library.model(keys: MemoryKeyStore(Self.key), podKeys: podKeys)
+        await model.start()
+        return (library, model)
+    }
+
+    private func rent(_ model: AppModel, for ids: [Int64]) async throws {
+        model.analyze(ids, again: true)
+        try await until("asking") { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+    }
+
+    private func count(_ what: String, in library: TestLibrary) -> Int { library.text("calls.txt").components(separatedBy: what).count - 1 }
+
+    @Test(.timeLimit(.minutes(1))) func aKeptPodTakesTheNextRunOfAnySize() async throws {
+        let podKeys = MemoryKeyStore()
+        let (library, model) = try await kept(podKeys)
+        defer { library.remove() }
+        try await rent(model, for: [1, 2])
+        try await until("waiting") { model.notice?.text.contains("waits up to 10 minutes for the next run") == true && model.rented.isWaiting }
+        #expect(podKeys.hasKey && has(library, "rented-pod.json") && !has(library, "ended.txt") && !model.rented.isBusy)
+        #expect(model.rented.agreed.isEmpty && (model.rented.status?.unusedUntil ?? .distantPast) > .now)
+
+        model.analyze([3])  // too small to rent one for
+        try await until("asking again") { model.rented.question != nil }
+        let question = try #require(model.rented.question)
+        #expect(question.isRunning && RentedGPUQuestion.text(question, model).contains("already rented") && model.rented.isBusy)
+        model.rented.answer(question, useGPU: true)
+        try await until("second run") { library.text("agreed.txt") == "3" || library.text("agreed.txt") == "3\n" }
+        try await until("waiting again") { model.job == nil && model.rented.isWaiting }
+        #expect(count("remote run", in: library) == 1 && count("remote check", in: library) == 1)
+
+        model.rented.stop()
+        try await until("deleted") { model.rented.status == nil }
+        #expect(library.text("ended.txt") == "term\n" && !has(library, "rented-pod.json") && !podKeys.hasKey)
+        #expect(model.notice?.text == "The pod is deleted. It cost about $0.21.")
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["stop", "quit"]) func aKeptPodSurvives(_ way: String) async throws {
+        let podKeys = MemoryKeyStore()
+        let (library, model) = try await kept(podKeys)
+        defer { library.remove() }
+        try touch(library, "hold")
+        try await rent(model, for: [1, 2])
+        try await until("ready") { model.rented.status?.state == .ready && model.job != nil && library.text("input-analyze.txt") != "" }
+        #expect(model.quitWarning?.text.contains("stays on for up to 10 minutes") == true)
+        if way == "stop" { model.stopJob() } else { await model.prepareToQuit() }
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until("the job") { model.job == nil }
+        #expect(model.rented.status?.state == .ready && has(library, "rented-pod.json") && !has(library, "ended.txt") && podKeys.hasKey)
+
+        // The next launch finds it, and uses it without renting or looking up a price.
+        let next = library.model(keys: MemoryKeyStore(Self.key), podKeys: podKeys)
+        await next.start()
+        try await until("picked up") { next.rented.isWaiting && next.rented.status?.unusedUntil != nil }
+        #expect(next.rented.isKept && next.rented.status?.pod == "abc123" && next.alert == nil)
+        struct Keys: Decodable { let api_key: String, pod_key: String }
+        let given = try JSONDecoder().decode(Keys.self, from: Data(library.text("input-resume.txt").utf8))
+        #expect(given.api_key == Self.key && given.pod_key == podKeys.read() && !library.text("calls.txt").contains(given.pod_key))
+        try await rent(next, for: [4])
+        try await until("the run") { next.job == nil && next.notice?.text.contains("waits up to") == true }
+        #expect(library.text("input-analyze.txt").contains(given.pod_key) && count("remote run", in: library) == 1)
+        for one in [next, model] {
+            one.rented.stop()
+            try await until("deleted") { one.rented.status == nil }
+        }
+        #expect(!has(library, "rented-pod.json") && !podKeys.hasKey)
+    }
+
+    @Test func aKeptPodThatEndedMeanwhileIsReported() async throws {
+        let podKeys = MemoryKeyStore("p")
+        let (library, _) = try await prepared(Self.keeping)
+        defer { library.remove() }
+        try Data(#"{"id":"abc123","state":"ready","gpu":"L40"}"#.utf8).write(to: library.folder.appending(path: "rented-pod.json"))
+        try touch(library, "gone")
+        let next = library.model(keys: MemoryKeyStore(Self.key), podKeys: podKeys)
+        await next.start()
+        try await until { next.rented.status == nil && next.notice != nil }
+        #expect(next.notice?.text.hasPrefix("The rented GPU from before had ended by itself.") == true && next.alert == nil && !podKeys.hasKey)
+    }
+
+    @Test func anotherModelNeedsAnotherPod() async throws {
+        let (library, model) = try await kept(MemoryKeyStore())
+        defer { library.remove() }
+        try await rent(model, for: [1, 2])
+        try await until("waiting") { model.rented.isWaiting && model.rented.status?.model != nil }
+        model.setSetting("remote_model", "some/other")
+        model.analyze([3, 4])
+        try await until("asking") { model.rented.question != nil }
+        #expect(model.rented.question?.isRunning == false && model.rented.status == nil && library.text("ended.txt") == "term\n")
+        model.rented.question = nil
+    }
+
+    // MARK: Whole images
+
+    @Test func wholeImagesAreAnnouncedPlainly() async throws {
+        let (library, model) = try await prepared(["remote_enabled": "1", "remote_min_images": "2", "remote_whole": "1"])
+        defer { library.remove() }
+        #expect(model.rented.sendsWholeImages && model.rented.sendsFaces)
+        model.analyze([1, 2])
+        try await until { model.rented.question != nil }
+        let text = RentedGPUQuestion.text(try #require(model.rented.question), model)
+        #expect(text.contains("2 whole images and close-ups from them will leave this Mac") && text.contains("every face") && text.contains("deleted when the run ends"))
+        model.rented.question = nil
+
+        let places = CloseUpPlace.read(#"{"whole":{"kind":"full","checks":[{"view":"whole","on":"runpod","sent":true},{"view":"mirrored","on":"runpod","sent":true}]},"crops":[{"kind":"face","checks":[{"on":"runpod","sent":true}]}]}"#)
+        #expect(CloseUpPlace.summary(places) == "Pictures checked on a rented GPU: the whole image and 1 face.")
+        #expect(RentedGPU.closeUpsPerImage(withFaces: true, withWhole: true) == 15)
     }
 
     @Test func aPodLeftByACrashIsDeletedAtLaunch() async throws {

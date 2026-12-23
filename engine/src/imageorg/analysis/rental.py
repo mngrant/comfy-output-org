@@ -2,6 +2,9 @@
 
 A pod costs money until it is deleted, so every way out of `rent` deletes it. If this process is killed, the note on disk
 lets the next start delete it, and the pod also ends itself (see pod/gatekeeper.py).
+
+The one exception is chosen by the person: with `remote_keep_minutes`, a pod outlives the app, so that `resume` can pick
+it up at the next launch. It never lives longer than the same limits allow, because the pod counts the time itself.
 """
 from __future__ import annotations
 
@@ -9,8 +12,10 @@ import base64
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -29,6 +34,7 @@ _TRIES = 6
 _PAUSE = 0.5  # doubles with every try
 _GONE = ("TERMINATED",)
 _WEIGHTS = "/weights"
+_KEPT = "kept"
 
 
 def _number(settings: dict, key: str, low: float, high: float) -> float:
@@ -43,6 +49,15 @@ def _number(settings: dict, key: str, low: float, high: float) -> float:
 
 def template() -> dict:
     return json.loads((Path(__file__).parent / "pod/template.json").read_text())
+
+
+def _program() -> bytes:
+    return (Path(__file__).parent / "pod/gatekeeper.py").read_bytes()
+
+
+def _version() -> str:
+    """A pod runs the program it was started with. After an update of this one, they may not understand each other."""
+    return hashlib.sha256(_program()).hexdigest()[:16]
 
 
 # ---- choosing a GPU ----
@@ -175,17 +190,20 @@ def clean_up(key: str, wait: float = 60) -> dict:
 
 # ---- renting ----
 
-def _create_body(name: str, pod_key: str, gpu: str, settings: dict, lifetime: float, idle: float) -> dict:
+def _create_body(name: str, pod_key: str, gpu: str, settings: dict, lifetime: float, idle: float, silence: float = SILENCE) -> dict:
     plan = template()
     body = plan["request"]
-    program = (Path(__file__).parent / "pod/gatekeeper.py").read_bytes()
+    if image := settings.get("remote_image"):
+        if not re.fullmatch(r"vllm/vllm-openai:[\w.-]{1,100}", image):
+            raise EngineError("The server software for the rented GPU has to be an official vLLM image. Choose one in Settings.")
+        body["image"] = image
     end = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=lifetime)
     body.update(name=name, stopAt=end.strftime("%Y-%m-%dT%H:%M:%SZ"))
     body["gpu"]["id"] = gpu
     body["env"].update(
-        CLOSE_UPS_PROGRAM=base64.b64encode(program).decode(), CLOSE_UPS_KEY=pod_key, CLOSE_UPS_MODEL=settings["remote_model"],
+        CLOSE_UPS_PROGRAM=base64.b64encode(_program()).decode(), CLOSE_UPS_KEY=pod_key, CLOSE_UPS_MODEL=settings["remote_model"],
         CLOSE_UPS_REVISION=settings["remote_model_revision"], CLOSE_UPS_SERVE=json.dumps(plan["serve"]),
-        CLOSE_UPS_SILENCE_SECONDS=str(SILENCE), CLOSE_UPS_IDLE_SECONDS=str(round(idle)), CLOSE_UPS_LIFETIME_SECONDS=str(round(lifetime)))
+        CLOSE_UPS_SILENCE_SECONDS=str(round(silence)), CLOSE_UPS_IDLE_SECONDS=str(round(idle)), CLOSE_UPS_LIFETIME_SECONDS=str(round(lifetime)))
     if settings.get("remote_volume"):
         body["mounts"] = {"network": [{"volumeId": settings["remote_volume"], "path": _WEIGHTS}]}
         body["dataCenterIds"] = [settings["remote_data_center"]]
@@ -223,6 +241,11 @@ class _Watch:
     def __bool__(self) -> bool:
         return self._stopped() or self._gone.is_set()
 
+    @property
+    def lost(self) -> bool:
+        """The app is gone and never said that the pod should go too."""
+        return self._gone.is_set() and not self._stopped()
+
     def sleep(self, seconds: float) -> None:
         end = time.monotonic() + seconds
         while not self and time.monotonic() < end:
@@ -238,6 +261,8 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
     """Owns one pod from creation to deletion. Returns why it ended and about what it cost."""
     limit, idle = _number(settings, "remote_spend_limit", 0.01, 500), _number(settings, "remote_idle_minutes", 1, 60) * 60
     longest, most = _number(settings, "remote_max_minutes", 5, 720) * 60, _number(settings, "remote_max_price", 0.01, 20)
+    keep = _number(settings, "remote_keep_minutes", 0, 120) * 60
+    unused, silence = max(idle, keep), max(SILENCE, keep)
     if len(pod_key) < 32:
         raise EngineError("The rented GPU needs a longer key.")
     if settings.get("remote_volume") and not settings.get("remote_data_center"):
@@ -247,7 +272,8 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
         if old := read_note():
             delete(key, old)
         options = choices(key, settings)
-        note = {"name": pod_name(pod_key), "id": None, "state": "starting", "model": settings["remote_model"], "created": time.time()}
+        note = {"name": pod_name(pod_key), "id": None, "state": "starting", "model": settings["remote_model"], "created": time.time(),
+                "limit": limit, "longest": longest, "unused": unused, "keep": bool(keep), "program": _version()}
         started, price, why, failure, maybe = time.monotonic(), 0.0, "stopped", None, False
         try:
             pod = None
@@ -255,12 +281,12 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
                 if watch:
                     break
                 price = option["price"]
-                note.update(gpu=option["name"], price=price)
+                note.update(gpu=option["name"], price=price, created=time.time())
                 started = time.monotonic()
                 _write_note(note)  # before asking, so a crash in between can't hide a pod
                 maybe = True
                 try:
-                    pod = _create(key, _create_body(note["name"], pod_key, option["gpu"], settings, min(longest, limit / price * 3600), idle))
+                    pod = _create(key, _create_body(note["name"], pod_key, option["gpu"], settings, min(longest, limit / price * 3600), unused, silence))
                     break
                 except RemoteProblem as e:
                     failure, maybe = e, not 400 <= e.status < 500  # refused outright: there is no pod
@@ -272,33 +298,81 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
                 _write_note(note)
                 price = note["price"] = max(price, float(pod.get("cost") or 0))
                 _write_note(note)
-                _tell(state="starting", pod=note["id"], gpu=note["gpu"], price=price, limit=limit, cost=0.0, seconds=0, step=STEPS[0])
+                _tell(state="starting", pod=note["id"], model=note["model"], gpu=note["gpu"], price=price, limit=limit, cost=0.0, seconds=0, step=STEPS[0])
                 if price > most:
                     failure = RemoteProblem(f"Runpod wanted ${price:.2f} an hour, more than your limit, so the pod was deleted again.")
                 else:
-                    why = _look_after(key, pod_key, note, started, price, limit, longest, watch)
+                    why = _look_after(key, pod_key, note, started, watch)
         finally:
             cost = (time.monotonic() - started) / 3600 * price if note["id"] else 0.0
-            _tell(state="ending", gpu=note.get("gpu"), price=price, limit=limit, cost=round(cost, 4))
-            if maybe:
-                delete(key, note)
-            else:
-                note_path().unlink(missing_ok=True)
+            if why != _KEPT:
+                _tell(state="ending", gpu=note.get("gpu"), price=price, limit=limit, cost=round(cost, 4))
+                if maybe:
+                    delete(key, note)
+                else:
+                    note_path().unlink(missing_ok=True)
             cost = (time.monotonic() - started) / 3600 * price if note["id"] else 0.0
         if failure:
             raise failure
-        _tell(state="ended", gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), message=why)
+        _tell(state=_KEPT if why == _KEPT else "ended", gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), message=why)
         return {"ended": why, "cost": round(cost, 4)}
 
 
-def _look_after(key: str, pod_key: str, note: dict, started: float, price: float, limit: float, longest: float, watch: _Watch) -> str:
-    ready, silent, step = False, 0, STEPS[0]
+def _cost(note: dict, started: float) -> float:
+    return round((time.monotonic() - started) / 3600 * note["price"], 4)
+
+
+def resume(key: str, pod_key: str, stopped: Callable[[], bool]) -> dict:
+    """Looks after the pod that an earlier launch of the app kept, or deletes it when it can't be used. Never rents one."""
+    watch = _Watch(stopped)
+    with _only_one(60), _plainly():
+        note = read_note()
+        if not note:
+            return {"ended": "none", "cost": 0.0}
+        started = time.monotonic() - max(0.0, time.time() - float(note.get("created") or 0))
+        why = _KEPT
+        try:
+            why = _unusable(key, pod_key, note) or _look_after(key, pod_key, note, started, watch)
+        except BaseException:
+            why = "stopped"
+            raise
+        finally:
+            if why != _KEPT:
+                _tell(state="ending", gpu=note.get("gpu"))
+                delete(key, note)
+        result = {"ended": why, "cost": _cost(note, started)}
+        _tell(state=why if why == _KEPT else "ended", gpu=note["gpu"], cost=result["cost"], message=why)
+        return result
+
+
+def _unusable(key: str, pod_key: str, note: dict) -> str | None:
+    """Why the pod in the note can't be picked up again."""
+    other = "The rented GPU from before did not fit any more."
+    if not note.get("keep") or not note.get("id") or note.get("state") not in ("starting", "ready") or note["name"] != pod_name(pod_key):
+        return other
+    if note.get("program") != _version():
+        return other
+    try:
+        pod = _look(key, note["id"])
+    except RemoteProblem as e:
+        if e.status in (401, 403):
+            raise
+        return None  # Runpod can't be reached right now. `_look_after` finds out whether that lasts.
+    if pod is None or pod.get("status") in ("EXITED", "ERROR"):
+        return "The rented GPU from before had ended by itself."
+    return None if pod.get("name") == note["name"] else other
+
+
+def _look_after(key: str, pod_key: str, note: dict, started: float, watch: _Watch) -> str:
+    """Watches the pod until something ends it, and says what. `_KEPT` when it should go on without us."""
+    price, limit = note["price"], note["limit"]
+    ready, silent, step, left = note["state"] == "ready", 0, STEPS[0], None
     while not watch:
         seconds = time.monotonic() - started
         cost = seconds / 3600 * price
         if cost + price * (POLL + 10) / 3600 >= limit:  # deleting takes a moment too
             return "The spending limit was reached."
-        if seconds > longest:
+        if seconds > note["longest"]:
             return "The maximum time was reached."
         if not ready and seconds > START_LIMIT:
             return "The rented GPU did not start in time."
@@ -310,6 +384,10 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, price: float
             if not ready and health.get("ready") is True:
                 ready, note["state"] = True, "ready"
                 _write_note(note)
+            if ready and isinstance(idle := health.get("idle"), (int, float)):
+                left = note["unused"] - idle
+                if left <= 2 * POLL:  # just before the pod would end itself
+                    return f"The rented GPU was unused for {round(note['unused'] / 60)} minutes."
         except RemoteProblem as e:
             silent += 1
             if not e.status and "prove" in str(e):
@@ -321,7 +399,7 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, price: float
                     return "The rented GPU ended by itself."
             if ready and silent * POLL > 60:
                 return "The rented GPU stopped answering."
-        _tell(state="ready" if ready else "starting", pod=note["id"], gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), seconds=round(seconds),
-              **({} if ready else {"step": step}))
+        _tell(state="ready" if ready else "starting", pod=note["id"], model=note["model"], gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), seconds=round(seconds),
+              **({"left": round(left)} if ready and left is not None else {} if ready else {"step": step}))
         watch.sleep(POLL)
-    return "stopped"
+    return _KEPT if watch.lost and note["keep"] else "stopped"

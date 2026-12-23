@@ -1,7 +1,7 @@
 """Opt-in: sends close-ups to a GPU you rent on Runpod. The only code in this package that sends anything off this Mac.
 
-What leaves: the pixels of one close-up as a fresh JPEG, and our own fixed question. Never a whole image, a file name,
-a path, a prompt or metadata. Where it may go: Runpod's API, and the one pod this app created. ollama.py is separate and
+What leaves: the pixels of one close-up as a fresh JPEG, and our own fixed question. A whole image, made smaller, only
+with a switch of its own (`remote_whole`). Never a file name, a path, a prompt or metadata. Where it may go: Runpod's API, and the one pod this app created. ollama.py is separate and
 stays limited to this Mac.
 """
 from __future__ import annotations
@@ -132,8 +132,10 @@ def read_note() -> dict | None:
 
 # ---- close-ups ----
 
-def question(kind: str, factor: float) -> tuple[str, dict]:
+def question(kind: str, factor: float, sheet: int | None = 0) -> tuple[str, dict]:
     """The fixed question and answer shape. The image's own prompt is always left out."""
+    if kind == "full":
+        return prompts.full(None, sheet), prompts.FULL_SCHEMA
     return getattr(prompts, kind)(None, factor), getattr(prompts, f"{kind.upper()}_SCHEMA")
 
 
@@ -144,8 +146,8 @@ def clean_jpeg(part: Image.Image) -> bytes:
     return jpeg(bare)
 
 
-def request_body(kind: str, picture: bytes, factor: float) -> dict:
-    text, schema = question(kind, factor)
+def request_body(kind: str, picture: bytes, factor: float, sheet: int | None = 0) -> dict:
+    text, schema = question(kind, factor, sheet)
     return {
         "model": SERVED, "temperature": 0, "seed": 1, "max_tokens": 1500,
         "messages": [
@@ -180,11 +182,12 @@ def fits(value, schema: dict) -> bool:
 class _Question:
     """One close-up on its way. Runs in a thread that can never keep the engine from ending."""
 
-    def __init__(self, pod: dict, key: str, picture: bytes, kind: str, factor: float, gate: threading.Semaphore):
+    def __init__(self, pod: dict, key: str, view: View, gate: threading.Semaphore):
         self.model = pod.get("model")
         self.sent, self.text, self.answer, self.problem, self.seconds = False, "", None, "", 0.0
         self._done, self._end, self._lock = threading.Event(), time.monotonic() + PATIENCE, threading.Lock()
-        self._args = pod["id"], key, request_body(kind, picture, factor), question(kind, factor)[1], gate
+        body = request_body(view.kind, clean_jpeg(view.part), view.factor, view.sheet)
+        self._args = pod["id"], key, body, question(view.kind, view.factor, view.sheet)[1], gate
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
@@ -226,31 +229,49 @@ class _Question:
 
 
 class CloseUps:
-    """Asks the rented GPU, and falls back to this Mac for anything it can't answer.
+    """The rented GPU for a whole run. `begin` gives each image its own `Sending`, so several can be on their way at once.
 
     `save(image_id, crops)` puts on record what is about to leave, before it does. Then the record exists even if the
     engine is killed a moment later. What can't be recorded isn't sent.
     """
 
     def __init__(self, pod_key: str, settings: dict, save: Callable[[int, list[dict]], None] | None = None):
-        self._save, self._image = save, 0
+        self.save, self.key, self._name = save, pod_key, pod_name(pod_key)
+        self.whole = settings.get("remote_whole") == "1"
+        self.kinds = {"hand", "mouth"} | ({"face"} if self.whole or settings.get("remote_faces") == "1" else set()) | ({"full"} if self.whole else set())
+        self.gate = threading.Semaphore(AT_ONCE)
+        self.failures = 0
+
+    def begin(self, image_id: int) -> Sending:
+        """A new image, of which nothing has been sent."""
+        return Sending(self, image_id)
+
+    def pod(self) -> tuple[dict | None, str]:
+        """The pod if it can be asked now, or why it can't."""
+        note = read_note()
+        if self.failures >= _GIVE_UP_AFTER:
+            return None, "The rented GPU failed several times, so it is not used any more."
+        if not note or note["name"] != self._name or note.get("state") == "ending" or not note.get("id"):
+            return None, "There is no rented GPU at the moment."
+        if note.get("state") != "ready":
+            return None, "The rented GPU is still starting."
+        return note, ""
+
+
+class Sending:
+    """One image: asks the rented GPU, and falls back to this Mac for anything it can't answer."""
+
+    def __init__(self, run: CloseUps, image_id: int):
+        self._run, self._image, self.whole = run, image_id, run.whole
         self._sent: dict[tuple, tuple[_Question | None, dict]] = {}  # by close-up and view, everything handed over for this image
-        self._key, self._name = pod_key, pod_name(pod_key)
-        self._kinds = {"hand", "mouth"} | ({"face"} if settings.get("remote_faces") == "1" else set())
-        self._gate = threading.Semaphore(AT_ONCE)
         self._ahead: dict[tuple, _Question] = {}  # by close-up and view
         self._faces: list[Box] = []
         self._told: set[str] = set()
-        self._failures = 0
-
-    def begin(self, image_id: int) -> None:
-        """A new image, of which nothing has been sent."""
-        self._image, self._ahead, self._sent, self._faces, self._told = image_id, {}, {}, [], set()
 
     def start(self, views: list[View], faces: list[Box]) -> None:
-        """Send the image's close-ups now, all at once, while the model on this Mac looks at the whole picture."""
+        """Send the image's pictures now, all at once, while this Mac does something else."""
         self._faces = faces
-        pod, _ = self._pod()
+        pod, _ = self._run.pod()
         if pod:
             self._ahead = self._send(pod, [view for view in views if self._may_go(view)])
 
@@ -271,7 +292,7 @@ class CloseUps:
         if not self._may_go(view):
             told(why="faces")
             return here()
-        asked, (pod, why) = self._ahead.pop(place, None), self._pod()
+        asked, (pod, why) = self._ahead.pop(place, None), self._run.pod()
         if asked is None and pod:
             asked = self._send(pod, [view]).get(place)
             why = "What is sent could not be recorded, so nothing was sent."
@@ -280,17 +301,17 @@ class CloseUps:
             asked.wait()
             check["sent"], why = asked.sent, asked.problem
             if asked.answer is not None:
-                self._failures = 0
+                self._run.failures = 0
                 check.update(on="runpod", model=asked.model)
                 told(seconds=asked.seconds)
                 if heard:
                     for piece in Pieces().feed(asked.text):
                         heard(piece)
                 return asked.answer
-            self._failures += 1
+            self._run.failures += 1
         if tell and why not in self._told:
             self._told.add(why)
-            tell(kind="note", text=f"{why} This Mac checks the close-up instead.")
+            tell(kind="note", text=f"{why} This Mac checks the {'image' if view.kind == 'full' else 'close-up'} instead.")
         told()
         return here()
 
@@ -301,37 +322,27 @@ class CloseUps:
                 record["checks"].append({"view": name, "on": None, "sent": asked.cancel()})
 
     def _may_go(self, view: View) -> bool:
-        if view.kind not in self._kinds:
+        if view.kind not in self._run.kinds:
             return False
-        if view.kind != "hand" or "face" in self._kinds:
+        if view.kind != "hand" or "face" in self._run.kinds:
             return True
         # The whole close-up counts for both of its views. A large face can fill a picture that shows only a small part of it.
         return not any(max(covered(face, part), covered(part, face)) > _FACE_SHARE for face in self._faces for part in (view.frame, view.spot))
-
-    def _pod(self) -> tuple[dict | None, str]:
-        note = read_note()
-        if self._failures >= _GIVE_UP_AFTER:
-            return None, "The rented GPU failed several times, so it is not used any more."
-        if not note or note["name"] != self._name or note.get("state") == "ending" or not note.get("id"):
-            return None, "There is no rented GPU at the moment."
-        if note.get("state") != "ready":
-            return None, "The rented GPU is still starting."
-        return note, ""
 
     def _send(self, pod: dict, views: list[View]) -> dict[tuple, _Question]:
         planned = {_place(v): (None, {"view": v.name, "on": None, "sent": True}) for v in views}
         if not planned:
             return {}
-        if self._save:
+        if self._run.save:
             everything = {**self._sent, **planned}
             try:
-                self._save(self._image, _as_crops([(place, {**check, "sent": True}) for place, (_, check) in everything.items()]))
+                self._run.save(self._image, _as_crops([(place, {**check, "sent": True}) for place, (_, check) in everything.items()]))
             except Exception:  # noqa: BLE001 - whatever is wrong with the library, the picture stays here
                 return {}
         questions = {}
         for view in views:
             place = _place(view)
-            questions[place] = _Question(pod, self._key, clean_jpeg(view.part), view.kind, view.factor, self._gate)
+            questions[place] = _Question(pod, self._run.key, view, self._run.gate)
             self._sent[place] = questions[place], planned[place][1]
         return questions
 

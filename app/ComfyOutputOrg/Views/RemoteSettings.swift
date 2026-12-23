@@ -7,18 +7,31 @@ struct RemoteSettings: View {
     @State private var keyProblem: String?
     @State private var isWarning = false
     @State private var isWarningAboutFaces = false
+    @State private var isWarningAboutWholeImages = false
 
     private var rented: RentedGPU { model.rented }
+    /// What a pod was made with can't change while it exists.
+    private var hasPod: Bool { rented.status != nil || rented.isBusy }
 
     var body: some View {
         Form {
+            if let pod = rented.status {
+                Section {
+                    LabeledContent("A GPU (\(pod.gpu)) is rented") {
+                        Button("Stop and Delete Pod") { rented.stop() }.disabled(pod.state == .ending)
+                    }
+                } footer: {
+                    note("What is grayed out below can be changed once the pod is deleted.")
+                }
+            }
             Section {
                 Toggle("Check close-ups on a rented GPU", isOn: Binding(
                     get: { rented.isOn }, set: { if $0 { isWarning = true } else { model.setSetting("remote_enabled", "0") } }))
                 LabeledContent("Status") { status }
             } footer: {
-                note("Speeds up large analyses. Close-ups of hands (two of each) and mouths go to a computer you rent by the second from Runpod. Whole images, prompts and file names stay on this Mac. A GPU is rented only for runs of \(model.setting("remote_min_images")) images or more. The app asks before each of them, and deletes the rented computer afterwards.")
+                note("Speeds up large analyses. Close-ups of hands (two of each) and mouths go to a computer you rent by the second from Runpod. Prompts and file names always stay on this Mac, and so do whole images unless you choose otherwise below. A GPU is rented only for runs of \(model.setting("remote_min_images")) images or more. The app asks before each of them, and deletes the rented computer afterwards or after the time you choose below.")
             }
+            .disabled(hasPod)
             Section {
                 SecureField(rented.hasKey ? "Replace key" : "Runpod key", text: $newKey, prompt: Text("Paste it here"))
                 if let keyProblem { Text(keyProblem).foregroundStyle(.red) }
@@ -36,39 +49,54 @@ struct RemoteSettings: View {
             } footer: {
                 note("In Runpod, open Settings > API Keys and create a Restricted key that can only read the GPU catalog and read and write Pods. Don’t use one with all permissions. The key is kept in this Mac’s Keychain.")
             }
+            .disabled(hasPod)
             Section {
                 Toggle("Send faces too", isOn: Binding(
-                    get: { model.setting("remote_faces") == "1" }, set: { if $0 { isWarningAboutFaces = true } else { model.setSetting("remote_faces", "0") } }))
+                    get: { rented.sendsFaces }, set: { if $0 { isWarningAboutFaces = true } else { model.setSetting("remote_faces", "0") } }))
+                    .disabled(rented.sendsWholeImages)
+                Toggle("Send whole images too", isOn: Binding(
+                    get: { rented.sendsWholeImages }, set: { if $0 { isWarningAboutWholeImages = true } else { model.setSetting("remote_whole", "0") } }))
             } header: {
                 Text("What may be sent")
             } footer: {
-                note("Hands and mouths are sent when this is off. A cropped face still shows who someone is, so faces stay here unless you turn this on. A hand close-up that clearly shows a face the app found stays here too.")
+                note("Hands and mouths are always sent. A cropped face still shows who someone is, so faces stay here unless you turn this on. A hand close-up that clearly shows a face the app found stays here too.\n\nWhole images are the biggest help: without them, the rented GPU mostly waits for this Mac. They are made smaller first, and include faces.")
             }
+            .disabled(rented.isBusy)
             Section {
                 stepper("Highest price per hour", "remote_max_price", 0.1...5, 0.1) { RentedGPU.money($0) }
-                stepper("Most to spend per run", "remote_spend_limit", 0.25...50, 0.25) { RentedGPU.money($0) }
+                stepper("Most to spend per rental", "remote_spend_limit", 0.25...50, 0.25) { RentedGPU.money($0) }
                 stepper("Longest time", "remote_max_minutes", 10...720, 10) { "\(Int($0)) minutes" }
                 stepper("Delete when unused for", "remote_idle_minutes", 1...30, 1) { AppModel.count(Int($0), "minute") }
+                Picker("Keep for the next run", selection: Binding(get: { model.setting("remote_keep_minutes") }, set: { model.setSetting("remote_keep_minutes", $0) })) {
+                    Text("Don’t keep").tag("0")
+                    ForEach(keepChoices, id: \.self) { Text(AppModel.count($0, "minute")).tag(String($0)) }
+                }
                 stepper("Only offer it from", "remote_min_images", 1...500, 5) { AppModel.count(Int($0), "image") }
             } header: {
                 Text("Limits")
             } footer: {
-                note("The rented computer needs several minutes to start, so small runs are quicker on this Mac.")
+                note("The rented computer needs several minutes to start, so small runs are quicker on this Mac.\n\nA kept computer waits for the next run, even after you quit the app, and costs money while it waits. It is deleted when it was unused for the time you chose, or when a limit is reached. Runs of any size can use it.")
             }
+            .disabled(hasPod)
             Section {
                 DisclosureGroup("Advanced") {
                     field("Model on Hugging Face", "remote_model")
                     field("Model version", "remote_model_revision")
                     field("GPU types, best first", "remote_gpus")
+                    Picker("Server software", selection: Binding(get: { model.setting("remote_image") }, set: { model.setSetting("remote_image", $0) })) {
+                        Text("Standard, 10 GB").tag("")
+                        Text("Smaller download, 8 GB (untested)").tag(Self.smallImage)
+                    }
                     field("Network volume ID", "remote_volume", prompt: "None")
                     field("Data center of the volume", "remote_data_center", prompt: "None")
                 }
             } footer: {
-                note("The standard model needs a GPU with 48 GB. A network volume keeps the model between runs for a monthly fee.")
+                note("The standard model needs a GPU with 48 GB. A network volume keeps the model between runs for a monthly fee. Both kinds of server software do the same. The smaller one should start faster, if Runpod’s computers can unpack it.")
             }
+            .disabled(hasPod)
         }
         .formStyle(.grouped)
-        .disabled(model.phase != .ready || rented.status != nil)
+        .disabled(model.phase != .ready)
         .task { rented.lookForKey() }
         .confirmationDialog("Let close-ups leave this Mac?", isPresented: $isWarning, titleVisibility: .visible) {
             Button("Turn On") { model.setSetting("remote_enabled", "1") }
@@ -82,7 +110,16 @@ struct RemoteSettings: View {
         } message: {
             Text("A cropped face still shows who someone is. Only turn this on if everyone in your images would be fine with that.")
         }
+        .confirmationDialog("Send whole images to the rented GPU?", isPresented: $isWarningAboutWholeImages, titleVisibility: .visible) {
+            Button("Send Whole Images") { model.setSetting("remote_whole", "1") }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The complete picture then leaves this Mac, with every face and everything in the background. It goes to a computer rented from Runpod, and is deleted with it. Prompts, file names and metadata still stay here. Don’t turn this on for images that must not leave this Mac.")
+        }
     }
+
+    static let smallImage = "vllm/vllm-openai:v0.35.0-x86_64-zstd"
+    private var keepChoices: [Int] { Set([5, 10, 20, 30, 60] + (rented.keepMinutes > 0 ? [rented.keepMinutes] : [])).sorted() }
 
     @ViewBuilder private var status: some View {
         if !rented.hasKey {
@@ -134,7 +171,7 @@ struct RentedGPUBadge: View {
                     TimelineView(.periodic(from: status.since, by: 1)) { context in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(title(status)).fontWeight(.medium)
-                            Text("\(Duration.seconds(max(0, context.date.timeIntervalSince(status.since))).formatted(.time(pattern: .minuteSecond))), about \(RentedGPU.money(status.cost(at: context.date))) of at most \(RentedGPU.money(status.limit))")
+                            Text("\(Duration.seconds(max(0, context.date.timeIntervalSince(status.since))).formatted(.time(pattern: .minuteSecond))), about \(RentedGPU.money(status.cost(at: context.date))) of at most \(RentedGPU.money(status.limit))\(deletion(status, at: context.date))")
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
@@ -160,9 +197,16 @@ struct RentedGPUBadge: View {
         }
     }
 
+    private func deletion(_ status: RentedGPU.Status, at now: Date) -> String {
+        guard model.rented.isWaiting, let end = status.unusedUntil else { return "" }
+        return ". Deleted in \(Duration.seconds(max(0, end.timeIntervalSince(now))).formatted(.time(pattern: .minuteSecond))) if it stays unused"
+    }
+
     private func title(_ status: RentedGPU.Status) -> String {
         switch status.state {
         case .starting: "Rented GPU (\(status.gpu)) is starting. \(status.step.number): \(status.step.text)."
+        case .ready where model.rented.isWaiting: "A rented GPU (\(status.gpu)) is waiting for the next run"
+        case .ready where model.rented.sendsWholeImages: "Whole images are being sent to a rented GPU (\(status.gpu))"
         case .ready: "Close-ups are being sent to a rented GPU (\(status.gpu))"
         case .ending: "Deleting the rented GPU…"
         }
@@ -228,7 +272,7 @@ struct RentedGPUPanel: View {
     }
 
     static func counts(_ tally: RentedGPU.Tally) -> String {
-        let kinds = [("hand", "view of hands", "views of hands"), ("mouth", "mouth", "mouths"), ("face", "face", "faces")].compactMap { kind, one, many in
+        let kinds = [("full", "whole image", "whole images"), ("hand", "view of hands", "views of hands"), ("mouth", "mouth", "mouths"), ("face", "face", "faces")].compactMap { kind, one, many in
             tally.sent[kind].map { AppModel.count($0, one, plural: many) }
         }
         let sent = kinds.isEmpty ? "Nothing was sent yet." : "Sent: \(kinds.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))). Answered: \(tally.answered.formatted())."
@@ -241,26 +285,36 @@ struct RentedGPUQuestion: ViewModifier {
     @Environment(AppModel.self) private var model
 
     func body(content: Content) -> some View {
-        content.confirmationDialog("Send close-ups to a rented GPU?", isPresented: Binding(
+        content.confirmationDialog(model.rented.sendsWholeImages ? "Send whole images to a rented GPU?" : "Send close-ups to a rented GPU?", isPresented: Binding(
             get: { model.rented.question != nil }, set: { if !$0 { model.rented.question = nil } }),
             titleVisibility: .visible, presenting: model.rented.question) { question in
-            Button("Rent GPU and Analyze") { model.rented.answer(question, useGPU: true) }
+            Button(question.isRunning ? "Use Rented GPU" : "Rent GPU and Analyze") { model.rented.answer(question, useGPU: true) }
             Button("Analyze on This Mac Only") { model.rented.answer(question, useGPU: false) }
             Button("Cancel", role: .cancel) {}
         } message: { Text(Self.text($0, model)) }
     }
 
     static func text(_ question: RentedGPU.Question, _ model: AppModel) -> String {
-        let faces = model.setting("remote_faces") == "1", limit = Double(model.setting("remote_spend_limit")) ?? 0
-        let each = RentedGPU.closeUpsPerImage(withFaces: faces), images = question.images.count
-        let cost = RentedGPU.estimate(images: images, withFaces: faces, price: question.offer.price, limit: limit)
+        let faces = model.rented.sendsFaces, whole = model.rented.sendsWholeImages, limit = Double(model.setting("remote_spend_limit")) ?? 0
+        let each = RentedGPU.closeUpsPerImage(withFaces: faces, withWhole: whole), images = question.images.count
+        let cost = RentedGPU.estimate(images: images, withFaces: faces, withWhole: whole, price: question.offer.price, limit: limit)
         let low = RentedGPU.money(cost.lowerBound), high = RentedGPU.money(cost.upperBound)
-        return """
+        let what = whole
+            ? "\(AppModel.count(images, "whole image")) and close-ups from them will leave this Mac and go to Runpod. They show every face and everything in the background."
+            : """
             \(AppModel.count(images, "image")) may send close-ups of \(faces ? "faces, hands and mouths" : "hands and mouths") to Runpod. \
             Each hand is sent twice, the second time from closer. That is at most \(each) close-ups per image, \((each * images).formatted()) in total.
+            """
+        let keep = model.rented.keepMinutes
+        let after = keep > 0 ? "it is deleted when it was unused for \(AppModel.count(keep, "minute"))" : "it is deleted when the run ends"
+        if question.isRunning {
+            return "\(what)\n\nThe GPU (\(question.offer.gpu)) is already rented for \(RentedGPU.money(question.offer.price)) an hour. It is never used beyond \(RentedGPU.money(limit)) in all, and \(after)."
+        }
+        return """
+            \(what)
 
             The GPU (\(question.offer.gpu)) costs \(RentedGPU.money(question.offer.price)) an hour. A rough guess for this run is \(low == high ? low : "\(low) to \(high)"). \
-            It is never used beyond \(RentedGPU.money(limit)), and it is deleted when the run ends.
+            It is never used beyond \(RentedGPU.money(limit)), and \(after).
             """
     }
 }

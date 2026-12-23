@@ -1,8 +1,8 @@
 """Image analysis on this Mac. Nothing here sends an image or a result anywhere, with one exception that is off
-until the person turns it on: remote.py can send close-ups to a GPU they rent."""
+until the person turns it on: remote.py can send close-ups, or whole images, to a GPU they rent."""
 from .doctor import doctor_checks, preflight
 from .facemodels import setup_models
 from .ollama import list_vision_models
-from .pipeline import analyze_image
+from .pipeline import Ahead, analyze_image
 
-__all__ = ["analyze_image", "doctor_checks", "list_vision_models", "preflight", "setup_models"]
+__all__ = ["Ahead", "analyze_image", "doctor_checks", "list_vision_models", "preflight", "setup_models"]

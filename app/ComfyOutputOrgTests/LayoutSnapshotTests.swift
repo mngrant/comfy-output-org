@@ -161,10 +161,10 @@ struct LayoutSnapshotTests {
         try await draw(LibraryAwayView(problem: .driveMissing("Private")).environment(model), "library-away", dark: false)
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
 
-        try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1250))
+        try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1450))
     }
 
-    @Test(.enabled(if: directory != nil)) func drawOtherLibraries() async throws {
+    @Test(.enabled(if: directory != nil), .timeLimit(.minutes(2))) func drawOtherLibraries() async throws {
         let renting = try TestLibrary()
         defer { renting.remove() }
         try renting.create { db in
@@ -200,13 +200,25 @@ struct LayoutSnapshotTests {
         while renter.rented.status != nil || renter.job != nil { try await Task.sleep(for: .milliseconds(20)) }
         FileManager.default.createFile(atPath: renting.folder.appending(path: "hold").path, contents: nil)
         let live = renting.folder.appending(path: "live.txt")
-        try Data(String(contentsOf: live, encoding: .utf8).split(separator: "\n").filter { !$0.contains("checked") }.joined(separator: "\n").utf8).write(to: live)
+        try Data(String(contentsOf: live, encoding: .utf8).split(separator: "\n").filter { !$0.contains("checked") }.joined(separator: "\n").appending("\n").utf8).write(to: live)
         renter.analyze([1], again: true)
         while renter.live?.current?.id != 4 { try await Task.sleep(for: .milliseconds(20)) }
         renter.openLive()
         try await draw(RootView().environment(renter), "rented-gpu-not-used", dark: false)
         try FileManager.default.removeItem(at: renting.folder.appending(path: "hold"))
         while renter.job != nil { try await Task.sleep(for: .milliseconds(20)) }
+        renter.setSetting("remote_keep_minutes", "10")
+        renter.setSetting("remote_whole", "1")
+        try FileManager.default.removeItem(at: live)
+        renter.analyze([1, 2], again: true)
+        while renter.rented.question == nil { try await Task.sleep(for: .milliseconds(20)) }
+        renter.rented.answer(try #require(renter.rented.question), useGPU: true)
+        #expect(renter.alert == nil)
+        #expect(NSApp.modalWindow == nil && NSApp.windows.allSatisfy { $0.attachedSheet == nil })
+        while !(renter.rented.isWaiting && renter.job == nil && renter.rented.status?.unusedUntil != nil) { try await Task.sleep(for: .milliseconds(20)) }
+        try await draw(RootView().environment(renter), "rented-gpu-waiting", dark: false)
+        try await draw(RemoteSettings().environment(renter), "rented-gpu-settings-waiting", dark: false, size: CGSize(width: 580, height: 1500))
+        await renter.rented.end()
 
         let empty = try TestLibrary()
         defer { empty.remove() }
@@ -239,9 +251,14 @@ struct LayoutSnapshotTests {
 
     private func draw(_ view: some View, _ name: String, dark: Bool, size: CGSize = CGSize(width: 1360, height: 860)) async throws {
         let window = OffscreenWindow(size: size)
-        defer { window.close() }
+        let host = NSHostingView(rootView: AnyView(view.frame(width: size.width, height: size.height)))
+        defer {
+            host.rootView = AnyView(EmptyView())  // otherwise the screen lives on, and shows the model's next question as a real dialog
+            host.layoutSubtreeIfNeeded()
+            window.close()
+        }
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        window.contentView = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        window.contentView = host
         window.orderFrontRegardless()
         let content = try #require(window.contentView?.superview ?? window.contentView)
         /// `scale` 0.25 is much quicker, and enough to see whether something changed.

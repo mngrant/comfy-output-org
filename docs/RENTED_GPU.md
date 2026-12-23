@@ -5,12 +5,14 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 ## What is sent
 | Sent | Never sent |
 |---|---|
-| Close-ups of hands and mouths, as fresh JPEGs without metadata. Every hand goes twice: once with some space around it, once from closer and mirrored | Whole images |
-| The app's own fixed question | Your prompts, file names, folders, workflows |
-| Faces, only if you turn on **Send faces too** | Your Runpod key (it goes to Runpod's API only, never into the pod) |
+| Close-ups of hands and mouths, as fresh JPEGs without metadata. Every hand goes twice: once with some space around it, once from closer and mirrored | Your prompts, file names, folders, workflows |
+| The app's own fixed question | Your Runpod key (it goes to Runpod's API only, never into the pod) |
+| Faces, only if you turn on **Send faces too** | |
+| Whole images, only if you turn on **Send whole images too**. At most 1536 pixels long, and a second time mirrored when something looks badly wrong | |
 
-- That is at most 10 close-ups per image (4 hands twice, 2 mouths), or 13 with faces.
-- A hand close-up stays on this Mac if it shows more than a quarter of a face, or if a face fills more than a quarter of it. That goes for both of its views. This depends on the app finding the face.
+- That is at most 10 close-ups per image (4 hands twice, 2 mouths), or 13 with faces. Whole images add one or two.
+- **Whole images show everything**: every face and the whole background. With that switch on, all close-ups may go too, whatever they show.
+- Without that switch, a hand close-up stays on this Mac if it shows more than a quarter of a face, or if a face fills more than a quarter of it. That goes for both of its views. This depends on the app finding the face.
 - A cropped face still shows who someone is. A mouth is part of a face, and a hand close-up can show clothing, background, or a face the app did not notice.
 - The connection is encrypted, but it ends at Runpod's web proxy, which runs on Cloudflare. Both could technically see what passes through ([Runpod's description](https://docs.runpod.io/pods/configuration/expose-ports)). The computer belongs to Runpod's Secure Cloud, in data centers, not to a private person.
 - An image's details show what was sent for it in the latest analysis, even if that analysis failed or was cut off.
@@ -25,6 +27,12 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 
 From then on the app asks before every run of 20 images or more. Smaller runs stay on this Mac; **Only offer it from** in the same settings changes that number. The live view shows which pod is in use, what was sent and answered, or why nothing is. Images you add to the queue later are checked on this Mac.
 
+### Whole images
+Without whole images, the rented GPU mostly waits: this Mac looks at each whole image itself, and that takes the longest. With **Send whole images too**, the pod does it, and the app sends up to three images ahead while one is finished. Finding faces and hands, the hand checker and the likeness comparison still run on this Mac. How much faster a run gets has not been measured yet.
+
+### Keeping the pod
+Under **Limits**, **Keep for the next run** lets an unused pod wait for 5 to 60 minutes. The next run starts at once, whatever its size, and also after you quit the app or stop it in Xcode: at the next launch the app looks for the pod it made and goes on with it. It costs its hourly price while it waits. The orange bar shows how long it stays and has the button to delete it now. The limits for money and time apply to the whole life of the pod, not to each run. If the app was updated in a way that changes the program in the pod, the pod is deleted and the next run rents a new one.
+
 ## What it costs
 Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15, 2026 (Secure Cloud, per hour). The app shows the current price before each run.
 
@@ -37,16 +45,16 @@ Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15,
 | RTX 4090 / RTX 3090 (smaller model, see below) | 24 GB | $0.89 / $0.50 |
 
 - You pay from the moment the pod starts, including the start itself. Expect 4 to 10 minutes and $0.05 to $0.15 per start. The first real one took 8 minutes on an RTX 6000 Ada: 5:20 until Runpod had downloaded and unpacked the software, half a minute to download the model, and about 2 minutes to start the server, load the model and warm up. Runpod's console already shows a green light after the first part. The app shows which step it is at. Close-ups are checked on this Mac until it is ready.
-- The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac, while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.34 to $0.68. **These are our estimates**, not measurements.
-- The standard limits are $1.20 an hour, $1.00 per run and 60 minutes. The amount shown is an estimate. Disk space adds less than one cent an hour.
-- Nothing costs anything between runs, unless you add a network volume.
+- The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac (at best 5 when whole images go to the pod too), while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.34 to $0.68. **These are our estimates**, not measurements.
+- The standard limits are $1.20 an hour, $1.00 per rental and 60 minutes. The amount shown is an estimate. Disk space adds less than one cent an hour.
+- Nothing costs anything between runs, unless you keep the pod or add a network volume. A pod that waits 10 minutes on an L40 costs about $0.14.
 
 ## How the pod gets deleted
 Deleted, not just stopped, so nothing keeps costing money:
-- by the app: at the end of the run, on **Stop**, on **Stop and Delete Pod**, when you quit, and when a limit is reached
-- by the engine, if the app crashes
+- by the app: at the end of the run, on **Stop**, on **Stop and Delete Pod**, when you quit, and when a limit is reached. A pod you chose to keep is deleted by the button, when it was unused for the time you chose, and by the limits
+- by the engine, if the app crashes, unless you chose to keep it
 - at the next launch, if both crashed. The app deletes only the pod it noted down, and only if the name matches too
-- by the pod itself: after 3 minutes without hearing from this Mac, after 5 minutes without a close-up, and at the maximum time. This works even if your Mac is off
+- by the pod itself: after 3 minutes without hearing from this Mac, after 5 minutes without a close-up (or, for both, the time you chose to keep it), and at the maximum time. This works even if your Mac is off
 - by Runpod, which stops the pod at the maximum time in any case
 
 If the app says that a pod could not be deleted, open [console.runpod.io](https://console.runpod.io), choose **Pods**, and delete the one whose name starts with `comfy-output-org-`.
@@ -58,6 +66,7 @@ If the app says that a pod could not be deleted, open [console.runpod.io](https:
 |---|---|---|---|
 | **Download the model each time (standard)** | 4 to 10 min | none | slowest start |
 | [Network volume](https://docs.runpod.io/storage/network-volumes) of 40 GB with the model on it | about half a minute less | about $3.60 a month | tied to one data center, which may have no free GPU |
+| **Smaller server software**, under Advanced: 7.9 GB instead of 10 GB, and in a format that [unpacks faster](https://aws.amazon.com/blogs/containers/reducing-aws-fargate-startup-times-with-zstd-compressed-container-images/) | unknown, perhaps 1 to 3 minutes less | none | Runpod does not say whether its computers can unpack it. If they can't, the pod never gets past step 1: delete it and choose the standard again |
 | Own image with the model inside (about 41 GB) | similar to downloading, unless the host has it already | none | has to be published and kept up to date |
 
 To use a network volume, create it in Runpod and enter its ID and data center under **Advanced**. The first run fills it. Runpod's pages disagree on the price ($0.07 or $0.09 per GB each month).
@@ -76,5 +85,8 @@ These can only be checked with a real pod. Keep the Runpod console open.
 6. Start again, and in the live view compare the pod's ID with the console.
 7. Start again and force-quit the app. The pod disappears.
 8. Start again and turn off Wi-Fi once it is ready. After about 3 minutes the pod disappears by itself (check on another device).
-9. The image details say where the close-ups were checked, with two views for each hand, and grades are about the same as before.
-10. The next day, compare the charges under Billing with the guess in the question.
+9. Turn on **Keep for the next run** (10 minutes) and run again. Quit the app when the run is over and open it: the orange bar shows the same pod. Then leave it alone. It disappears from the console after about 10 minutes.
+10. Turn on **Send whole images too** and run the same images again. Compare the time and the grades.
+11. Choose the smaller server software and compare how long step 1 takes.
+12. The image details say where the close-ups were checked, with two views for each hand, and grades are about the same as before.
+13. The next day, compare the charges under Billing with the guess in the question.

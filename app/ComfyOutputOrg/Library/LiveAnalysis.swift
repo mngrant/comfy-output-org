@@ -114,7 +114,12 @@ struct LiveAnalysis: Sendable, Equatable {
     }
 
     private static func place(_ event: JSONValue) -> String {
-        let view = event["part"]?.string != "hand" ? "" : event["view"]?.string == "closer" ? " (closer view)" : " (first view)"
+        let view = switch (event["part"]?.string, event["view"]?.string) {
+        case ("hand", "closer"): " (closer view)"
+        case ("hand", _): " (first view)"
+        case ("full", "mirrored"): " (second look)"
+        default: ""
+        }
         if event["on"]?.string == "runpod" {
             let time = event["seconds"]?.double.map { " in \($0.formatted(.number.precision(.fractionLength(0...1)))) seconds" } ?? ""
             return "Sent to the rented GPU\(view), answered\(time)"

@@ -215,7 +215,7 @@ struct CloseUpPlace: Sendable, Equatable {
     static func read(_ raw: String?) -> [CloseUpPlace] {
         guard let raw, let json = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8)) else { return [] }
         // `interrupted`: sent for a newer analysis that never finished. The grade is from before.
-        return ((json["crops"]?.array ?? []) + (json["interrupted"]?.array ?? [])).flatMap { crop in
+        return ((json["whole"].map { [$0] } ?? []) + (json["crops"]?.array ?? []) + (json["interrupted"]?.array ?? [])).flatMap { crop in
             (crop["checks"]?.array ?? []).map { check in
                 let place: Place = switch check["on"]?.string { case "runpod": .rentedGPU; case "mac": .thisMac; default: .nowhere }
                 return CloseUpPlace(kind: crop["kind"]?.string ?? "", place: place, wasSent: check["sent"]?.bool == true)
@@ -226,19 +226,21 @@ struct CloseUpPlace: Sendable, Equatable {
     /// Nil when nothing is recorded.
     static func summary(_ places: [CloseUpPlace]) -> String? {
         func list(_ some: [CloseUpPlace]) -> String {
-            [("face", "face"), ("mouth", "mouth"), ("hand", "view of hands")].compactMap { kind, name in
+            [("full", "whole image"), ("face", "face"), ("mouth", "mouth"), ("hand", "view of hands")].compactMap { kind, name in
                 let n = some.count { $0.kind == kind }
+                if kind == "full", n > 0 { return "the whole image" }  // a second look shows the same picture
                 return n == 0 ? nil : AppModel.count(n, name, plural: kind == "hand" ? "views of hands" : nil)
             }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
         }
         let away = places.filter { $0.place == .rentedGPU }, here = places.filter { $0.place == .thisMac }
         let unused = places.filter { $0.wasSent && $0.place != .rentedGPU }
         guard !places.isEmpty else { return nil }
-        if away.isEmpty, here.isEmpty { return "Close-ups were sent to a rented GPU, but the answers weren’t used: \(list(unused))." }
+        let what = places.contains { $0.kind == "full" } ? "Pictures" : "Close-ups"
+        if away.isEmpty, here.isEmpty { return "\(what) were sent to a rented GPU, but the answers weren’t used: \(list(unused))." }
         var parts: [String] = []
         if !away.isEmpty { parts.append("checked on a rented GPU: \(list(away))") }
         if !here.isEmpty { parts.append("checked on this Mac: \(list(here))") }
-        return "Close-ups " + parts.joined(separator: "; ") + "." + (unused.isEmpty ? "" : " Sent, but the answer wasn’t used: \(list(unused)).")
+        return "\(what) " + parts.joined(separator: "; ") + "." + (unused.isEmpty ? "" : " Sent, but the answer wasn’t used: \(list(unused)).")
     }
 }
 

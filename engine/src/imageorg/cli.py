@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import signal
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -46,6 +48,9 @@ def _insert_issues(conn, image_id: int, issues: list[dict]) -> None:
                      (image_id, *(x.get(k) for k in ("category", "severity", "confidence", "description", "detector", "x", "y", "w", "h"))))
 
 
+_CUT_SHORT = "The analysis was stopped before it finished."
+
+
 def _record_sent(conn, image_id: int, crops: list[dict]) -> None:
     """Called just before close-ups leave this Mac. The finished analysis replaces it. If there never is one, because the
     engine was killed or Ollama stopped, the image counts as failed and is tried again next time. An earlier grade stays."""
@@ -58,7 +63,17 @@ def _record_sent(conn, image_id: int, crops: list[dict]) -> None:
         conn.execute("UPDATE analyses SET raw_json=? WHERE image_id=?", (json.dumps({**raw, "interrupted": crops}, ensure_ascii=False), image_id))
         return
     save_analysis(conn, image_id, {"issues": [], "analysis": {
-        "error": "The analysis was stopped before it finished.", "likeness_reason": "The image could not be analyzed", "raw_json": json.dumps({"crops": crops})}})
+        "error": _CUT_SHORT, "likeness_reason": "The image could not be analyzed", "raw_json": json.dumps({"crops": crops})}})
+
+
+def _forget_sent(conn, image_id: int) -> None:
+    """Takes back `_record_sent` when nothing had left after all."""
+    old = conn.execute("SELECT grade, error, raw_json FROM analyses WHERE image_id=?", (image_id,)).fetchone()
+    if old and old["error"] == _CUT_SHORT:
+        conn.execute("DELETE FROM analyses WHERE image_id=?", (image_id,))
+    elif old and "interrupted" in (raw := json.loads(old["raw_json"] or "{}")):
+        del raw["interrupted"]
+        conn.execute("UPDATE analyses SET raw_json=? WHERE image_id=?", (json.dumps(raw, ensure_ascii=False), image_id))
 
 
 def _live(image_id: int, path: str):
@@ -95,6 +110,26 @@ def cmd_analyze(conn, a) -> dict | None:
     emit("start", command="analyze", total=len(todo))
     if todo:
         analysis.preflight(settings)
+    ahead = analysis.Ahead(away) if away and away.whole else None
+    try:
+        finished = _analyze_all(conn, a, settings, todo, waiting, away, agreed, ahead)
+    finally:
+        # Images that were on their way when the run ended or that were taken out of the queue. What left stays on record.
+        for iid, crops in (ahead.close() if ahead else {}).items():
+            _record_sent(conn, iid, crops) if crops else _forget_sent(conn, iid)
+    if finished is None:
+        return None
+    good, failed = finished
+    return {"analyzed": good, "failed": failed, "skipped": sum(not ok for ok in usable.values()), "seconds": round(time.time() - started, 1)}
+
+
+def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, away, agreed: frozenset[int], ahead) -> tuple[int, int] | None:
+    """How many worked and how many failed. None when it was stopped."""
+    from . import analysis
+
+    def image(iid: int):
+        return conn.execute("SELECT * FROM images WHERE id=?", (iid,)).fetchone()
+
     handled: set[int] = set()
     good = failed = 0
     while todo:
@@ -103,8 +138,10 @@ def cmd_analyze(conn, a) -> dict | None:
             return None
         iid = todo.pop(0)
         handled.add(iid)
-        row = conn.execute("SELECT * FROM images WHERE id=?", (iid,)).fetchone()
-        result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]), **({"away": away} if iid in agreed else {}))
+        row = image(iid)
+        if ahead:
+            ahead.plan([row if i == iid else image(i) for i in [iid, *todo[:ahead.IMAGES]] if i in agreed])
+        result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]), **({"away": away, "ahead": ahead} if iid in agreed else {}))
         save_analysis(conn, iid, result)
         if err := result["analysis"].get("error"):
             failed += 1
@@ -121,7 +158,7 @@ def cmd_analyze(conn, a) -> dict | None:
             except EngineError:
                 pass  # keep going with the list from before
         emit("progress", done=len(handled), total=len(handled) + len(todo), path=row["path"], image_id=iid)
-    return {"analyzed": good, "failed": failed, "skipped": sum(not ok for ok in usable.values()), "seconds": round(time.time() - started, 1)}
+    return good, failed
 
 
 def _close_ups(conn, a, settings: dict):
@@ -130,11 +167,21 @@ def _close_ups(conn, a, settings: dict):
         return None, frozenset()
     from .analysis import remote
     pod_key = keys().get("pod_key")
-    return (remote.CloseUps(pod_key, settings, lambda iid, crops: _record_sent(conn, iid, crops)), frozenset(db.read_ids(conn, a.remote))) if pod_key else (None, frozenset())
+    if not pod_key:
+        return None, frozenset()
+    here, where = threading.get_ident(), conn.execute("PRAGMA database_list").fetchone()["file"]
+
+    def save(iid: int, crops: list[dict]) -> None:
+        if threading.get_ident() == here:
+            return _record_sent(conn, iid, crops)
+        with contextlib.closing(db.connect(where)) as own:  # a connection belongs to one thread
+            _record_sent(own, iid, crops)
+
+    return remote.CloseUps(pod_key, settings, save), frozenset(db.read_ids(conn, a.remote))
 
 
 def cmd_remote(conn, a) -> dict:
-    """The pod itself. `run` keeps going until it is stopped, its standard input closes, or a limit is reached."""
+    """The pod itself. `run` and `resume` keep going until they are stopped, their standard input closes, or a limit is reached."""
     from .analysis import remote, rental
 
     key = keys()
@@ -142,6 +189,8 @@ def cmd_remote(conn, a) -> dict:
         raise EngineError("There is no Runpod key yet. Add it in Settings.")
     if a.action == "stop":  # needs no library, so a locked or damaged one can't keep a pod running
         return rental.clean_up(key["api_key"])
+    if a.action == "resume":
+        return rental.resume(key["api_key"], key.get("pod_key", ""), stopped)
     settings = db.settings(conn)
     conn.close()  # a pod can take an hour, and the library's disk may have to be ejected
     if a.action == "check":
@@ -282,7 +331,7 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--model")
     q.add_argument("--limit", type=int)
     q.add_argument("--remote", metavar="IDS_FILE", help="only for these images, close-ups may go to the rented GPU; the pod's key comes on standard input")
-    add("remote", help="rent, delete or check a GPU on Runpod; keys come on standard input").add_argument("action", choices=("run", "stop", "check"))
+    add("remote", help="rent, delete or check a GPU on Runpod; keys come on standard input").add_argument("action", choices=("run", "resume", "stop", "check"))
     q = add("plan")
     q.add_argument("--template", required=True)
     q.add_argument("--dest", required=True)
@@ -312,7 +361,7 @@ def run(a) -> dict | None:
     if a.command == "models":
         from . import analysis
         return {"models": analysis.list_vision_models()}
-    if a.command == "remote" and a.action == "stop":
+    if a.command == "remote" and a.action in ("stop", "resume"):
         return cmd_remote(None, a)
     conn = db.connect(a.db)
     try:

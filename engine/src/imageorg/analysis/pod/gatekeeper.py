@@ -96,7 +96,9 @@ class Door(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.allowed():
             if self.path == "/health":
-                self.answer(200, json.dumps({"ready": ready, "step": step, "model": MODEL}).encode())
+                with lock:
+                    idle = round(time.monotonic() - asked, 1) if ready and not busy else 0
+                self.answer(200, json.dumps({"ready": ready, "step": step, "idle": idle, "model": MODEL}).encode())
             else:
                 self.answer(404, b"{}")
 

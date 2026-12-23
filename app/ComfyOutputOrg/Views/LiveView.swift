@@ -61,7 +61,7 @@ struct LiveView: View {
                 Label(live.modelName, systemImage: "cpu")
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .help("The vision model in use. It runs on this Mac. Change it in Settings. Close-ups go to a rented GPU only while the orange bar says so.")
+                    .help("The vision model in use. It runs on this Mac. Change it in Settings. Pictures go to a rented GPU only while the orange bar says so.")
             } else {
                 Spacer()
             }
@@ -159,7 +159,7 @@ private struct LiveQueue: View {
             Spacer(minLength: 4)
             if model.rented.status != nil, model.rented.agreed.contains(item.id) {
                 Image(systemName: "network").foregroundStyle(.orange)
-                    .help("Close-ups of this image may be sent to the rented GPU")
+                    .help(model.rented.sendsWholeImages ? "This image may be sent to the rented GPU" : "Close-ups of this image may be sent to the rented GPU")
                     .accessibilityLabel("May use the rented GPU")
             }
             Button("Analyze \(item.filename) Next", systemImage: "arrow.up.to.line") { model.analyzeNext(item.id) }

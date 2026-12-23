@@ -41,7 +41,7 @@ macOS ties folder permissions to an app's signature. By default the app is signe
 Don't choose a team in Xcode's Signing settings, because that writes it into the project file.
 
 ## What it promises
-- Images never leave the Mac, unless you turn on **Settings > Rented GPU**. Then close-ups of hands and mouths go to a computer you rent, never whole images, prompts or file names. It is off by default and asks before every run. [How it works and what it costs](docs/RENTED_GPU.md).
+- Images never leave the Mac, unless you turn on **Settings > Rented GPU**. Then close-ups of hands and mouths go to a computer you rent. Whole images go only with a switch of their own, prompts and file names never. All of it is off by default and asks before every run. [How it works and what it costs](docs/RENTED_GPU.md).
 - Ollama's cloud models and remote servers are refused.
 - Files move only after you preview the layout and press Move. The Trash button moves only images you marked Reject, including ones that are only in iCloud. Both moves and Trash can be undone.
 - **Extra copies:** Organize can also move extra copies of the same image to the Trash, across all the folders you added. The preview lists each one. A copy goes only after its full contents match the one that stays, and Undo brings it back. Images that are only in iCloud are recognized as copies when Comfy Cloud named them; others are recognized once they have been downloaded.
