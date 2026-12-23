@@ -202,10 +202,11 @@ def require_model(name: str, *, refresh: bool = False, needs: tuple[str, ...] = 
     _approved.add(key)
 
 
-def decide(model: str, state: str, image: bytes, questions: dict) -> dict:
-    """Yes-or-no questions about one image for a decision model. The answers are probabilities."""
+def decide(model: str, state: str, image: bytes, questions: dict, unload: bool = False) -> dict:
+    """Yes-or-no questions about one image for a decision model. The answers are probabilities. `unload` frees its memory afterwards."""
     return _request("/v1/systemone", {
-        "model": model, "state": state, "images": [base64.b64encode(image).decode()], "questions": questions}, timeout=_TIMEOUT)
+        "model": model, "state": state, "images": [base64.b64encode(image).decode()], "questions": questions,
+        **({"keep_alive": 0} if unload else {})}, timeout=_TIMEOUT)
 
 
 def ask(model: str, system: str, prompt: str, image: bytes, schema: dict,

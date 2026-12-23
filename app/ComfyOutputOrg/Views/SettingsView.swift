@@ -6,6 +6,7 @@ struct SettingsView: View {
             Tab("General", systemImage: "gearshape") { GeneralSettings() }
             Tab("Grading", systemImage: "checkmark.seal") { GradingSettings() }
             Tab("Source Photos", systemImage: "person.crop.square") { SourceSettings() }
+            Tab("Library", systemImage: "lock.rectangle.stack") { LibrarySettings() }
             Tab("Rented GPU", systemImage: "network") { RemoteSettings() }
             Tab("Health Check", systemImage: "stethoscope") { HealthPane() }
         }
@@ -41,7 +42,7 @@ private struct GeneralSettings: View {
                     Text("Don’t save").tag("off")
                 }
             } footer: {
-                Text("A sidecar is a small file with the grade, issues, settings and your review. It moves with its image.")
+                Text("A sidecar is a small text file with the prompt, grade, issues and your review. It moves with its image, and anyone who can open the folder can read it.")
                     .foregroundStyle(.secondary)
             }
             Section {
@@ -51,11 +52,6 @@ private struct GeneralSettings: View {
             } footer: {
                 Text("Copies are kept in the library on this Mac, so likeness can still be graded if the original is moved.")
                     .foregroundStyle(.secondary)
-            }
-            Section("Library") {
-                LabeledContent("Location") {
-                    Text(model.location.home.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                }
             }
         }
         .formStyle(.grouped)
@@ -94,7 +90,7 @@ private struct GradingSettings: View {
                     get: { model.setting("hand_model") != "off" },
                     set: { model.setSetting("hand_model", $0 ? AppModel.handChecker : "off") }))
             } footer: {
-                Text("A second model that only judges whether a hand looks right. It runs on this Mac and needs about 26 GB of memory while images are analyzed. If it isn’t installed, hands are checked by the vision model alone. Health Check shows whether it is there.").foregroundStyle(.secondary)
+                Text("A second model that only judges whether a hand looks right. It runs on this Mac and needs about 30 GB of memory while images are analyzed. If it isn’t installed, hands are checked by the vision model alone. Health Check shows whether it is there.").foregroundStyle(.secondary)
             }
             Section {
                 threshold("Pass at or above", key: "pass_at", range: 1...100, step: 1, digits: 0)

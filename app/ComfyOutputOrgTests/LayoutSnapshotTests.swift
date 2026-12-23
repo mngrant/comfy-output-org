@@ -115,8 +115,11 @@ struct LayoutSnapshotTests {
         END
         echo '{"event":"result","moves":3}'
         """#)
-        UserDefaults.standard.setVolatileDomain(["organizeDestination": "/Pictures/Sorted"], forName: UserDefaults.argumentDomain)
+        model.organizeChoice.destination = "/Pictures/Sorted"
         try await draw(OrganizeSheet(ids: [1, 2, 3], previewsAtOnce: true).environment(model), "organize-preview", dark: false, size: CGSize(width: 760, height: 640))
+        try await draw(LibrarySettings().environment(model), "library-settings", dark: false, size: CGSize(width: 580, height: 480))
+        try await draw(LibraryMoveSheet(kind: .encrypt).environment(model), "encrypt", dark: false, size: CGSize(width: 540, height: 620))
+        try await draw(LockedView(problem: .needsPassword).environment(model), "locked", dark: false)
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
 
         try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1250))

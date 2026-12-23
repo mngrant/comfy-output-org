@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import db, grouping, workflow
-from .common import EngineError, emit, home, is_dataless
+from .common import EngineError, emit, is_dataless, library
 
 IMAGE_EXTS = {"png", "jpg", "jpeg", "webp"}
 IMAGE_COLUMNS = ("root_id path filename folder ext size_bytes width height mtime created_at sha256 status has_workflow is_composite "
@@ -205,7 +205,7 @@ def index(conn, paths: list[str], source_dirs: list[str], include_cloud: bool, s
 # ---------- source photos ----------
 
 def _vault(path: str, sha: str) -> str:
-    dst = home() / "sources" / f"{sha}{Path(path).suffix.lower()}"
+    dst = library() / "sources" / f"{sha}{Path(path).suffix.lower()}"
     if not dst.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_suffix(dst.suffix + ".part")
@@ -350,7 +350,7 @@ def resolve_sources(conn, keep_copies: bool, stopped=lambda: False) -> None:
             if status == "missing" and not generic and len({k[1] for k in kept.get(name, ())}) == 1:
                 path, sha = next(iter(kept[name]))
                 status = "found"
-            if status == "found" and keep_copies and path and not _within(path, str(home() / "sources")):
+            if status == "found" and keep_copies and path and not _within(path, str(library() / "sources")):
                 try:
                     path = _vault(path, sha)
                 except OSError as e:

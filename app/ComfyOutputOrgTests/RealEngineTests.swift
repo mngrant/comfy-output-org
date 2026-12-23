@@ -7,7 +7,7 @@ import Testing
 /// Uses the project's engine, or the one in TEST_RUNNER_IMAGEORG_TEST_ENGINE when that is set for xcodebuild.
 @MainActor
 struct RealEngineTests {
-    private nonisolated static var engine: URL? {
+    nonisolated static var engine: URL? {
         let chosen = ProcessInfo.processInfo.environment["IMAGEORG_TEST_ENGINE"].map { URL(fileURLWithPath: $0) }
         return (chosen ?? EngineLocation.builtIn).flatMap { FileManager.default.isExecutableFile(atPath: EngineLocation.executable(in: $0).path) ? $0 : nil }
     }
@@ -36,6 +36,8 @@ struct RealEngineTests {
         if model.phase == .starting { model.stopJob() }
         try #require(model.phase == .ready, "The engine didn't start. If macOS asked to let Comfy Output Org use your Desktop, choose Allow, then run the tests again.")
         await model.settle()
+        #expect(model.setting("sidecar_location") == "off")  // new libraries save none unless asked
+        model.setSetting("sidecar_location", "beside")
         await model.index([pictures.path])
         try #require(model.alert == nil, "\(model.alert?.text ?? "")")
         #expect(model.items.count == 3 && model.roots.map(\.path) == [pictures.path])

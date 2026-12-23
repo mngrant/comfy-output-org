@@ -7,7 +7,7 @@ You need a Mac with macOS 15 or later, Xcode, [uv](https://docs.astral.sh/uv/) a
 
 ```sh
 ollama pull qwen3.8:27b-mxfp8        # the default vision model; choose another in Settings
-ollama pull clef-2:35b-a3b-nvfp4     # optional, 35 GB: a second opinion on hands
+ollama pull clef-2:35b-a3b-nvfp4     # optional: a second opinion on hands (35 GB on disk, 30 GB of memory)
 cd engine
 uv sync --python 3.12
 .venv/bin/imageorg setup             # downloads the face models once
@@ -51,12 +51,28 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 - Likeness is graded only when the source photo is a certain match. Otherwise the app says why it was not graded.
 - Face embeddings are used in memory and never saved.
 
+## Encrypting the library
+The library holds your prompts, descriptions, grades, reviews and copies of your source photos. To protect it with a password, open **Settings > Library** and choose **Turn On Encryption…**. One sheet does the whole job:
+
+1. Choose where the library goes: this Mac or an external drive. iCloud Drive, other synced folders and network drives are refused.
+2. Save the recovery password it shows you, for example in a password manager. This Mac's Keychain remembers it, so you normally never type it. **Without the Keychain and the recovery password, nobody can open the library, including you.** If you press Copy, the password stays on this Mac's clipboard for a minute at most.
+3. The app copies the library, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. Then the old library and the existing sidecar files go to the Trash, unless you untick that. Sidecars that say something the library doesn't are kept and listed.
+4. Empty the Trash to finish. Backups such as Time Machine may still hold older copies.
+
+Good to know:
+- **Your images are not encrypted**, only the library. ComfyUI also saves the prompt inside most images.
+- The library is open while the app is open, and locked when you quit. While it is open, programs running under your account can read it.
+- Quit the app before you unplug the drive. If the drive is missing at launch, the app says so and waits. It never starts an empty library instead.
+- On another Mac, choose **Open an Encrypted Library…** in Settings > Library and enter the recovery password.
+- The same tab moves the library elsewhere or turns encryption off again.
+- If you build the app without signing it, macOS may ask for Keychain access after each rebuild. See [above](#stop-repeated-permission-questions).
+
 ## Improving likeness coverage
 ComfyUI saves only the *filename* of each source photo. Add the folders holding your source photos under **Source Photos** in the sidebar; images are matched right away. Images analyzed before that need Analyze > Analyze Selection Again to get a likeness grade. Comfy Cloud renames source photos to a fingerprint of their contents (64 letters and numbers). The app recognizes those photos by their contents, whatever they are called on your Mac, so the first Refresh after adding a folder reads every photo in it once. Photos that are only in iCloud, or that were edited since, can't be matched this way.
 
 To see a source photo, select an image, or group by Source Image. **Show in Finder** opens the original.
 
-Matched photos are copied to `~/Library/Application Support/ImageOrg/sources`, so later cleanups do not break the match.
+Matched photos are copied to the `sources` folder next to the library file, so later cleanups do not break the match.
 
 ## Images in iCloud
 - **Previews:** iCloud keeps a thumbnail of files over 1 MB, and the app shows that without downloading the original. For smaller files, macOS may download the file itself. If larger files start arriving because of previews, the app pauses previews and says so.
@@ -78,8 +94,9 @@ The first of these that gives a readable name. No face recognition or image anal
 | | |
 |---|---|
 | Library | `~/Library/Application Support/ImageOrg/library.sqlite` |
+| Encrypted library | `Comfy Output Org Library.sparsebundle` in the folder you chose. While the app is open, its contents are at `~/Library/Application Support/ImageOrg/Unlocked/Library` |
 | Face models | `~/Library/Application Support/ImageOrg/models` |
-| Sidecars | `IMAGE.png.imageorg.json` beside each image (Settings can hide or turn these off) |
+| Sidecars | Off for new libraries. When on, `IMAGE.png.imageorg.json` beside each image or in a hidden folder. These are plain text, and anyone who can open the folder can read them |
 | Design and contract | `docs/CONTRACT.md` |
 | Public test images | `samples/` (from ComfyUI's official examples; not checked in) |
 

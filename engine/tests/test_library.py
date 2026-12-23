@@ -490,6 +490,9 @@ def test_cli_analyze_saves_and_resumes(tmp_path, monkeypatch, events):
     make_png(tmp_path / "out/b.png", color=(3, 3, 3))
     d = str(tmp_path / "c.sqlite")
     assert cli.main(["--db", d, "index", str(tmp_path / "out")]) == 0
+    c = db.connect(d)
+    c.execute("INSERT OR REPLACE INTO settings VALUES ('sidecar_location','beside')")
+    c.close()
     fake_analysis(monkeypatch, lambda c, row, s, q, tell: {
         "analysis": {"grade": None if row["filename"] == "b.png" else 91, "error": "Could not grade" if row["filename"] == "b.png" else None},
         "issues": [{"category": "hands", "severity": 4, "confidence": .9, "description": "Six fingers", "detector": "vlm:hand"}]})

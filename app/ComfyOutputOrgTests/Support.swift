@@ -52,7 +52,7 @@ struct TestLibrary {
     func model(keys: any KeyStore = MemoryKeyStore()) -> AppModel {
         let defaults = MemoryDefaults()
         defaults.set(engine.path, forKey: EngineLocation.defaultsKey)
-        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys)
+        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys, passwords: FakePasswords())
     }
 }
 
@@ -82,6 +82,8 @@ final class MemoryDefaults: UserDefaults, @unchecked Sendable {
     override func double(forKey key: String) -> Double { values[key] as? Double ?? 0 }
     override func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
     override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func removeObject(forKey key: String) { values[key] = nil }
+    var stored: String { "\(values)" }
     override func set(_ value: Double, forKey key: String) { values[key] = value }
     override func set(_ value: Bool, forKey key: String) { values[key] = value }
 }

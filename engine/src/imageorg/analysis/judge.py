@@ -31,7 +31,11 @@ _WHAT = {
 }
 BROKEN = 0.6  # from this doubt on, a hand counts as broken
 
+# Ollama keeps every picture this model has seen: about 0.2 GB each, 88 GB after a long run. Starting afresh takes 3 seconds.
+_FRESH_AFTER = 40
+
 _missing: set[str] = set()
+_looks = 0
 
 
 def available(model: str) -> bool:
@@ -50,11 +54,13 @@ def look(model: str, view: View) -> dict[str, float] | None:
     """The probability of a yes for each question, or None when there is no usable answer."""
     if not available(model):
         return None
-    picture = jpeg(view.part)
+    global _looks
+    _looks += 1
+    picture, unload = jpeg(view.part), _looks % _FRESH_AFTER == 0
 
     def ask(questions: dict[str, str]) -> dict[str, float] | None:
         try:
-            reply = ollama.decide(model, _STATE, picture, {k: {"type": "noul", "instructions": q} for k, q in questions.items()})
+            reply = ollama.decide(model, _STATE, picture, {k: {"type": "noul", "instructions": q} for k, q in questions.items()}, unload)
             found = {k: float(reply["answers"][k]["noul"]) for k in questions}
         except (ollama.BadReply, EngineError, LookupError, TypeError, ValueError):
             return None

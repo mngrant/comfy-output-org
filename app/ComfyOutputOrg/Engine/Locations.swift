@@ -4,7 +4,18 @@ import Foundation
 /// The folder keeps the app’s first name, “ImageOrg”, so existing libraries still open.
 struct LibraryLocation: Sendable, Equatable {
     let home: URL
-    let database: URL
+    private(set) var database: URL
+    /// `IMAGEORG_DB` names one exact file, so encryption doesn't apply.
+    let isFixed: Bool
+
+    /// Where the library is right now: the support folder, or the opened encrypted volume.
+    var library: URL { database.deletingLastPathComponent() }
+
+    func with(library folder: URL) -> LibraryLocation {
+        var new = self
+        new.database = folder.appending(path: "library.sqlite")
+        return new
+    }
 
     init(environment: [String: String] = ProcessInfo.processInfo.environment) {
         if let override = environment["IMAGEORG_HOME"], !override.isEmpty {
@@ -14,8 +25,10 @@ struct LibraryLocation: Sendable, Equatable {
         }
         if let override = environment["IMAGEORG_DB"], !override.isEmpty {
             database = URL(fileURLWithPath: override)
+            isFixed = true
         } else {
             database = home.appending(path: "library.sqlite")
+            isFixed = false
         }
     }
 }

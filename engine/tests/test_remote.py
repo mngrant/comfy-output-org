@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageChops, ImageOps, ImageStat
 
-from imageorg import cli, db
+from imageorg import cli, common, db
 from imageorg.analysis import analyze_image, likeness, pipeline, prompts, remote, rental, vision
 from imageorg.common import DEFAULTS, EngineError
 from test_analysis import CLEAN, MODEL, FakeOllama, issue
@@ -741,6 +741,16 @@ def test_deleting_a_pod_needs_no_library(runpod, tmp_path, events):
     with standard_input({"api_key": API_KEY}):
         assert cli.main(["--db", str(tmp_path / "broken.sqlite"), "remote", "stop"]) == 0
     assert events()[-1]["deleted"] == 1 and deleted(runpod)
+
+
+def test_a_pod_is_deleted_while_the_encrypted_library_is_locked(runpod, events):
+    pod_is(runpod)
+    common.home().mkdir(parents=True, exist_ok=True)
+    (common.home() / "library.json").write_text('{"version": 1, "id": "x", "container": "/Volumes/Away/Library.sparsebundle"}')
+    with standard_input({"api_key": API_KEY}):
+        assert cli.main(["remote", "stop"]) == 0
+    assert events()[-1]["deleted"] == 1 and deleted(runpod)
+    assert not common.mount_point().exists()  # and no empty library was started in its place
 
 
 def test_a_crash_before_the_id_was_known(runpod):

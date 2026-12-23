@@ -150,7 +150,7 @@ final class RentedGPU {
         do {
             let new = SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
             let input = line(["api_key": try accountKey(), "pod_key": new])
-            agreedFile = try AppModel.writeIDs(question.images)
+            agreedFile = try model.writeIDs(question.images)
             podKey = new
             status = Status(gpu: question.offer.gpu, price: question.offer.price, limit: Double(model.setting("remote_spend_limit")) ?? 0)
             watching = Task { await watch(input) }

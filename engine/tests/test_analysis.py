@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFilter
 import imageorg
 from imageorg.analysis import analyze_image, doctor_checks, facemodels, findings, grading, judge, likeness, list_vision_models
 from imageorg.analysis import ollama, pipeline, preflight, prompts, vision
-from imageorg.analysis.images import ImageProblem, clamp_box, from_crop, load_rgb, sharpness
+from imageorg.analysis.images import ImageProblem, View, clamp_box, from_crop, load_rgb, sharpness
 from imageorg.common import DEFAULTS, EngineError
 
 MODEL = "local-vision"
@@ -499,6 +499,15 @@ def test_hands_are_checked_as_before_without_a_hand_checker(conn, picture, fake,
     fake.replies = [CLEAN, {"hands": [], "issues": []}]
     result = analyze_image(conn, add(conn, picture), {**SETTINGS, "hand_model": chosen})
     assert not fake.opinions and len(fake.chats) == 3 and "judge" not in json.loads(result["analysis"]["raw_json"])["crops"][0]
+
+
+def test_hand_checker_is_unloaded_now_and_then(fake, monkeypatch):
+    fake.models[CHECKER] = {"capabilities": ["decision", "vision"]}
+    monkeypatch.setattr(judge, "_looks", 0)
+    view = View("hand", "closer", None, None, Image.new("RGB", (8, 8)), 1.0)
+    for _ in range(2 * judge._FRESH_AFTER):
+        assert judge.look(CHECKER, view)
+    assert [n for n, o in enumerate(fake.opinions, 1) if o.get("keep_alive") == 0] == [judge._FRESH_AFTER, 2 * judge._FRESH_AFTER]
 
 
 def test_older_fused_finger_claims_count_less_when_the_fingers_were_counted():

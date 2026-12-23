@@ -1,26 +1,39 @@
 """Database access. The engine creates and migrates the schema; the app only reads it and writes reviews/settings."""
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
-from .common import DEFAULTS, EngineError, home
+from .common import DEFAULTS, LOCKED, EngineError, library, mount_point
 
 SCHEMA_VERSION = 1
 
 
 def default_path() -> Path:
-    return home() / "library.sqlite"
+    return library() / "library.sqlite"
+
+
+def _never_replace_a_locked_library(p: Path) -> None:
+    """SQLite and mkdir would happily start an empty library where the encrypted one should be."""
+    if mount_point() not in p.parents:
+        return
+    if not os.path.ismount(mount_point()):
+        raise EngineError(LOCKED)
+    if not p.exists():
+        raise EngineError("The encrypted library opened, but there is no library file in it. Restore it from a backup.")
 
 
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
     p = Path(path) if path else default_path()
+    _never_replace_a_locked_library(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(p, timeout=5.0, isolation_level=None)  # explicit transactions only
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA temp_store=MEMORY")  # sorting must not spill prompts into a temporary file
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > SCHEMA_VERSION:
         raise EngineError("This library was made by a newer version of Comfy Output Org. Update the app to open it.")
@@ -28,6 +41,8 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     complete = version and conn.execute("SELECT 1 FROM sqlite_master WHERE name='source_files'").fetchone()
     if not complete:
         conn.executescript(Path(__file__).with_name("schema.sql").read_text())
+        if not version:  # sidecars are plain text beside the images, so new libraries start without them
+            conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('sidecar_location', 'off')")
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     return conn
 
