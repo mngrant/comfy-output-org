@@ -61,7 +61,7 @@ struct LiveAnalysis: Sendable, Equatable {
             let crops = event["crops"]?.array ?? []
             var titles = ["Look at the whole image"], places: [NormalizedBox?] = [nil], seen: [String: Int] = [:]
             for crop in crops {
-                let part = crop["part"]?.string == "face" ? "face" : "hand"
+                let name = crop["part"]?.string ?? "", part = ["face", "mouth"].contains(name) ? name : "hand"
                 seen[part, default: 0] += 1
                 let several = crops.count { $0["part"]?.string == crop["part"]?.string } > 1
                 titles.append("Look closely at \(several ? "\(part) \(seen[part]!)" : "the \(part)")")

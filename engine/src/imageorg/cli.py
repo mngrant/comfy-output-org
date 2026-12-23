@@ -121,22 +121,26 @@ def cmd_remove_folder(conn, a) -> dict:
     return {"removed": path, "images": images}
 
 
-RULES = 3  # raise this when the same model answers should give different issues
+RULES = 4  # raise this when the same model answers should give different issues
 
 
 def apply_rules(conn) -> int:
     """Work out the issues of earlier analyses again from the model's saved answers, once per change of the rules."""
     from .analysis import findings, prompts
+    from .analysis.images import crop_scale
     from .workflow import wants_likeness
 
     if int(db.settings(conn).get("grading_rules") or 0) >= RULES:
         return 0
     changed = []
     with db.transaction(conn):
-        for r in conn.execute("SELECT image_id, raw_json FROM analyses WHERE grade IS NOT NULL AND raw_json IS NOT NULL").fetchall():
+        for r in conn.execute("""SELECT a.image_id, a.raw_json, i.width, i.height FROM analyses a JOIN images i ON i.id=a.image_id
+                                 WHERE a.grade IS NOT NULL AND a.raw_json IS NOT NULL""").fetchall():
             try:
                 raw = json.loads(r["raw_json"])
-                issues, _ = findings.combine(raw["full"], raw["crops"], prompts.CATEGORIES)
+                for c in raw["crops"]:
+                    c.setdefault("enlarged", crop_scale(c["box"], r["width"], r["height"]))
+                issues, _ = findings.combine(raw["full"], raw["crops"], prompts.CATEGORIES, [f["box"] for f in (raw.get("vision") or {}).get("faces", [])], raw.get("again"))
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue  # saved by an older version in another form
             before = conn.execute("SELECT category, severity, confidence, description FROM issues WHERE image_id=? AND detector LIKE 'vlm:%'", (r["image_id"],)).fetchall()

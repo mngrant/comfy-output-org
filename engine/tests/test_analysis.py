@@ -214,26 +214,55 @@ def test_crops_map_back_and_failed_crop_is_survivable(conn, picture, fake, monke
 
 # ---- watching live ----
 
+def test_serious_hand_complaint_has_to_come_back_in_a_second_look(conn, picture, fake, monkeypatch):
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.5, 0.5, 0.4, 0.4))])
+    hands = [{"fingers_visible": 5, "partly_hidden": True, "stray_fingertips": 0, "missing_in_plain_view": 0}]
+    fused = {"hands": hands, "issues": [issue("anatomy", 4, description="The ring finger has melted onto the ladder.")]}
+    row = add(conn, picture)
+    for second, severity in ((fused, 3), ({"hands": hands, "issues": []}, 2), ("junk", 2)):
+        fake.chats.clear()
+        fake.replies[:] = [CLEAN, fused, second]
+        notes = []
+        result = analyze_image(conn, row, SETTINGS, tell=lambda **e: notes.append(e))
+        assert [i["severity"] for i in result["issues"]] == [severity]
+        saved = json.loads(result["analysis"]["raw_json"])["crops"][0]
+        assert ("again" in saved) == (second != "junk")
+        assert len(fake.chats) >= 3 and any("Looking again" in e.get("text", "") for e in notes)
+
+
+def test_missing_arm_has_to_come_back_in_a_second_look(conn, picture, fake, monkeypatch):
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [])
+    gone = {**CLEAN, "issues": [issue("limbs", 5, description="The left arm is missing.")]}
+    row = add(conn, picture)
+    for second, verdict in ((gone, "fail"), (CLEAN, "pass")):
+        fake.replies[:] = [gone, second]
+        assert analyze_image(conn, row, SETTINGS)["analysis"]["verdict"] == verdict
+    fake.chats.clear()
+    fake.replies[:] = [gone]
+    analyze_image(conn, row, SETTINGS, quick=True)
+    assert len(fake.chats) == 1  # quick means one question
+
+
 def test_each_step_is_reported_as_it_happens(conn, picture, fake, monkeypatch):
     frame = (0.5, 0.5, 0.5, 0.5)
     monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", frame), ("face", (0, 0, 0.5, 0.5))])
     full = {**CLEAN, "people": [{"who": "woman {left}", "heads": 1, "arms_visible": 2, "legs_visible": 0}],
             "issues": [issue("text", 2, description='A sign says "}{".')]}
     hand = {"hands": [{"fingers_visible": 5, "partly_hidden": True}], "issues": [issue(box=(0, 0, 500, 500))]}
-    fake.replies = [full, hand, "x", "x"]
+    fake.replies = [full, hand, hand, "x", "x"]
     told = []
     watched = analyze_image(conn, add(conn, picture), SETTINGS, False, lambda **f: told.append(json.loads(json.dumps(f))))
     assert [t.get("step") or t["kind"] for t in told] == [
-        "open", "plan", 1, "note", "note", "found", 2, "note", "found", 3, "again", "note", 4, "note", "graded"]
+        "open", "plan", 1, "note", "note", "found", 2, "note", "found", "note", "note", 3, "again", "note", 4, "note", "graded"]
     assert [t["text"] for t in told if t["kind"] == "note"][:3] == [
         "Main subject: Red box", "Woman {left}: 1 head, 2 arms, 0 legs", "Hand: 5 fingers visible, partly hidden"]
     found = [t["issue"] for t in told if t["kind"] == "found"]
     assert found[0]["description"] == 'A sign says "}{".' and [found[1][k] for k in "xywh"] == [0.5, 0.5, 0.25, 0.25]
     assert told[1]["crops"][0] == {"part": "hand", "box": list(frame)}
     assert told[-1]["issues"] == watched["issues"] and told[-1]["grade"] == watched["analysis"]["grade"]
-    assert all(c["stream"] for c in fake.chats)
+    assert [c["stream"] for c in fake.chats].count(False) == 1  # the second look only says whether it agrees
 
-    fake.replies = [full, hand, "x", "x"]
+    fake.replies = [full, hand, hand, "x", "x"]
     alone = analyze_image(conn, conn.execute("SELECT * FROM images").fetchone(), SETTINGS, False)
     assert alone["issues"] == watched["issues"] and alone["analysis"]["grade"] == watched["analysis"]["grade"]
 
@@ -377,6 +406,91 @@ def test_wide_view_alone_only_hints_at_a_missing_finger():
     full = {"issues": [issue("hands", 5, description="The hand is missing a finger."), issue("limbs", 4, description="A third arm.")]}
     issues, dropped = findings.combine(full, [], prompts.CATEGORIES)
     assert sorted(i["severity"] for i in issues) == [2, 4] and not dropped
+
+
+MAIN, BYSTANDER = (0.35, 0.1, 0.3, 0.25), (0.05, 0.3, 0.05, 0.05)
+
+
+def test_bystanders_do_not_count():
+    from imageorg.analysis import people, prompts
+
+    small_face, main_face = people.face_frame(BYSTANDER), people.face_frame(MAIN)
+    broken = {"issues": [issue("face", 5, description="The face is a smear.")]}
+    hand = {"hands": [], "issues": [issue("anatomy", 4, description="The hand is a blur.")]}
+
+    def left(full=None, faces=(MAIN, BYSTANDER), **crop):
+        records = [crop] if crop else []
+        return [(i["category"], i["severity"]) for i in findings.combine(full or {}, records, prompts.CATEGORIES, faces)[0]]
+
+    assert left(kind="face", box=small_face, answer=broken) == []
+    assert left(kind="face", box=main_face, answer=broken) == [("face", 5)]
+    assert left(kind="face", box=small_face, answer=broken, faces=(BYSTANDER,)) == [("face", 5)]  # alone, it is the subject
+    assert left(kind="hand", box=(0.04, 0.4, 0.1, 0.1), answer=hand) == []
+    assert left(kind="hand", box=(0.7, 0.4, 0.1, 0.1), answer=hand) == [("anatomy", 4)]           # nobody else is there
+    assert left(kind="hand", box=(0.0, 0.3, 0.3, 0.3), answer=hand) == [("anatomy", 4)]           # too large for a bystander
+
+    def said(text, category="face", box=(600, 600, 900, 900)):
+        return left({"issues": [issue(category, 5, description=text, box=box)]})
+
+    assert said("The face of a bystander is deformed.") == said("A blurry woman in the background has no eyes.") == [("background", 2)]
+    assert said("The eyes are smudges.", box=(50, 300, 100, 340)) == [("background", 2)]
+    assert said("Her arm merges with the tree in the background.", "limbs") == [("limbs", 5)]
+    assert said("The eyes are smudges.", box=(400, 150, 600, 250)) == [("face", 5)]
+
+
+def test_no_close_ups_of_bystanders():
+    hand = lambda x, y, s: vision.Hand((x, y, s, s), 1.0, 21, "left")
+    seen = vision.Detections(faces=[vision.Face(MAIN, 1.0, mouth=(0.45, 0.28, 0.1, 0.03)), vision.Face(BYSTANDER, 1.0, mouth=(0.06, 0.33, 0.07, 0.01))],
+                             hands=[hand(0.5, 0.6, 0.15), hand(0.06, 0.45, 0.03)], lone_wrists=[vision.Wrist("left", 0.9, (0.02, 0.4, 0.1, 0.1))])
+    crops = pipeline.choose_crops(seen, Image.new("RGB", (1000, 1000)))
+    assert [k for k, _ in crops] == ["face", "mouth", "hand"]
+    assert crops[1][1] == pytest.approx((0.425, 0.265, 0.15, 0.06))
+    small = [k for k, _ in pipeline.choose_crops(seen, Image.new("RGB", (400, 400)))]
+    assert "mouth" not in small  # too few pixels to judge teeth
+
+
+def test_older_fused_finger_claims_count_less_when_the_fingers_were_counted():
+    def severity(text, *counts):
+        answer = {"hands": [{"fingers_visible": n} for n in counts]}
+        return findings.doubt(answer, [findings.make_issue("anatomy", 5, 0.9, text, "vlm:hand", (0, 0, 1, 1))], None)[0]["severity"]
+
+    assert severity("The ring finger has melted onto the ladder, the hand along with it.", 5) == 2
+    assert severity("All fingers melted into a lump.", 4) == severity("The hand melted into the lamp.", 5, 4) == 3
+    assert severity("The hand melted into the lamp.", 1) == severity("The hand melted into the lamp.", 5, 0) == severity("The hand melted into the lamp.") == 5
+    assert severity("The hand has six fingers fused together.", 6) == severity("The wrist bends backward.", 5) == 5
+
+
+def test_second_look_has_to_confirm_the_same_kind_of_problem():
+    def severity(text, again, count=5):
+        first = [findings.make_issue("anatomy", 5, 0.9, text, "vlm:hand", (0, 0, 1, 1))]
+        return findings.doubt({"hands": [{"fingers_visible": count}]}, first, {"issues": [issue("anatomy", 4, description=t) for t in again]})[0]["severity"]
+
+    one, mass, bent = "The ring finger has melted onto the ladder.", "All fingers melted into a lump.", "The wrist bends backward."
+    assert severity(one, []) == severity(one, [bent]) == severity(mass, []) == severity(bent, []) == 2
+    assert severity(one, [one]) == 3 and severity(one, [one], count=2) == 5
+    assert severity(mass, ["The hand has no structure."]) == severity(bent, [bent]) == 5
+
+
+def test_enlarged_faces_are_not_called_waxy():
+    from imageorg.analysis import prompts
+
+    answer = {"issues": [issue("skin", 3, description="The skin has a waxy texture without pores."), issue("skin", 3, description="A green patch on the cheek.")]}
+    def left(enlarged):
+        return len(findings.close_up_issues("face", {"answer": answer, "box": (0, 0, 1, 1), "enlarged": enlarged}, prompts.FACE_CATEGORIES)[0])
+    assert (left(1.2), left(1.9), left(None)) == (2, 1, 2)
+
+
+def test_teeth_are_decided_by_the_mouth_close_up():
+    from imageorg.analysis import prompts
+
+    bad = {"issues": [issue("teeth", 4, description="The teeth are one white band.", box=(300, 500, 700, 700))]}
+    face = {"kind": "face", "box": (0.2, 0.2, 0.4, 0.4), "answer": bad}
+    def left(separate, issues):
+        mouth = {"kind": "mouth", "box": (0.32, 0.4, 0.16, 0.08), "answer": {"mouth": {"teeth_visible": True, "upper_teeth": 6, "separate": separate, "regular": True}, "issues": issues}}
+        return findings.combine({}, [face, mouth], prompts.CATEGORIES)
+    assert left(True, []) == ([], [left(True, [])[1][0]])
+    kept, dropped = left(False, [issue("teeth", 4, description="They run together.", box=(200, 300, 800, 700))])
+    assert [i["category"] for i in kept] == ["teeth"] and not dropped
 
 
 def test_loose_fingertip_is_reported_even_if_the_model_forgets():

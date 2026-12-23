@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable
 
 from .images import Box, clamp_box, covered, from_crop, iou
+from .people import People
 
 Issue = dict  # columns of the `issues` table except id and image_id
 
@@ -107,6 +108,70 @@ def drop_hidden_digits(answer: dict, found: list[Issue]) -> tuple[list[Issue], l
     return [i for i in found if not missing_digit(i)], [i for i in found if missing_digit(i)]
 
 
+_MERGED = re.compile(r"fus|merg|melt|blend|webbed", re.I)
+_PART = re.compile(r"\b(?:finger|thumb|pinky|digit|hand)s?\b", re.I)
+
+
+def serious(found: list[Issue]) -> bool:
+    return any(i["category"] in _BODY and i["severity"] >= 3 for i in found)
+
+
+def needs_second_look(issue: Issue) -> bool:
+    """Arms, legs and bodies get no close-up of their own, and one such complaint can fail an image."""
+    return issue["category"] in ("limbs", "anatomy") and issue["severity"] >= 4
+
+
+def doubt(answer: dict, found: list[Issue], again: dict | None) -> list[Issue]:
+    """A finger resting on something is easily taken for one that has melted into it. A serious complaint about a hand
+    has to come back in a second look. Fingers that can be counted one by one have not melted into a mass, so a claim
+    about a single one of them asks for a look at most. Answers without a second look count for less when they
+    contradict themselves in this way."""
+    if not serious(found):
+        return found
+    counts = [_finite(h.get("fingers_visible")) for h in answer.get("hands") or [] if isinstance(h, dict)]
+    counted = bool(counts) and all(n is not None and 4 <= n <= 5 for n in counts)
+    second = None
+    if again is not None:
+        second = [i for i in parse_issues(again, _BODY, "vlm:hand") if i["category"] in _BODY and i["severity"] >= 3]
+        if extra := finger_count_issue(again, [], _FULL_FRAME):
+            second.append(extra)
+
+    def weigh(issue: Issue) -> Issue:
+        if issue["category"] not in _BODY:
+            return issue
+        merged = bool(_MERGED.search(issue["description"]))
+        part = _PART.search(issue["description"])
+        one_digit = merged and bool(part) and part[0].lower() in ("finger", "thumb", "pinky", "digit")
+        if second is not None:
+            if not any(_MERGED.search(i["description"]) or not one_digit for i in second):
+                return _soften(issue, 2)
+            return {**issue, "severity": min(issue["severity"], 3)} if one_digit and counted else issue
+        return _soften(issue, 2 if one_digit else 3) if merged and counted else issue
+
+    return [weigh(i) for i in found]
+
+
+def _soften(issue: Issue, severity: int) -> Issue:
+    return {**issue, "severity": min(issue["severity"], severity), "confidence": min(issue["confidence"], 0.5)}
+
+
+_SMOOTH = re.compile(r"wax|plastic|silicone|pore|smooth|smear|texture|blurr", re.I)
+_ENLARGED = 1.5
+
+
+def drop_enlarged_skin(found: list[Issue], enlarged: float) -> tuple[list[Issue], list[Issue]]:
+    """(kept, dropped). A small face blown up for the close-up has no pores left to show, whoever made the picture."""
+    if enlarged < _ENLARGED:
+        return found, []
+    away = [i for i in found if i["category"] == "skin" and _SMOOTH.search(i["description"])]
+    return [i for i in found if i not in away], away
+
+
+def good_teeth(answer: dict) -> bool:
+    mouth = answer.get("mouth")
+    return isinstance(mouth, dict) and all(mouth.get(k) is True for k in ("teeth_visible", "separate", "regular"))
+
+
 def finger_count_issue(answer: dict, found: list[Issue], frame: Box) -> Issue | None:
     """The model sometimes counts six fingers, or a loose one, and then forgets to report it."""
     if any(i["category"] in _BODY for i in found):
@@ -134,36 +199,60 @@ def ruled_out(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]], hand
 
     `hands` are the close-ups that clearly show a hand. Each of those counted the fingers and looked for loose ones."""
     clean = [frame for kind, frame, found in crops if kind == "hand" and frame in set(hands)
-             and not any(f["category"] in _BODY for f in found)]
+             and not serious(found)]
     return [i for i in full if (i["category"] == "hands" or missing_digit(i)) and (box := box_of(i)) and any(covered(box, frame) > 0.6 for frame in clean)]
 
 
-def close_up_issues(kind: str, answer: dict, categories: tuple[str, ...], frame: Box) -> tuple[list[Issue], list[Issue]]:
+def close_up_issues(kind: str, record: dict, categories: tuple[str, ...]) -> tuple[list[Issue], list[Issue]]:
     """(found, dropped) for one close-up."""
+    answer, frame = record["answer"], tuple(record["box"])
     found, dropped = parse_issues(answer, categories, f"vlm:{kind}", frame), []
     if kind == "hand":
         found, dropped = drop_hidden_digits(answer, found)
         if extra := finger_count_issue(answer, found, frame):
             found.append(extra)
+        found = doubt(answer, found, record.get("again"))
+    elif kind == "face":
+        found, dropped = drop_enlarged_skin(found, _finite(record.get("enlarged")) or 1)
+    elif kind == "mouth" and good_teeth(answer):
+        found, dropped = [], found
     return found, dropped
 
 
-def combine(full_answer: dict, records: list[dict], categories: dict[str, tuple[str, ...]]) -> tuple[list[Issue], list[Issue]]:
-    """(issues, dropped) from everything the model said about one image."""
+def combine(full_answer: dict, records: list[dict], categories: dict[str, tuple[str, ...]],
+            faces: Iterable[Box] = (), again: dict | None = None) -> tuple[list[Issue], list[Issue]]:
+    """(issues, dropped) from everything the model said about one image. `faces` are all faces that were detected.
+    `again` is the second look at the whole image, when there was one."""
+    people = People([tuple(f) for f in faces])
+    full = parse_issues(full_answer, categories["full"], "vlm:full")
     # The wide view is too small to tell a missing finger from a hidden one, so it is only a hint.
-    full = [{**i, "severity": min(i["severity"], 2), "confidence": min(i["confidence"], 0.5)} if missing_digit(i) else i
-            for i in parse_issues(full_answer, categories["full"], "vlm:full")]
-    crops, hands, dropped = [], [], []
+    full = [_soften(i, 2) if missing_digit(i) else i for i in full]
+    full = [{**i, "category": "background", "severity": min(i["severity"], 2)}
+            if people.is_about_bystander(i["description"], box_of(i)) else i for i in full]
+    if again is not None and not serious(parse_issues(again, categories["full"], "vlm:full")):
+        full = [_soften(i, 2) if needs_second_look(i) else i for i in full]
+    crops, hands, mouths, dropped = [], [], [], []
     for r in records:
-        if not isinstance(r.get("answer"), dict):
+        if not isinstance(r.get("answer"), dict) or people.is_bystander_crop(r["kind"], tuple(r["box"])):
             continue
         frame = tuple(r["box"])
-        found, away = close_up_issues(r["kind"], r["answer"], categories[r["kind"]], frame)
+        found, away = close_up_issues(r["kind"], r, categories[r["kind"]])
         dropped += away
         crops.append((r["kind"], frame, found))
         if r["kind"] == "hand" and shows_hand(r["answer"]):
             hands.append(frame)
-    overruled = ruled_out(full, crops, hands)
+        if r["kind"] == "mouth" and good_teeth(r["answer"]):
+            mouths.append(frame)
+
+    def fine_teeth(issue: Issue) -> bool:
+        """The mouth close-up saw good teeth where a wider view did not."""
+        box = box_of(issue)
+        return issue["category"] == "teeth" and bool(box) and any(max(covered(box, m), covered(m, box)) > 0.5 for m in mouths)
+
+    overruled = ruled_out(full, crops, hands) + [i for i in full if fine_teeth(i)]
+    for n, (kind, frame, found) in enumerate(crops):
+        overruled += [i for i in found if fine_teeth(i)]
+        crops[n] = (kind, frame, [i for i in found if not fine_teeth(i)])
     return reconcile([i for i in full if i not in overruled], crops), dropped + overruled
 
 
@@ -173,8 +262,8 @@ def reconcile(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]]) -> l
     for issue in full:
         box = box_of(issue)
         for kind, frame, found in crops:
-            group = _BODY if kind == "hand" else _HEAD
-            relevant = {"hands"} if kind == "hand" else _HEAD
+            group = {"hand": _BODY, "face": _HEAD, "mouth": {"teeth"}}[kind]
+            relevant = {"hands"} if kind == "hand" else group
             if (box and issue["category"] in relevant and covered(box, frame) > 0.6
                     and not any(f["category"] in group for f in found)):
                 issue = {**issue, "confidence": round(issue["confidence"] * 0.6, 3)}

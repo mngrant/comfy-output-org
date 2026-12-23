@@ -247,6 +247,7 @@ struct ImagePane: View {
                         .interpolation(frame.width > image.size.width * 2 ? .none : .high)
                         .frame(width: frame.width, height: frame.height)
                         .offset(x: frame.minX, y: frame.minY)
+                        .allowsHitTesting(false)  // `clipped` hides what sticks out but still takes clicks meant for the bars
                     if let focus { FocusOverlay(focus: focus, frame: frame) }
                     IssueBoxes(issues: issues, frame: frame, highlighted: model.highlightedIssue)
                     PointerCatcher(

@@ -6,19 +6,21 @@ import sqlite3
 import time
 from collections.abc import Callable
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .. import __version__
 from ..common import DEFAULTS, EngineError
 from . import findings, grading, likeness, ollama, prompts, vision
-from .images import Box, ImageProblem, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
+from .images import CROP_SIDE, Box, ImageProblem, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
+from .people import People, face_frame
 
 _FULL_SIDE = 1536
-_CROP_SIDE = 896
 _MAX_FACES = 3
 _MAX_HANDS = 4
 _MIN_FACE_PX = 24
 _MIN_HAND_PX = 16
+_MAX_MOUTHS = 2
+_MIN_MOUTH_PX = 60  # across; in smaller ones even good teeth run together
 _BLURRY = 40.0  # sharpness below this: even the sharpest parts are soft
 
 
@@ -106,13 +108,20 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         crops=[{"part": part, "box": frame} for part, frame in frames])
 
     say(kind="look", step=1)
-    answer = ollama.ask(
-        model, prompts.SYSTEM, prompts.full(prompt, image["is_composite"]), jpeg(fit(im, _FULL_SIDE)), prompts.FULL_SCHEMA,
-        _listener(tell, prompts.FULL_CATEGORIES, "vlm:full"),
-    )
+    def look(view: Image.Image, heard) -> dict:
+        return ollama.ask(model, prompts.SYSTEM, prompts.full(prompt, image["is_composite"]), jpeg(fit(view, _FULL_SIDE)), prompts.FULL_SCHEMA, heard)
+
+    answer = look(im, _listener(tell, prompts.FULL_CATEGORIES, "vlm:full"))
+    again = None
+    if not quick and any(findings.needs_second_look(i) for i in findings.combine(answer, [], prompts.CATEGORIES, [f.box for f in seen.faces])[0]):
+        say(kind="note", text="Looking again to make sure.")
+        try:
+            again = look(ImageOps.mirror(im), None)
+        except ollama.BadReply:
+            pass  # the first look stands
     subject = " ".join(str(answer.get("subject") or "").split())[:60] or None
     raw = {
-        "subject": subject, "quick": bool(quick), "full": answer, "crops": [], "vision": seen.as_dict(), "likeness": None,
+        "subject": subject, "quick": bool(quick), "full": answer, "again": again, "crops": [], "vision": seen.as_dict(), "likeness": None,
     }
 
     for step, (kind, frame) in enumerate(frames, 2):
@@ -124,7 +133,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         except ollama.BadReply as e:
             record["error"] = str(e)  # the full-image pass still stands
             say(kind="note", text="No usable answer, so this close-up doesn’t count.")
-    issues, dropped = findings.combine(answer, raw["crops"], prompts.CATEGORIES)
+    issues, dropped = findings.combine(answer, raw["crops"], prompts.CATEGORIES, [f.box for f in seen.faces], again)
 
     if analysis["sharpness"] is not None and analysis["sharpness"] < _BLURRY and not any(
         i["category"] == "blur" for i in issues
@@ -150,38 +159,64 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
 
 def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, frame: Box, record: dict,
                   tell: Tell | None) -> list[dict]:
-    part = crop(im, frame, _CROP_SIDE)
-    factor = part.width / max(1.0, frame[2] * im.width)
-    if kind == "face":
-        text, schema, categories = prompts.face(prompt, factor), prompts.FACE_SCHEMA, prompts.FACE_CATEGORIES
-    else:
-        text, schema, categories = prompts.hand(prompt, factor), prompts.HAND_SCHEMA, prompts.HAND_CATEGORIES
-    answer = ollama.ask(model, prompts.SYSTEM, text, jpeg(part), schema, _listener(tell, categories, f"vlm:{kind}", frame))
-    record["answer"] = answer
-    return findings.close_up_issues(kind, answer, categories, frame)[0]
+    ask, schema, categories = {
+        "face": (prompts.face, prompts.FACE_SCHEMA, prompts.FACE_CATEGORIES),
+        "hand": (prompts.hand, prompts.HAND_SCHEMA, prompts.HAND_CATEGORIES),
+        "mouth": (prompts.mouth, prompts.MOUTH_SCHEMA, prompts.MOUTH_CATEGORIES),
+    }[kind]
+
+    def look(im: Image.Image, frame: Box, heard) -> tuple[dict, float]:
+        part = crop(im, frame, CROP_SIDE)
+        factor = part.width / max(1.0, frame[2] * im.width)
+        return ollama.ask(model, prompts.SYSTEM, ask(prompt, factor), jpeg(part), schema, heard), factor
+
+    record["answer"], factor = look(im, frame, _listener(tell, categories, f"vlm:{kind}", frame))
+    record["enlarged"] = round(factor, 2)
+    found = findings.close_up_issues(kind, {**record, "again": record["answer"]}, categories)[0]
+    if kind == "hand" and findings.serious(found):
+        if tell:
+            tell(kind="note", text="Looking again from closer to make sure.")
+        x, y, w, h = frame
+        # Tighter and mirrored: a slip rarely survives a different view, a broken hand does.
+        closer = (1 - x - w * 0.85, y + h * 0.15, w * 0.7, h * 0.7)
+        try:
+            record["again"] = look(ImageOps.mirror(im), closer, None)[0]
+        except ollama.BadReply:
+            pass  # the first look stands
+        else:
+            found = findings.close_up_issues(kind, record, categories)[0]
+            if tell:
+                tell(kind="note", text="The second look agrees." if findings.serious(found) else "The second look does not agree, so this counts for little.")
+    return found
 
 
 def choose_crops(seen: vision.Detections, im: Image.Image) -> list[tuple[str, Box]]:
-    """Up to 3 faces and 4 hands. One place is kept for a wrist whose hand Vision could not find."""
+    """Up to 3 faces, 2 open mouths and 4 hands, none of them a bystander's. One place is kept for a wrist whose hand Vision could not find."""
     aspect = im.width / im.height
+    people = People([f.box for f in seen.faces])
     faces = [
-        _face_frame(f.box) for f in seen.faces
-        if min(f.box[2] * im.width, f.box[3] * im.height) >= _MIN_FACE_PX
+        frame for f in seen.faces
+        if (frame := face_frame(f.box)) and not people.is_bystander_crop("face", frame) and min(f.box[2] * im.width, f.box[3] * im.height) >= _MIN_FACE_PX
     ][:_MAX_FACES]
+    mouths = [
+        _mouth_frame(f.mouth) for f in seen.faces
+        if f.mouth and f.box not in people.bystanders and f.mouth[2] * im.width >= _MIN_MOUTH_PX
+    ][:_MAX_MOUTHS]
     hands = [
-        _hand_frame(h.box, aspect) for h in seen.hands
+        frame for h in seen.hands
         if max(h.box[2] * im.width, h.box[3] * im.height) >= _MIN_HAND_PX
+        and (frame := _hand_frame(h.box, aspect)) and not people.is_bystander_crop("hand", frame)
     ]
-    wrists = [w.crop for w in sorted(seen.lone_wrists, key=lambda w: w.confidence, reverse=True)]
+    wrists = [w.crop for w in sorted(seen.lone_wrists, key=lambda w: w.confidence, reverse=True)
+              if not people.is_bystander_crop("hand", w.crop)]
     first = _MAX_HANDS - min(1, len(wrists))
     spots = (hands[:first] + wrists + hands[first:])[:_MAX_HANDS]
-    return [("face", b) for b in faces if b] + [("hand", b) for b in spots if b]
+    return [("face", b) for b in faces] + [("mouth", b) for b in mouths if b] + [("hand", b) for b in spots]
 
 
-def _face_frame(box: Box) -> Box | None:
-    """Face plus hair, ears and the neck, where head-swap seams show."""
-    x, y, w, h = box
-    return clamp_box(x - 0.45 * w, y - 0.5 * h, 1.9 * w, 2.2 * h)
+def _mouth_frame(lips: Box) -> Box | None:
+    x, y, w, h = lips
+    return clamp_box(x - 0.25 * w, y - 0.5 * h, 1.5 * w, 2 * h)
 
 
 def _hand_frame(box: Box, aspect: float) -> Box | None:

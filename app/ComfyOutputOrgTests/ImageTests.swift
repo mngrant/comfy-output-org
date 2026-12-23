@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import ComfyOutputOrg
 
@@ -248,5 +249,66 @@ struct KeyCommandTests {
         #expect(key("a", 0, .command, .text) == nil)
         #expect(key("", 125, [], .list) == nil)  // the sidebar keeps its arrow keys
         #expect(key("k", 40, [], .list) == .decide(.keep))
+    }
+}
+
+@MainActor
+struct ViewerClickTests {
+    /// Real clicks, because a zoomed image that is only cut off on screen still takes the clicks meant for the bar above it.
+    @Test func issueBoxesButtonWorksWhileZoomed() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let file = library.folder.appending(path: "tall.png")
+        try Synthetic.write(file, width: 400, height: 640)
+        try library.create { try $0.addImage(1, path: file.path) }
+        let model = library.model()
+        await model.start()
+        model.openViewer(1)
+
+        let size = CGSize(width: 900, height: 600)
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -4000, y: -4000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ViewerView().environment(model).frame(width: size.width, height: size.height))
+        window.orderFrontRegardless()
+        defer { window.close() }
+        try await Task.sleep(for: .seconds(1))
+
+        func click(_ point: CGPoint, count: Int = 1) async throws {
+            func event(_ type: NSEvent.EventType) throws -> NSEvent {
+                try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1))
+            }
+            // A native button waits for the release inside its own press, so the release has to be queued first.
+            NSApp.postEvent(try event(.leftMouseUp), atStart: false)
+            window.sendEvent(try event(.leftMouseDown))
+            if let up = NSApp.nextEvent(matching: .leftMouseUp, until: .now, inMode: .default, dequeue: true) { window.sendEvent(up) }
+            try await Task.sleep(for: .milliseconds(60))
+        }
+
+        let before = model.showIssueBoxes
+        var button: CGPoint?
+        for x in stride(from: size.width - 150, to: size.width - 330, by: -20) where button == nil {
+            try await click(CGPoint(x: x, y: size.height - 17))
+            if model.showIssueBoxes != before { button = CGPoint(x: x, y: size.height - 17) }
+        }
+        let spot = try #require(button, "The button was not found at normal size")
+
+        func find(_ view: NSView) -> NSView? { "\(type(of: view))" == "CatcherView" ? view : view.subviews.lazy.compactMap(find).first }
+        let content = try #require(window.contentView), pane = try #require(find(content))
+        func edgeIsImage() throws -> Bool {
+            let bitmap = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            let color = try #require(bitmap.colorAt(x: 10, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+            return color.redComponent - color.greenComponent > 0.4
+        }
+        #expect(try !edgeIsImage())
+        pane.mouseUp(with: try #require(NSEvent.mouseEvent(with: .leftMouseUp, location: CGPoint(x: size.width / 2, y: size.height / 2), modifierFlags: [], timestamp: 0,
+                                                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 2, pressure: 0)))
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(try edgeIsImage(), "The image did not zoom")
+        try await click(spot)
+        #expect(model.showIssueBoxes == before)
+        try await click(spot)
+        #expect(model.showIssueBoxes != before)
     }
 }

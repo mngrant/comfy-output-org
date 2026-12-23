@@ -10,7 +10,8 @@ FULL_CATEGORIES = (
 )
 FACE_CATEGORIES = ("face", "eyes", "teeth", "skin", "seam", "lighting", "blur", "other")
 HAND_CATEGORIES = ("hands", "limbs", "anatomy", "skin", "blur", "other")
-CATEGORIES = {"full": FULL_CATEGORIES, "face": FACE_CATEGORIES, "hand": HAND_CATEGORIES}
+MOUTH_CATEGORIES = ("teeth",)
+CATEGORIES = {"full": FULL_CATEGORIES, "face": FACE_CATEGORIES, "hand": HAND_CATEGORIES, "mouth": MOUTH_CATEGORIES}
 
 SYSTEM = """You are a strict but fair quality inspector for AI-generated images. You look for \
 mistakes that image generators make and that a careful art director would reject or send back.
@@ -48,7 +49,10 @@ mismatched irises, broken teeth, waxy or plastic skin in an image meant to look 
 wrong angle for the body; skin tone, grain or sharpness of the head not matching neck and body.
 - Lighting: shadows or light direction on one person or object that contradict the rest of the scene.
 - Text: garbled, misspelled or nonsense lettering that is meant to be readable.
-- Background: melted or merging objects, broken straight lines, deformed bystanders, objects that float or pass through others."""
+- Background: melted or merging objects, broken straight lines, objects that float or pass through others.
+
+Judge only the people the picture is about. Small, distant or out-of-focus people in the background are scenery: \
+do not inspect or report their faces, hands or bodies."""
 
 _SHEET = """
 This image is a comparison sheet made of several pictures side by side. The same person appearing more than once, \
@@ -87,6 +91,18 @@ A fist, a hand in a pocket, fingers hidden behind an object and edges cut off by
 If there is no hand and nothing is wrong, return empty lists."""
 
 
+_MOUTH = """This is a close crop of one mouth from a larger image. Inspect only the teeth.
+First fill in `mouth`. In `teeth_visible`, say whether any teeth show. In `upper_teeth`, go along the upper row from one side \
+to the other and count the teeth that you can tell apart. \
+Then judge `separate`: true when each front tooth has its own outline, false when they run together into one band, block or smear. \
+Judge `regular`: true when the teeth have believable shapes and sizes, the two front teeth are the widest and match, and each side \
+mirrors the other; false when teeth are jagged, of random widths, doubled, slanted against each other, or there are too many small ones.
+Then report what is wrong with the teeth as issues in the category "teeth": teeth that run together, are misshapen, jagged, doubled \
+or too many, a crooked midline, gums or lips that melt into the teeth. \
+Natural small gaps, slightly crooked teeth, a shadow at the corners of the mouth, lipstick and teeth partly covered by the lips are normal. \
+If no teeth show or they look like normal human teeth, return an empty issues list."""
+
+
 def _context(positive_prompt: str | None) -> str:
     text = " ".join((positive_prompt or "").split())[:1500]
     if not text:
@@ -117,6 +133,10 @@ def face(positive_prompt: str | None, factor: float) -> str:
 
 def hand(positive_prompt: str | None, factor: float) -> str:
     return _HAND + _enlarged(factor) + _context(positive_prompt)
+
+
+def mouth(positive_prompt: str | None, factor: float) -> str:
+    return _MOUTH + _enlarged(factor) + _context(positive_prompt)
 
 
 def _object(**properties) -> dict:
@@ -158,4 +178,8 @@ HAND_SCHEMA = _object(
         "items": _object(fingers_visible=_COUNT, partly_hidden={"type": "boolean"}, stray_fingertips=_COUNT, missing_in_plain_view=_COUNT),
     },
     issues=_issues(HAND_CATEGORIES),
+)
+MOUTH_SCHEMA = _object(
+    mouth=_object(teeth_visible={"type": "boolean"}, upper_teeth=_COUNT, separate={"type": "boolean"}, regular={"type": "boolean"}),
+    issues=_issues(MOUTH_CATEGORIES),
 )

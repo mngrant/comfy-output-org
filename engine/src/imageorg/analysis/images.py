@@ -11,6 +11,7 @@ from PIL import Image, ImageOps
 
 from ..common import IMAGE_FORMATS, is_dataless
 
+CROP_SIDE = 896  # long side of every close-up
 Box = tuple[float, float, float, float]  # x, y, w, h in 0..1, origin top-left
 
 
@@ -62,6 +63,12 @@ def crop(im: Image.Image, box: Box, long_side: int) -> Image.Image:
     scale = min(long_side / max(part.size), 4.0)
     size = (max(32, round(part.width * scale)), max(32, round(part.height * scale)))
     return part.resize(size, Image.Resampling.LANCZOS)
+
+
+def crop_scale(box: Box, width: int | None, height: int | None) -> float:
+    """How much `crop` enlarges a close-up for the vision model."""
+    side = max(box[2] * (width or 0), box[3] * (height or 0))
+    return min(CROP_SIDE / side, 4.0) if side else 1.0
 
 
 def jpeg(im: Image.Image) -> bytes:

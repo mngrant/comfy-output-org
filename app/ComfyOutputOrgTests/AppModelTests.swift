@@ -171,22 +171,22 @@ struct AppModelTests {
 
     static let liveEvents = #"""
         {"event":"live","kind":"open","image_id":1,"path":"/nowhere/1.png","model":"test-model"}
-        {"event":"live","kind":"plan","image_id":1,"faces":[[0.1,0.1,0.2,0.2]],"hands":[],"crops":[{"part":"face","box":[0,0,0.5,0.5]},{"part":"hand","box":[0.5,0.5,0.2,0.2]},{"part":"hand","box":[0.7,0.5,0.2,0.2]}]}
+        {"event":"live","kind":"plan","image_id":1,"faces":[[0.1,0.1,0.2,0.2]],"hands":[],"crops":[{"part":"face","box":[0,0,0.5,0.5]},{"part":"mouth","box":[0.1,0.3,0.1,0.1]},{"part":"hand","box":[0.5,0.5,0.2,0.2]},{"part":"hand","box":[0.7,0.5,0.2,0.2]}]}
         {"event":"live","kind":"look","image_id":1,"step":1}
         {"event":"live","kind":"found","image_id":1,"issue":{"category":"hands","severity":4,"confidence":0.8,"description":"Six fingers.","detector":"vlm:full","x":0.5,"y":0.5,"w":0.1,"h":0.1}}
         {"event":"live","kind":"again","image_id":1}
         {"event":"live","kind":"found","image_id":1,"issue":{"category":"text","severity":2,"confidence":0.8,"description":"Unreadable sign.","detector":"vlm:full","x":null,"y":null,"w":null,"h":null}}
-        {"event":"live","kind":"look","image_id":1,"step":3}
+        {"event":"live","kind":"look","image_id":1,"step":4}
         """#
 
     @Test func liveEventsBecomeSteps() throws {
         var live = LiveAnalysis()
         func feed(_ line: String) { if case .live(let moment) = EngineEvent(line: Data(line.utf8)) { live.apply(moment) } else { Issue.record("not live") } }
         Self.liveEvents.split(separator: "\n").forEach { feed(String($0)) }
-        #expect(live.steps.map(\.title) == ["Find faces and hands", "Look at the whole image", "Look closely at the face", "Look closely at hand 1",
+        #expect(live.steps.map(\.title) == ["Find faces and hands", "Look at the whole image", "Look closely at the face", "Look closely at the mouth", "Look closely at hand 1",
                                             "Look closely at hand 2", "Compare the face with the source photo", "Work out the grade"])
         #expect(live.steps[0].lines == [.note("1 face and 0 hands found")])
-        #expect(live.current?.id == 3 && live.current?.box == NormalizedBox(x: 0.5, y: 0.5, width: 0.2, height: 0.2))
+        #expect(live.current?.id == 4 && live.current?.box == NormalizedBox(x: 0.5, y: 0.5, width: 0.2, height: 0.2))
         #expect(live.issues.map(\.text) == ["Unreadable sign."] && live.steps[1].lines.count == 2)  // the unreadable answer was dropped
         feed(#"{"event":"live","kind":"graded","image_id":1,"grade":91.4,"letter":"A","summary":"Fine.","issues":[],"ruled_out":["Unreadable sign."]}"#)
         #expect(live.ruledOut == ["Unreadable sign."])
@@ -216,7 +216,7 @@ struct AppModelTests {
             """)
         model.selection = [2]
         model.analyze([1, 2, 3])
-        while model.live?.current?.id != 3 { try await Task.sleep(for: .milliseconds(5)) }
+        while model.live?.current?.id != 4 { try await Task.sleep(for: .milliseconds(5)) }
         model.openLive()
         #expect(model.viewer == .live && model.job?.isAnalysis == true)
         #expect(model.reviewTargets.isEmpty && !model.handle(.decide(.reject)) && !model.handle(.rate(5)))

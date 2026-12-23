@@ -18,6 +18,7 @@ from .images import Box, clamp_box, fit
 _MAX_SIDE = 2048
 _JOINT_MIN = 0.3
 _WRIST_MIN = 0.5
+_OPEN_MOUTH = 0.035  # gap between the lips, as a share of the face height; closed lips measure up to about 0.03
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Face:
     landmarks_confidence: float | None = None
     roll: float | None = None
     yaw: float | None = None
+    mouth: Box | None = None  # the lips, only when they are open enough to show teeth
 
 
 @dataclass
@@ -120,6 +122,7 @@ def _detect(im: Image.Image) -> Detections:
                 out.faces.append(Face(
                     box, _number(obs.confidence()), _number(obs.faceCaptureQuality()),
                     _number(points.confidence()) if points else None, _number(obs.roll()), _number(obs.yaw()),
+                    _open_mouth(points, box) if points else None,
                 ))
         out.faces.sort(key=lambda f: f.box[2] * f.box[3], reverse=True)
 
@@ -142,6 +145,23 @@ def _detect(im: Image.Image) -> Detections:
             out.aesthetic = _number(obs.overallScore())
             out.is_utility = bool(obs.isUtility())
     return out
+
+
+def _open_mouth(landmarks, face: Box) -> Box | None:
+    inner, outer = landmarks.innerLips(), landmarks.outerLips()
+    if not inner or not outer:
+        return None
+
+    def edges(region) -> tuple[float, float, float, float]:
+        raw = region.normalizedPoints()  # within the face box, origin bottom left
+        xs, ys = zip(*((float(raw[n].x), float(raw[n].y)) for n in range(region.pointCount())))
+        return min(xs), min(ys), max(xs), max(ys)
+
+    if edges(inner)[3] - edges(inner)[1] < _OPEN_MOUTH:
+        return None
+    x1, y1, x2, y2 = edges(outer)
+    x, y, w, h = face
+    return clamp_box(x + x1 * w, y + (1 - y2) * h, (x2 - x1) * w, (y2 - y1) * h)
 
 
 def _points(obs, group) -> dict[str, tuple[float, float, float]]:

@@ -22,7 +22,9 @@ uv sync --python 3.12
 
 Grades are a sorting aid and accuracy varies by style, so look before you delete.
 
-Expect about 14 seconds per image on an M2 Ultra, so run large folders overnight. The quick option skips face and hand close-ups. You can stop at any time and continue later.
+**What counts:** only the people the picture is about. Faces less than half the size of the main one, and the hands beside them, are treated as background. Open mouths get their own close-up to check the teeth. A serious complaint about a hand, arm or leg has to come back in a second look, or it counts for little. Fingers that are truly missing can still go unnoticed.
+
+Expect 20 to 60 seconds per image on an M2 Ultra, so run large folders overnight. The quick option skips the close-ups and second looks. You can stop at any time and continue later.
 
 ## Stop repeated permission questions
 macOS ties folder permissions to an app's signature. By default the app is signed only for this Mac, so each rebuild counts as a new app. A free Apple account fixes that:
