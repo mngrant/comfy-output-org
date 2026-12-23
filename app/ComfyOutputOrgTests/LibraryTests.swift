@@ -161,6 +161,28 @@ struct ArrangementTests {
         #expect(order(.likeness) == [2, 1, 3])
     }
 
+    @Test func analysisBatches() {
+        func done(_ id: Int64, _ minute: Double, took seconds: Double? = 14, _ edit: (inout ImageItem) -> Void = { _ in }) -> ImageItem {
+            .make(id) { $0.hasAnalysis = true; $0.analyzedAt = 1_766_000_000 + minute * 60; $0.analysisSeconds = seconds; edit(&$0) }
+        }
+        let items = [
+            done(1, 0), done(2, 9), done(3, 18, took: nil),          // never more than ten minutes apart
+            done(4, 40) { $0.subject = "Ana" }, done(5, 65, took: 20 * 60),  // slow, not a pause
+            done(6, 200) { $0.analysisFailed = true }, .make(7),
+        ]
+        func groups(_ query: ViewQuery) -> [[Int64]] { Arrangement.make(items: items, query: query).groups.map(\.items) }
+        let recent = Scope.smart(.recentlyAnalyzed)
+        #expect(groups(ViewQuery(scope: recent, groups: [.batch], sort: .analyzed)) == [[6], [5, 4], [3, 2, 1]])
+        #expect(groups(ViewQuery(scope: recent, groups: [.batch], sort: .analyzedOldest)) == [[1, 2, 3], [4, 5], [6]])
+        #expect(groups(ViewQuery(groups: [.batch], sort: .analyzed)).last == [7])  // not analyzed, so last
+        #expect(Arrangement.make(items: items, query: ViewQuery(sort: .analyzed)).flat == [6, 5, 4, 3, 2, 1, 7])
+        #expect(Arrangement.make(items: items, query: ViewQuery(sort: .analyzedOldest)).flat == [1, 2, 3, 4, 5, 6, 7])
+        // Searching shows part of a batch, but it stays the same batch.
+        let all = Arrangement.make(items: items, query: ViewQuery(groups: [.batch], sort: .analyzed)).groups[1]
+        let found = Arrangement.make(items: items, query: ViewQuery(search: "ana", groups: [.batch], sort: .analyzed)).groups
+        #expect(found.map(\.id) == [all.id] && found.map(\.title) == [all.title] && found[0].items == [4])
+    }
+
     @Test func smartListsAndCounts() {
         let items = [
             ImageItem.make(1) { $0.hasAnalysis = true; $0.grade = 90; $0.verdict = .pass; $0.likeness = .notGraded; $0.hasLikenessTransfer = true },
@@ -174,6 +196,7 @@ struct ArrangementTests {
             Arrangement.make(items: items, query: ViewQuery(scope: .smart(list), sort: .name)).flat
         }
         #expect(ids(.all) == [1, 2, 3, 4, 6])
+        #expect(ids(.recentlyAnalyzed) == [1, 2, 3, 6])
         #expect(ids(.notReviewed) == [1, 3, 6])
         #expect(ids(.passed) == [1])
         #expect(ids(.needsLook) == [6])
@@ -223,12 +246,13 @@ struct ArrangementTests {
         let items = (0..<10_000).map { n in
             ImageItem.make(Int64(n)) {
                 $0.subject = "Subject \(n % 60)"; $0.model = "Model \(n % 9)"; $0.createdAt += Double(n) * 900
+                $0.analyzedAt = 1_766_000_000 + Double(n * 7919 % 10_000) * 200
                 $0.grade = n % 7 == 0 ? nil : Double(n % 101); $0.prompt = "\(prompt)\(n)"
             }
         }
         var slowest = Duration.zero
         let clock = ContinuousClock()
-        for query in [ViewQuery(groups: [.subject, .model, .date], sort: .worst), ViewQuery(sort: .name),
+        for query in [ViewQuery(groups: [.subject, .model, .date], sort: .worst), ViewQuery(groups: [.batch], sort: .analyzed), ViewQuery(sort: .name),
                       ViewQuery(search: "portrait 999", groups: [.date], sort: .best)] {
             var layout = GridLayout()
             let time = clock.measure {

@@ -68,7 +68,7 @@ actor LibraryDatabase {
                    i.source_label, i.subject,
                    a.image_id, a.error, a.grade, a.letter, a.verdict, a.likeness_score, a.likeness_verdict,
                    (SELECT count(*) FROM issues s WHERE s.image_id = i.id),
-                   r.decision, r.rating, r.subject_override, r.notes
+                   r.decision, r.rating, r.subject_override, r.notes, a.analyzed_at, a.duration_s
             FROM images i
             LEFT JOIN analyses a ON a.image_id = i.id
             LEFT JOIN reviews r ON r.image_id = i.id
@@ -107,6 +107,8 @@ actor LibraryDatabase {
             item.issueCount = Int(row.int(29))
             item.review = Review(decision: row.text(30).flatMap(Decision.init) ?? .none, rating: Int(row.int(31)),
                                  subjectOverride: row.text(32), notes: row.text(33))
+            item.analyzedAt = row.optDouble(34)
+            item.analysisSeconds = row.optDouble(35)
             item.finalize()
             return item
         }

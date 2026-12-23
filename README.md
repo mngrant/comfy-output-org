@@ -70,6 +70,8 @@ Good to know:
 ## Improving likeness coverage
 ComfyUI saves only the *filename* of each source photo. Add the folders holding your source photos under **Source Photos** in the sidebar; images are matched right away. Images analyzed before that need Analyze > Analyze Selection Again to get a likeness grade. Comfy Cloud renames source photos to a fingerprint of their contents (64 letters and numbers). The app recognizes those photos by their contents, whatever they are called on your Mac, so the first Refresh after adding a folder reads every photo in it once. Photos that are only in iCloud, or that were edited since, can't be matched this way.
 
+**Recently Analyzed** in the sidebar shows what was analyzed together, newest first. A new batch starts after a pause of ten minutes. To grade a batch again, choose Select Group, then Analyze > Analyze Selection Again. Any list can also be sorted by when images were analyzed.
+
 To see a source photo, select an image, or group by Source Image. **Show in Finder** opens the original.
 
 Matched photos are copied to the `sources` folder next to the library file, so later cleanups do not break the match.

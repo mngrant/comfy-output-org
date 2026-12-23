@@ -1,7 +1,7 @@
 import Foundation
 
 enum SmartList: String, CaseIterable, Sendable, Identifiable {
-    case all, notReviewed, passed, needsLook, failed, likenessFailed, likenessNotGraded
+    case all, recentlyAnalyzed, notReviewed, passed, needsLook, failed, likenessFailed, likenessNotGraded
     case keep, reject, notAnalyzed, cloudOnly, missing
 
     var id: String { rawValue }
@@ -9,6 +9,7 @@ enum SmartList: String, CaseIterable, Sendable, Identifiable {
     var label: String {
         switch self {
         case .all: "All Images"
+        case .recentlyAnalyzed: "Recently Analyzed"
         case .notReviewed: "Not Reviewed"
         case .passed: "Passed"
         case .needsLook: "Needs a Look"
@@ -26,6 +27,7 @@ enum SmartList: String, CaseIterable, Sendable, Identifiable {
     var symbol: String {
         switch self {
         case .all: "photo.on.rectangle"
+        case .recentlyAnalyzed: "clock.arrow.circlepath"
         case .notReviewed: "circle.dashed"
         case .passed: "checkmark.seal"
         case .needsLook: "eye"
@@ -49,6 +51,7 @@ enum SmartList: String, CaseIterable, Sendable, Identifiable {
         }
         switch self {
         case .all: return true
+        case .recentlyAnalyzed: return item.hasAnalysis
         case .notReviewed: return item.review.decision == .none
         case .passed: return item.verdict == .pass
         case .needsLook: return item.verdict == .review
@@ -67,6 +70,9 @@ enum SmartList: String, CaseIterable, Sendable, Identifiable {
 enum Scope: Hashable, Sendable {
     case smart(SmartList)
     case root(Int64)
+
+    /// This list keeps its own grouping and sorting, because the usual ones would hide what it is for.
+    var hasOwnArrangement: Bool { self == .smart(.recentlyAnalyzed) }
 
     func contains(_ item: ImageItem) -> Bool {
         switch self {

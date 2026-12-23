@@ -75,6 +75,30 @@ struct AppModelTests {
         #expect(try await stored(library, 2) == Review(subjectOverride: "Ana", notes: "good"))
     }
 
+    @Test func recentlyAnalyzedHasItsOwnArrangement() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) {
+            for id in 1...3 { try $0.addImage(Int64(id)) }
+            try $0.addAnalysis(1, grade: 90, letter: "A", verdict: "pass")
+            try $0.addAnalysis(2, grade: 90, letter: "A", verdict: "pass")
+            try $0.run("UPDATE analyses SET analyzed_at = 1766000000 + image_id * 86400, duration_s = 14.5", [])
+        }
+        model.query = ViewQuery(groups: [.subject, .model], sort: .worst)
+        model.show(.smart(.recentlyAnalyzed))
+        await model.settle()
+        #expect(model.query == ViewQuery(scope: .smart(.recentlyAnalyzed), groups: [.batch], sort: .analyzed))
+        #expect(model.arrangement.groups.map(\.items) == [[2], [1]])
+        #expect(model.item(2)?.analyzedAt == 1_766_172_800 && model.item(2)?.analysisSeconds == 14.5)
+        model.query.groups = [.batch, .subject]
+        model.show(.smart(.keep))
+        #expect(model.query == ViewQuery(scope: .smart(.keep), groups: [.subject, .model], sort: .worst))
+        model.show(.smart(.recentlyAnalyzed))
+        #expect(model.query.groups == [.batch, .subject])
+        let next = AppModel(location: model.location, defaults: model.defaults, keys: MemoryKeyStore())  // the next launch starts at All Images, arranged as before
+        #expect(next.query == ViewQuery(groups: [.subject, .model], sort: .worst))
+    }
+
     @Test func decidingInNotReviewedMovesOn() async throws {
         let library = try TestLibrary()
         defer { library.remove() }

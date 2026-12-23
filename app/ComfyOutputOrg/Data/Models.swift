@@ -79,6 +79,9 @@ struct ImageItem: Identifiable, Sendable, Equatable {
 
     var hasAnalysis = false
     var analysisFailed = false
+    /// When the last analysis of this image ended, and how long it took.
+    var analyzedAt: Double?
+    var analysisSeconds: Double?
     var grade: Double?
     var letter: String?
     var verdict: Verdict?
@@ -88,6 +91,8 @@ struct ImageItem: Identifiable, Sendable, Equatable {
 
     var review = Review()
 
+    /// When the run that analyzed this image began. Set by `AnalysisBatches` when the library is arranged.
+    var batchStart: Double?
     /// `2026-12-22` in local time.
     var day = ""
     /// Lowercased bytes of everything the search field covers except the subject, which can be edited.

@@ -94,10 +94,29 @@ final class AppModel {
     var query = ViewQuery() {
         didSet {
             guard query != oldValue else { return }
-            defaults.set(query.groups.map(\.rawValue), forKey: "groups")
-            defaults.set(query.sort.rawValue, forKey: "sort")
+            let keys = Self.arrangementKeys(query.scope)
+            defaults.set(query.groups.map(\.rawValue), forKey: keys.groups)
+            defaults.set(query.sort.rawValue, forKey: keys.sort)
             rearrange()
         }
+    }
+
+    private static func arrangementKeys(_ scope: Scope) -> (groups: String, sort: String) {
+        scope.hasOwnArrangement ? ("analyzedGroups", "analyzedSort") : ("groups", "sort")
+    }
+
+    private static func savedArrangement(_ scope: Scope, _ defaults: UserDefaults) -> (groups: [GroupKey], sort: SortOrder) {
+        let keys = arrangementKeys(scope)
+        return ((defaults.stringArray(forKey: keys.groups) ?? []).compactMap(GroupKey.init),
+                SortOrder(rawValue: defaults.string(forKey: keys.sort) ?? "") ?? .newest)
+    }
+
+    /// Shows another list, with the grouping and sorting last used there.
+    func show(_ scope: Scope) {
+        var next = query
+        next.scope = scope
+        if scope.hasOwnArrangement != query.scope.hasOwnArrangement { (next.groups, next.sort) = Self.savedArrangement(scope, defaults) }
+        query = next
     }
     private(set) var arrangement = Arrangement()
     private(set) var layout = GridLayout()
@@ -180,7 +199,8 @@ final class AppModel {
         store = LibraryStore(home: location.home)
         self.defaults = defaults
         defaults.register(defaults: ["thumbnailSize": 180.0, "showIssueBoxes": true, "autoAdvance": true,
-                                     "groups": [GroupKey.subject.rawValue], "sort": SortOrder.newest.rawValue])
+                                     "groups": [GroupKey.subject.rawValue], "sort": SortOrder.newest.rawValue,
+                                     "analyzedGroups": [GroupKey.batch.rawValue], "analyzedSort": SortOrder.analyzed.rawValue])
         thumbnailSize = defaults.double(forKey: "thumbnailSize")
         showIssueBoxes = defaults.bool(forKey: "showIssueBoxes")
         showSource = defaults.bool(forKey: "showSource")
@@ -188,8 +208,8 @@ final class AppModel {
         needsRegrade = defaults.bool(forKey: "needsRegrade")
         quickAnalysis = defaults.bool(forKey: "quickAnalysis")
         engineDirectory = EngineLocation.directory(defaults)
-        query = ViewQuery(groups: (defaults.stringArray(forKey: "groups") ?? []).compactMap(GroupKey.init),
-                          sort: SortOrder(rawValue: defaults.string(forKey: "sort") ?? "") ?? .newest)
+        let saved = Self.savedArrangement(.smart(.all), defaults)
+        query = ViewQuery(groups: saved.groups, sort: saved.sort)
         rented.model = self
     }
 
@@ -258,7 +278,7 @@ final class AppModel {
             latestBatch = snapshot.latestBatch
             storedSourceDirs = snapshot.sourceDirs
             revision += 1
-            if case .root(let id) = query.scope, !roots.contains(where: { $0.id == id }) { query.scope = .smart(.all) }
+            if case .root(let id) = query.scope, !roots.contains(where: { $0.id == id }) { show(.smart(.all)) }
             rearrange()
             await arrangeTask?.value
             await previews.sweep()

@@ -2,7 +2,7 @@ import Foundation
 import Synchronization
 
 enum GroupKey: String, CaseIterable, Sendable, Identifiable {
-    case subject, model, family, date, month, source, prompt, lora, workflow, folder, verdict
+    case subject, model, family, date, month, source, prompt, lora, workflow, folder, verdict, batch
 
     var id: String { rawValue }
 
@@ -19,6 +19,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .workflow: "Workflow"
         case .folder: "Folder"
         case .verdict: "Verdict"
+        case .batch: "Analysis Batch"
         }
     }
 
@@ -33,6 +34,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .workflow: "point.3.connected.trianglepath.dotted"
         case .folder: "folder"
         case .verdict: "checkmark.seal"
+        case .batch: "clock.arrow.circlepath"
         }
     }
 
@@ -47,7 +49,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .lora: "No LoRA"
         case .workflow: "No workflow"
         case .folder: "Unknown folder"
-        case .verdict: "Not analyzed"
+        case .verdict, .batch: "Not analyzed"
         }
     }
 
@@ -65,6 +67,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .workflow: item.workflowSignature
         case .folder: item.folder
         case .verdict: item.verdict?.rawValue
+        case .batch: item.batchStart.map { String($0) }
         }
         return raw?.isEmpty == true ? nil : raw
     }
@@ -76,6 +79,8 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .workflow: "Workflow \(value.prefix(8))"
         case .folder: (value as NSString).pathComponents.suffix(2).filter { $0 != "/" }.joined(separator: "/")
         case .verdict: item.verdict?.label ?? missingLabel
+        case .batch: Date(timeIntervalSince1970: item.batchStart ?? 0)
+            .formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().year().hour().minute())
         case .date: Self.format(value, dateStyle: "EEE, MMM d, yyyy", parse: "yyyy-MM-dd")
         case .month: Self.format(value, dateStyle: "LLLL yyyy", parse: "yyyy-MM")
         default: value
@@ -102,7 +107,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
 }
 
 enum SortOrder: String, CaseIterable, Sendable, Identifiable {
-    case worst, best, newest, oldest, likeness, name, rating
+    case worst, best, newest, oldest, likeness, name, rating, analyzed, analyzedOldest
 
     var id: String { rawValue }
 
@@ -115,6 +120,8 @@ enum SortOrder: String, CaseIterable, Sendable, Identifiable {
         case .likeness: "Weakest Likeness First"
         case .name: "Name"
         case .rating: "Highest Rating First"
+        case .analyzed: "Last Analyzed First"
+        case .analyzedOldest: "Longest Since Analyzed First"
         }
     }
 
@@ -133,6 +140,8 @@ enum SortOrder: String, CaseIterable, Sendable, Identifiable {
         case .best: compare(a.grade, b.grade, ascending: false)
         case .newest: nil
         case .oldest: compare(a.createdAt, b.createdAt, ascending: true)
+        case .analyzed: compare(a.analyzedAt, b.analyzedAt, ascending: false)
+        case .analyzedOldest: compare(a.analyzedAt, b.analyzedAt, ascending: true)
         case .likeness: compare(a.likenessScore, b.likenessScore, ascending: true)
         case .rating: compare(a.review.rating == 0 ? nil : Double(a.review.rating),
                               b.review.rating == 0 ? nil : Double(b.review.rating), ascending: false)
@@ -162,6 +171,23 @@ struct GroupNode: Identifiable, Sendable, Equatable {
     var allItems: [Int64] { children.isEmpty ? items : children.flatMap(\.allItems) }
 }
 
+/// Which images were analyzed together. The library has no record of runs, only when each image was done, so a new batch
+/// begins after a long enough pause. An image analyzed again belongs to its latest run only.
+enum AnalysisBatches {
+    static let pause = 10.0 * 60
+
+    static func assign(_ items: inout [ImageItem]) {
+        let done = items.indices.filter { items[$0].analyzedAt != nil }.sorted { items[$0].analyzedAt! < items[$1].analyzedAt! }
+        var start = 0.0, end = -Double.infinity
+        for index in done {
+            let ended = items[index].analyzedAt!, began = ended - (items[index].analysisSeconds ?? 0)
+            if began - end > pause { start = began }
+            items[index].batchStart = start
+            end = ended
+        }
+    }
+}
+
 struct ViewQuery: Sendable, Equatable {
     var scope: Scope = .smart(.all)
     var search = ""
@@ -181,6 +207,8 @@ struct Arrangement: Sendable, Equatable {
     var order: [Int64] { groups.isEmpty ? flat : groups.flatMap(\.allItems) }
 
     static func make(items: [ImageItem], query: ViewQuery) -> Arrangement {
+        var items = items
+        if query.groups.contains(.batch) { AnalysisBatches.assign(&items) }  // from all images, so filtering never splits one
         var result = Arrangement()
         let search = SearchText(query.search)
         var matching: [Int] = []
@@ -194,12 +222,12 @@ struct Arrangement: Sendable, Equatable {
         if query.groups.isEmpty {
             result.flat = matching.map { items[$0].id }
         } else {
-            result.groups = group(matching, items, by: query.groups[...], parent: "", depth: 0)
+            result.groups = group(matching, items, by: query.groups[...], oldestBatchFirst: query.sort == .analyzedOldest, parent: "", depth: 0)
         }
         return result
     }
 
-    private static func group(_ indices: [Int], _ items: [ImageItem], by keys: ArraySlice<GroupKey>,
+    private static func group(_ indices: [Int], _ items: [ImageItem], by keys: ArraySlice<GroupKey>, oldestBatchFirst: Bool,
                               parent: String, depth: Int) -> [GroupNode] {
         guard let key = keys.first else { return [] }
         var buckets: [String?: [Int]] = [:]
@@ -215,6 +243,8 @@ struct Arrangement: Sendable, Equatable {
             switch key {
             case .date, .month:
                 return x > y
+            case .batch:
+                return (Double(x)! > Double(y)!) != oldestBatchFirst
             case .verdict:
                 let order = Verdict.allCases.map(\.rawValue)
                 return order.firstIndex(of: x)! < order.firstIndex(of: y)!
@@ -225,7 +255,7 @@ struct Arrangement: Sendable, Equatable {
         }
         return ordered.map { bucket in
             let id = "\(parent)\u{1F}\(key.rawValue)=\(bucket.value ?? "\u{0}")"
-            let children = group(bucket.members, items, by: keys.dropFirst(), parent: id, depth: depth + 1)
+            let children = group(bucket.members, items, by: keys.dropFirst(), oldestBatchFirst: oldestBatchFirst, parent: id, depth: depth + 1)
             return GroupNode(id: id, key: key, title: bucket.title, depth: depth, count: bucket.members.count,
                              children: children,
                              items: children.isEmpty ? bucket.members.map { items[$0].id } : [])

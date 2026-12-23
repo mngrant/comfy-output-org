@@ -122,6 +122,10 @@ private struct SingleImageDetails: View {
             } else {
                 Button("Analyze This Image") { model.analyze([item.id]) }.disabled(model.job != nil)
             }
+            if let date = item.analyzedAt {
+                Text("Analyzed \(Date(timeIntervalSince1970: date).formatted(date: .abbreviated, time: .shortened))")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if let places = CloseUpPlace.summary(detail?.closeUps ?? []) {  // for failed images too
                 Label(places, systemImage: "network").font(.callout).foregroundStyle(.secondary)
             }

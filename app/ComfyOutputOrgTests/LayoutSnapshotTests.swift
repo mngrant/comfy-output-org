@@ -34,6 +34,7 @@ struct LayoutSnapshotTests {
             }
             try db.execute("""
                 INSERT INTO reviews (image_id, decision, rating, reviewed_at) VALUES (2, 'keep', 4, 0), (4, 'reject', 1, 0), (8, 'keep', 5, 0);
+                UPDATE analyses SET analyzed_at = 1766500000 + image_id * 14 - (image_id % 3) * 90000, duration_s = 14;
                 INSERT INTO image_models SELECT id, 'lora', 'film_grain_v3', 0.8 FROM images WHERE id % 2 = 0;
                 UPDATE images SET seed = 123456789, steps = 28, cfg = 3.5, sampler = 'euler', scheduler = 'simple', width = 480, height = 640;
                 """)
@@ -70,6 +71,10 @@ struct LayoutSnapshotTests {
         model.query.groups = [.source]
         await model.settle()
         try await draw(RootView().environment(model), "by-source", dark: false)
+        model.show(.smart(.recentlyAnalyzed))
+        await model.settle()
+        try await draw(RootView().environment(model), "recently-analyzed", dark: false)
+        model.show(.smart(.all))
         model.query.groups = [.subject, .model]
         model.query.scope = .smart(.cloudOnly)
         await model.settle()

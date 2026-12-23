@@ -228,7 +228,7 @@ struct EmptyListView: View {
         case nil, .all: "Choose Refresh to look for new images."
         case .notReviewed: "Every image has been marked Keep or Reject."
         case .keep, .reject: "Select an image and press K to keep it or X to reject it."
-        case .passed, .needsLook, .failed, .likenessFailed, .likenessNotGraded: "Images appear here after they are analyzed."
+        case .recentlyAnalyzed, .passed, .needsLook, .failed, .likenessFailed, .likenessNotGraded: "Images appear here after they are analyzed."
         case .notAnalyzed:
             switch model.cloudToAnalyze(model.items.map(\.id)).count {
             case 0: "Every image has been analyzed."
