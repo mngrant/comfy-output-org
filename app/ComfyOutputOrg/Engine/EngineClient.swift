@@ -23,7 +23,7 @@ enum EngineFailure: Error, Equatable, LocalizedError {
         case .reported(let message):
             message
         case .blocked(signatureIsValid: false):
-            "macOS blocked the analysis engine, because the certificate this app was built with is no longer valid. Quit the app. In Xcode, choose Product > Clean Build Folder, then run it again."
+            "macOS blocked the analysis engine, because the certificate this app was built with is no longer valid. Quit the app, choose a valid certificate as described in the project’s Config/Signing.xcconfig, and build it again."
         case .blocked(signatureIsValid: true):
             "macOS didn’t let the analysis engine open its files. In System Settings > Privacy & Security > Files & Folders, allow Comfy Output Org to use the folder the engine is in. Then quit the app and open it again."
         case .stoppedUnexpectedly(let reason):
