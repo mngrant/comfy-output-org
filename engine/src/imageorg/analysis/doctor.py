@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from ..common import DEFAULTS, EngineError
-from . import facemodels, ollama, vision
+from . import facemodels, judge, ollama, vision
 
 
 def preflight(settings: dict) -> None:
@@ -34,6 +34,13 @@ def doctor_checks(settings: dict) -> list[dict]:
                 f"Run in Terminal: ollama pull {DEFAULTS['vision_model']}"
             )
             add("Vision model", False, str(e), choice)
+        checker = settings.get("hand_model") or DEFAULTS["hand_model"]
+        if checker == judge.OFF:
+            add("Hand checker (optional)", True, "Turned off in Settings.")
+        elif judge.available(checker):
+            add("Hand checker (optional)", True, f"{checker} is installed and gives a second opinion on hands.")
+        else:
+            add("Hand checker (optional)", True, f"Not installed. Hands are checked by the vision model alone. To add it, run in Terminal: ollama pull {checker}")
 
     for file in facemodels.MODELS:
         state = facemodels.verify(file)

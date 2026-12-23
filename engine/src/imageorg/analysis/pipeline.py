@@ -10,7 +10,7 @@ from PIL import Image, ImageOps
 
 from .. import __version__
 from ..common import DEFAULTS, EngineError
-from . import findings, grading, likeness, ollama, prompts, remote, vision
+from . import findings, grading, judge, likeness, ollama, prompts, remote, vision
 from .images import CROP_SIDE, Box, ImageProblem, View, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
 from .people import People, face_frame
 
@@ -136,7 +136,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         record = {"kind": kind, "box": [round(v, 5) for v in frame]}
         raw["crops"].append(record)
         try:
-            _inspect_crop(model, prompt, im, kind, frame, record, tell, away)
+            _inspect_crop(model, prompt, im, kind, frame, record, tell, away, settings["hand_model"])
         except ollama.BadReply as e:
             record["error"] = str(e)  # the full-image pass still stands
             say(kind="note", text="No usable answer, so this close-up doesn’t count.")
@@ -181,7 +181,7 @@ def close_up_views(kind: str, im: Image.Image, frame: Box) -> list[View]:
 
 
 def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, frame: Box, record: dict,
-                  tell: Tell | None, away: remote.CloseUps | None = None) -> list[dict]:
+                  tell: Tell | None, away: remote.CloseUps | None = None, hand_model: str = judge.OFF) -> list[dict]:
     ask, schema, categories = {
         "face": (prompts.face, prompts.FACE_SCHEMA, prompts.FACE_CATEGORIES),
         "hand": (prompts.hand, prompts.HAND_SCHEMA, prompts.HAND_CATEGORIES),
@@ -197,6 +197,15 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
     wide, *closer = close_up_views(kind, im, frame)
     record["answer"] = look(wide, _listener(tell, categories, f"vlm:{kind}", frame))
     record["enlarged"] = round(wide.factor, 2)
+    if closer and (opinion := judge.look(hand_model, closer[0])):
+        record["judge"] = opinion
+        doubt = judge.doubt(opinion)
+        if tell:
+            tell(kind="note", text="The hand checker sees a problem." if doubt >= findings.BROKEN
+                 else "The hand checker finds this hand fine." if doubt < findings.FINE else "The hand checker isn’t sure.")
+        # When both find it fine, another written answer would only cost time. A view that was sent away is there already.
+        if away is None and doubt < findings.FINE and not findings.serious(findings.close_up_issues(kind, record, categories)[0]):
+            closer = []
     if closer:
         if tell:
             tell(kind="note", text="Looking again from closer.")
@@ -205,7 +214,7 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
         except ollama.BadReply:
             pass  # the first look stands
     found = findings.close_up_issues(kind, record, categories)[0]
-    if kind == "hand" and tell and "again" in record:
+    if kind == "hand" and tell and "again" in record and "judge" not in record:
         alone = findings.close_up_issues(kind, {k: v for k, v in record.items() if k != "again"}, categories)[0]
         if findings.serious(found) or findings.serious(alone):
             both = any(i["severity"] >= 4 for i in found)

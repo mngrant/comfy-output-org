@@ -181,7 +181,7 @@ def list_vision_models() -> list[dict]:
     return sorted(found, key=lambda m: m["name"])
 
 
-def require_model(name: str, *, refresh: bool = False) -> None:
+def require_model(name: str, *, refresh: bool = False, needs: tuple[str, ...] = ("completion", "vision")) -> None:
     """Raise EngineError unless `name` is installed, runs on this Mac and can see images."""
     key = (base_url(), name)
     if key in _approved and not refresh:
@@ -197,9 +197,15 @@ def require_model(name: str, *, refresh: bool = False) -> None:
         raise EngineError(f"Ollama could not describe the model “{name}”. {e}") from e
     if is_cloud(name, info):
         raise EngineError(f"“{name}” runs in the cloud. Choose a model that runs on this Mac.")
-    if not _can_see(info.get("capabilities")):
+    if not set(needs) <= set(info.get("capabilities") or ()):
         raise EngineError(f"“{name}” cannot look at images. Choose a vision model in Settings.")
     _approved.add(key)
+
+
+def decide(model: str, state: str, image: bytes, questions: dict) -> dict:
+    """Yes-or-no questions about one image for a decision model. The answers are probabilities."""
+    return _request("/v1/systemone", {
+        "model": model, "state": state, "images": [base64.b64encode(image).decode()], "questions": questions}, timeout=_TIMEOUT)
 
 
 def ask(model: str, system: str, prompt: str, image: bytes, schema: dict,

@@ -1315,8 +1315,11 @@ final class AppModel {
 
     func setting(_ key: String) -> String { settings[key] ?? Self.settingDefaults[key] ?? "" }
 
+    /// Gives a second opinion on hands when it is installed in Ollama.
+    static let handChecker = "clef-2:35b-a3b-nvfp4"
+
     static let settingDefaults = [
-        "vision_model": "qwen3.8:27b-mxfp8", "pass_at": "80", "fail_below": "55",
+        "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
         "remote_enabled": "0", "remote_faces": "0", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
         "remote_max_minutes": "60", "remote_min_images": "20",

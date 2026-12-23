@@ -10,6 +10,7 @@ SF_DATALESS = 0x40000000  # macOS: contents live only in iCloud; reading would d
 
 DEFAULTS: dict[str, str] = {
     "vision_model": "qwen3.8:27b-mxfp8",
+    "hand_model": "clef-2:35b-a3b-nvfp4",  # a second opinion on hands, used when it is installed; "off" to do without
     "pass_at": "80",
     "fail_below": "55",
     "likeness_pass_cosine": "0.50",

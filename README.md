@@ -7,6 +7,7 @@ You need a Mac with macOS 15 or later, Xcode, [uv](https://docs.astral.sh/uv/) a
 
 ```sh
 ollama pull qwen3.8:27b-mxfp8        # the default vision model; choose another in Settings
+ollama pull clef-2:35b-a3b-nvfp4     # optional, 35 GB: a second opinion on hands
 cd engine
 uv sync --python 3.12
 .venv/bin/imageorg setup             # downloads the face models once
@@ -22,7 +23,7 @@ uv sync --python 3.12
 
 Grades are a sorting aid and accuracy varies by style, so look before you delete.
 
-**What counts:** only the people the picture is about. Faces less than half the size of the main one, and the hands beside them, are treated as background. Open mouths get their own close-up to check the teeth. Every main hand is looked at twice, once from closer. A problem seen in one view asks for your review, and it takes both to fail an image. A serious complaint about an arm or leg has to come back in a second look, or it counts for little. Fingers that are truly missing can still go unnoticed.
+**What counts:** only the people the picture is about. Faces less than half the size of the main one, and the hands beside them, are treated as background. Open mouths get their own close-up to check the teeth. Every main hand gets a second opinion from Clef 2, a small extra model that only judges whether a hand looks right, and a second look from closer when either model has doubts. Without Clef 2, every main hand is looked at twice. A problem seen in one view asks for your review, and it takes both to fail an image. A serious complaint about an arm or leg has to come back in a second look, or it counts for little. Fingers that are truly missing can still go unnoticed.
 
 Expect 20 to 60 seconds per image on an M2 Ultra, so run large folders overnight. The quick option skips the close-ups and second looks. You can stop at any time and continue later.
 

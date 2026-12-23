@@ -11,7 +11,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
 import imageorg
-from imageorg.analysis import analyze_image, doctor_checks, facemodels, findings, grading, likeness, list_vision_models
+from imageorg.analysis import analyze_image, doctor_checks, facemodels, findings, grading, judge, likeness, list_vision_models
 from imageorg.analysis import ollama, pipeline, preflight, prompts, vision
 from imageorg.analysis.images import ImageProblem, clamp_box, from_crop, load_rgb, sharpness
 from imageorg.common import DEFAULTS, EngineError
@@ -30,6 +30,7 @@ class FakeOllama:
     def __init__(self):
         self.replies = []  # str, dict, or (status, body); the last one repeats
         self.chats = []
+        self.opinions, self.doubt = [], 0.2  # what the hand checker was asked, and what it thinks
         self.models = {
             MODEL: {"capabilities": ["completion", "vision"]},
             "text-only": {"capabilities": ["completion"]},
@@ -61,6 +62,12 @@ class FakeOllama:
                     return self.send(404, {"error": "model not found"})
                 if self.path == "/api/show":
                     return self.send(200, fake.models[body["model"]])
+                if self.path == "/v1/systemone":
+                    fake.opinions.append(body)
+                    if isinstance(fake.doubt, tuple):
+                        return self.send(*fake.doubt)
+                    yes = lambda k: 1 - fake.doubt if k in ("real", "structure") else fake.doubt
+                    return self.send(200, {"answers": {k: {"type": "noul", "noul": yes(k)} for k in body["questions"]}})
                 fake.chats.append(body)
                 reply = fake.replies.pop(0) if len(fake.replies) > 1 else fake.replies[0]
                 if isinstance(reply, tuple):
@@ -94,6 +101,7 @@ def empty_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("IMAGEORG_HOME", str(tmp_path_factory.mktemp("home")))
     monkeypatch.setattr(likeness, "_models", None)
     likeness._sources.clear()
+    judge._missing.clear()
 
 
 @pytest.fixture
@@ -453,6 +461,46 @@ def test_no_close_ups_of_bystanders():
     assert "mouth" not in small  # too few pixels to judge teeth
 
 
+CHECKER = "clef-2:35b-a3b-nvfp4"
+
+
+@pytest.mark.parametrize("doubt, complaint, severity, written", [
+    (0.2, "", 0, 1),  # both find it fine: no further written answer
+    (0.2, "The wrist bends backward.", 3, 2),
+    (0.2, "The ring finger has melted onto the ladder.", 2, 1),  # it counted five fingers, so that alone is not serious
+    (0.55, "The wrist bends backward.", 4, 2),
+    (0.62, "The ring finger has melted onto the ladder.", 4, 2),
+    (0.62, "", 0, 2),
+    (0.9, "", 3, 2),
+    ((500, {"error": "no"}), "The wrist bends backward.", 4, 2),
+    ((200, {"answers": {}}), "", 0, 2),
+])
+def test_hand_checker_gives_a_second_opinion(conn, picture, fake, monkeypatch, doubt, complaint, severity, written):
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.5, 0.5, 0.4, 0.4))])
+    fake.models[CHECKER] = {"capabilities": ["decision", "vision"]}
+    fake.doubt = doubt
+    hand = {"hands": [{"fingers_visible": 5, "partly_hidden": True}], "issues": [issue("anatomy", 4, box=(300, 300, 700, 700), description=complaint)] if complaint else []}
+    fake.replies = [CLEAN, hand]
+    result = analyze_image(conn, add(conn, picture, positive_prompt="a violet teapot"), SETTINGS)
+    assert max([i["severity"] for i in result["issues"]], default=0) == severity
+    assert len(fake.chats) == 1 + written and len(fake.opinions) == 1
+    assert "teapot" in json.dumps(fake.chats) and "teapot" not in json.dumps(fake.opinions)  # the picture's own prompt is not part of the question
+    (crop,) = json.loads(result["analysis"]["raw_json"])["crops"]
+    assert ("judge" in crop) == isinstance(doubt, float)
+
+
+@pytest.mark.parametrize("model, chosen", [(None, CHECKER), ({"capabilities": ["completion", "vision"]}, CHECKER),
+                                           ({"capabilities": ["decision", "vision"], "remote_host": "https://ollama.com"}, CHECKER),
+                                           ({"capabilities": ["decision", "vision"]}, "off")])
+def test_hands_are_checked_as_before_without_a_hand_checker(conn, picture, fake, monkeypatch, model, chosen):
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.5, 0.5, 0.4, 0.4))])
+    if model:
+        fake.models[CHECKER] = model
+    fake.replies = [CLEAN, {"hands": [], "issues": []}]
+    result = analyze_image(conn, add(conn, picture), {**SETTINGS, "hand_model": chosen})
+    assert not fake.opinions and len(fake.chats) == 3 and "judge" not in json.loads(result["analysis"]["raw_json"])["crops"][0]
+
+
 def test_older_fused_finger_claims_count_less_when_the_fingers_were_counted():
     def severity(text, *counts):
         answer = {"hands": [{"fingers_visible": n} for n in counts]}
@@ -691,7 +739,7 @@ def test_setup_verifies_before_installing(tmp_path, monkeypatch):
 def test_doctor_gives_a_fix_for_every_failure(fake, monkeypatch):
     checks = doctor_checks(SETTINGS)
     assert {c["name"]: c["ok"] for c in checks} == {
-        "Ollama": True, "Vision model": True, "Face detector (YuNet)": False, "Face comparison (AuraFace)": False,
+        "Ollama": True, "Vision model": True, "Hand checker (optional)": True, "Face detector (YuNet)": False, "Face comparison (AuraFace)": False,
         "Apple Vision": True,
     }
     with pytest.raises(EngineError, match="Run setup"):

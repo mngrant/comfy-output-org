@@ -5,6 +5,7 @@ import math
 import re
 from collections.abc import Iterable
 
+from . import judge
 from .images import Box, clamp_box, covered, from_crop, iou
 from .people import People
 
@@ -190,6 +191,26 @@ def two_views(answer: dict, again: dict, categories: tuple[str, ...], frame: Box
     return dedupe(found), dropped
 
 
+FINE, BROKEN, SURELY_BROKEN = 0.5, 0.6, 0.65  # the hand checker's doubt, see judge.py
+
+
+def with_opinion(found: list[Issue], opinion: dict, frame: Box) -> list[Issue]:
+    """What the vision model said about a hand, weighed by the hand checker. A complaint they share can fail an image.
+    One that only the hand checker has asks for a look, and one it finds no reason for counts for little."""
+    doubt = judge.doubt(opinion)
+    if doubt is None:
+        return found
+    body = [i for i in found if i["category"] in _BODY]
+    if doubt < FINE:
+        return [_soften(i, 3 if i["severity"] >= 4 else 2) if i in body else i for i in found]
+    if doubt >= BROKEN and (worst := max((i for i in body if i["severity"] >= 2), key=lambda i: i["severity"], default=None)):
+        raised = {**worst, "severity": max(worst["severity"], 4), "confidence": max(worst["confidence"], 0.8)}
+        return [raised if i is worst else i for i in found]
+    if doubt >= SURELY_BROKEN and not body:
+        return [*found, make_issue("hands", 3, 0.8, judge.describe(opinion), "vlm:hand", frame)]
+    return found
+
+
 def _soften(issue: Issue, severity: int) -> Issue:
     return {**issue, "severity": min(issue["severity"], severity), "confidence": min(issue["confidence"], 0.5)}
 
@@ -251,6 +272,8 @@ def close_up_issues(kind: str, record: dict, categories: tuple[str, ...]) -> tup
     elif kind == "hand":
         found, dropped = _hand_view(answer, categories, frame)
         found = doubt(answer, found)
+    if kind == "hand" and isinstance(record.get("judge"), dict):
+        found = with_opinion(found, record["judge"], closer_frame(frame))
     elif kind == "face":
         found, dropped = drop_enlarged_skin(found, _finite(record.get("enlarged")) or 1)
     elif kind == "mouth" and good_teeth(answer):

@@ -90,6 +90,13 @@ private struct GradingSettings: View {
                 Text("Only models installed on this Mac are listed.").foregroundStyle(.secondary)
             }
             Section {
+                Toggle("Double-check hands with Clef 2", isOn: Binding(
+                    get: { model.setting("hand_model") != "off" },
+                    set: { model.setSetting("hand_model", $0 ? AppModel.handChecker : "off") }))
+            } footer: {
+                Text("A second model that only judges whether a hand looks right. It runs on this Mac and needs about 26 GB of memory while images are analyzed. If it isn’t installed, hands are checked by the vision model alone. Health Check shows whether it is there.").foregroundStyle(.secondary)
+            }
+            Section {
                 threshold("Pass at or above", key: "pass_at", range: 1...100, step: 1, digits: 0)
                 threshold("Fail below", key: "fail_below", range: 0...99, step: 1, digits: 0)
                 if value("fail_below") >= value("pass_at") { Text("“Fail below” needs to be lower than “Pass at or above”.") }
