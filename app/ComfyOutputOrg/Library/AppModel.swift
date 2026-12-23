@@ -208,12 +208,12 @@ final class AppModel {
                 guard await createLibrary() else { return }
                 database = try LibraryDatabase(path: location.database.path)
             }
-            phase = .ready
             await CloudPreviews.shared.whenPaused { [weak self] in
                 self?.notice = Notice(text: "iCloud previews are paused until you reopen the app, because macOS was downloading full images to make them.",
                                       isProblem: true)
             }
             await reload()
+            phase = .ready  // only now: until the settings are read, the defaults would apply, and those save sidecars
             if needsRegrade { scheduleBackgroundWork() }  // levels changed just before the last quit
             if !borrowed.isEmpty { Task { await returnLeftovers() } }  // the app quit during an iCloud analysis
         } catch {

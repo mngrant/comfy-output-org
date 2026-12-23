@@ -163,9 +163,13 @@ struct RentedGPUTests {
         let (library, model) = try await prepared()
         defer { library.remove() }
         try touch(library, "limit")
+        try touch(library, "hold")  // the limit is reached while images are still being analyzed
         model.analyze([1, 2])
         try await until { model.rented.question != nil }
         model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until("for the limit") { has(library, "ended.txt") && model.rented.status == nil }
+        #expect(model.job != nil)
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
         try await until { model.notice?.text.contains("spending limit") == true }
         #expect(model.rented.status == nil && model.rented.analyzeArguments.isEmpty)
     }
