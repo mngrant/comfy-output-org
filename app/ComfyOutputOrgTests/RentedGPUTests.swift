@@ -90,6 +90,7 @@ struct RentedGPUTests {
         let question = try #require(model.rented.question)
         let text = RentedGPUQuestion.text(question, model)
         #expect(text.contains("3 images") && text.contains("L40") && text.contains("$0.82") && text.contains("$1.00") && !text.contains("faces"))
+        #expect(text.contains("Each hand is sent twice") && text.contains("at most 10 close-ups per image, 30 in total") && text.contains("$0.01 to $0.02"))
 
         model.rented.answer(question, useGPU: true)
         try await until("ready") { model.rented.status?.state == .ready && model.job != nil && library.text("input-analyze.txt") != "" }
@@ -241,11 +242,19 @@ struct RentedGPUTests {
         #expect(throws: KeychainKeyStore.Failure.self) { try KeychainKeyStore().save("x") }
     }
 
+    @Test func estimateCountsEveryViewAndStaysWithinTheLimit() {
+        #expect(RentedGPU.closeUpsPerImage(withFaces: false) == 10 && RentedGPU.closeUpsPerImage(withFaces: true) == 13)
+        let run = RentedGPU.estimate(images: 120, withFaces: false, price: 0.8, limit: 1)
+        #expect(abs(run.lowerBound - 0.4) < 0.001 && abs(run.upperBound - 0.8) < 0.001)
+        #expect(RentedGPU.estimate(images: 120, withFaces: true, price: 0.8, limit: 5).upperBound > run.upperBound)
+        #expect(RentedGPU.estimate(images: 5000, withFaces: false, price: 0.8, limit: 1) == 1...1)
+    }
+
     @Test func detailsSayWhereCloseUpsWereChecked() throws {
-        let raw = #"{"crops":[{"kind":"face","checks":[{"on":"mac","sent":false}]},{"kind":"hand","checks":[{"on":"runpod","sent":true},{"on":"mac","sent":true}]},{"kind":"hand","checks":[{"on":"mac","sent":true}]},{"kind":"mouth"}]}"#
+        let raw = #"{"crops":[{"kind":"face","checks":[{"on":"mac","sent":false}]},{"kind":"hand","checks":[{"view":"wide","on":"runpod","sent":true},{"view":"closer","on":"mac","sent":true}]},{"kind":"hand","checks":[{"on":"runpod","sent":true},{"on":null,"sent":true}]},{"kind":"mouth"}]}"#
         let places = CloseUpPlace.read(raw)
-        #expect(places.count == 3)
-        #expect(CloseUpPlace.summary(places) == "Close-ups checked on a rented GPU: 1 hand; checked on this Mac: 1 face and 1 hand. Sent without a usable answer: 1 hand.")
+        #expect(places.count == 5)
+        #expect(CloseUpPlace.summary(places) == "Close-ups checked on a rented GPU: 2 views of hands; checked on this Mac: 1 face and 1 view of hands. Sent, but the answer wasn’t used: 2 views of hands.")
         #expect(CloseUpPlace.summary(CloseUpPlace.read(#"{"crops":[{"kind":"hand"}]}"#)) == nil && CloseUpPlace.read("junk").isEmpty)
     }
 }

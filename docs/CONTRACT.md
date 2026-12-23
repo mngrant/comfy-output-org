@@ -71,9 +71,10 @@ For people: [RENTED_GPU.md](RENTED_GPU.md). Code: `analysis/remote.py` (what is 
 
 - **Two addresses only:** `https://api.runpod.io/v2` with the account key, `https://{pod}-8000.proxy.runpod.net` with that pod's own key. Certificates checked, no redirects, no proxies. `ollama.py` stays loopback-only.
 - **Keys** are in the Keychain and travel through stdin. Never in arguments, environment variables of this Mac, files, logs or the database. `analyze` never gets the account key.
-- **One seam:** `away.ask(…)` in `pipeline._inspect_crop`. `away=None` is the local path, unchanged. First looks are sent as soon as the close-ups are chosen and used in the usual order, so events and results don't depend on timing.
-- **Every failure** is a note in the live view and a question to the local model. One close-up waits at most 95 seconds, and after three failures in a row the pod is not asked again.
-- **`raw_json`:** each entry in `crops` gets `checks`, one per look: `{"on":"runpod"|"mac","sent":true|false,"model":"…"}`. `sent` is true when the pixels left this Mac, even if the answer then came from here. Absent when no rented GPU was involved.
+- **One seam:** `away.ask(view, …)` in `pipeline._inspect_crop`. `away=None` is the local path, unchanged. `pipeline.close_up_views` is the only place that knows what the model is shown (hands: a wide and a closer, mirrored view), for both paths. All views are sent as soon as the close-ups are chosen and used in the usual order, so events and results don't depend on timing.
+- **Faces:** unless `remote_faces` is 1, a hand view that shows more than a quarter of a detected face stays here. Each view is judged by the part of the original image it shows.
+- **Every failure** is a note in the live view and a question to the local model. Each view falls back by itself and waits at most 95 seconds. After six failed views in a row the pod is not asked again.
+- **`raw_json`:** each entry in `crops` gets `checks`, one per view: `{"view":"wide"|"closer","on":"runpod"|"mac"|null,"sent":true|false,"model":"…"}`. `on` is null for a view that was given up because the first one had no usable answer. `sent` is true when the pixels left this Mac, even if the answer then came from here. Absent when no rented GPU was involved.
 - **`rented-pod.json`** in the support folder exists while a pod may exist: name, id, state, price, no keys. It is written before the pod is asked for. A pod is deleted only when it is in this file and carries exactly that name.
 - The pod key is new for each pod. It is an environment variable of the pod, so it can be seen in the owner's Runpod account.
 

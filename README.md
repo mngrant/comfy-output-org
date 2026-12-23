@@ -22,7 +22,7 @@ uv sync --python 3.12
 
 Grades are a sorting aid and accuracy varies by style, so look before you delete.
 
-**What counts:** only the people the picture is about. Faces less than half the size of the main one, and the hands beside them, are treated as background. Open mouths get their own close-up to check the teeth. A serious complaint about a hand, arm or leg has to come back in a second look, or it counts for little. Fingers that are truly missing can still go unnoticed.
+**What counts:** only the people the picture is about. Faces less than half the size of the main one, and the hands beside them, are treated as background. Open mouths get their own close-up to check the teeth. Every main hand is looked at twice, once from closer. A problem seen in one view asks for your review, and it takes both to fail an image. A serious complaint about an arm or leg has to come back in a second look, or it counts for little. Fingers that are truly missing can still go unnoticed.
 
 Expect 20 to 60 seconds per image on an M2 Ultra, so run large folders overnight. The quick option skips the close-ups and second looks. You can stop at any time and continue later.
 

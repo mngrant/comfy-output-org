@@ -5,10 +5,12 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 ## What is sent
 | Sent | Never sent |
 |---|---|
-| Close-ups of hands and mouths, as fresh JPEGs without metadata | Whole images |
+| Close-ups of hands and mouths, as fresh JPEGs without metadata. Every hand goes twice: once with some space around it, once from closer and mirrored | Whole images |
 | The app's own fixed question | Your prompts, file names, folders, workflows |
 | Faces, only if you turn on **Send faces too** | Your Runpod key (it goes to Runpod's API only, never into the pod) |
 
+- That is at most 10 close-ups per image (4 hands twice, 2 mouths), or 13 with faces.
+- A hand close-up in which more than a quarter of a face is visible stays on this Mac. Each of the two views is judged separately.
 - A cropped face still shows who someone is. A mouth is part of a face, and a hand close-up can show clothing, background, or a face the app did not notice.
 - The connection is encrypted, but it ends at Runpod's web proxy, which runs on Cloudflare. Both could technically see what passes through ([Runpod's description](https://docs.runpod.io/pods/configuration/expose-ports)). The computer belongs to Runpod's Secure Cloud, in data centers, not to a private person.
 - The app keeps no log of close-ups in the pod, and the pod's disk is deleted with it.
@@ -34,6 +36,7 @@ Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15,
 | RTX 4090 / RTX 3090 (smaller model, see below) | 24 GB | $0.89 / $0.50 |
 
 - You pay from the moment the pod starts, including the start itself. Our **estimate** is 4 to 10 minutes and $0.05 to $0.15 per start, because about 10 GB of software and 31 GB of model have to be downloaded. Close-ups are checked on this Mac until it is ready.
+- The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac, while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.34 to $0.68. **These are our estimates**, not measurements.
 - The standard limits are $1.20 an hour, $1.00 per run and 60 minutes. The amount shown is an estimate. Disk space adds less than one cent an hour.
 - Nothing costs anything between runs, unless you add a network volume.
 
@@ -71,5 +74,5 @@ These can only be checked with a real pod. Keep the Runpod console open.
 5. Start again and press **Stop and Delete Pod** while it is starting. The pod disappears.
 6. Start again and force-quit the app. The pod disappears.
 7. Start again and turn off Wi-Fi once it is ready. After about 3 minutes the pod disappears by itself (check on another device).
-8. The image details say which close-ups were checked on the rented GPU, and grades are about the same as before.
-9. The next day, check the charges under Billing.
+8. The image details say where the close-ups were checked, with two views for each hand, and grades are about the same as before.
+9. The next day, compare the charges under Billing with the guess in the question.

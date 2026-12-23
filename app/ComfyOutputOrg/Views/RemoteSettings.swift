@@ -17,7 +17,7 @@ struct RemoteSettings: View {
                     get: { rented.isOn }, set: { if $0 { isWarning = true } else { model.setSetting("remote_enabled", "0") } }))
                 LabeledContent("Status") { status }
             } footer: {
-                note("Speeds up large analyses. Close-ups of hands and mouths go to a computer you rent by the second from Runpod. Whole images, prompts and file names stay on this Mac. The app asks before every run and deletes the rented computer afterwards.")
+                note("Speeds up large analyses. Close-ups of hands (two of each) and mouths go to a computer you rent by the second from Runpod. Whole images, prompts and file names stay on this Mac. The app asks before every run and deletes the rented computer afterwards.")
             }
             Section {
                 SecureField(rented.hasKey ? "Replace key" : "Runpod key", text: $newKey, prompt: Text("Paste it here"))
@@ -42,7 +42,7 @@ struct RemoteSettings: View {
             } header: {
                 Text("What may be sent")
             } footer: {
-                note("Hands and mouths are sent when this is off. A cropped face still shows who someone is, so faces stay here unless you turn this on. A hand close-up that also shows a face the app found stays here too.")
+                note("Hands and mouths are sent when this is off. A cropped face still shows who someone is, so faces stay here unless you turn this on. A hand close-up that clearly shows a face the app found stays here too.")
             }
             Section {
                 stepper("Highest price per hour", "remote_max_price", 0.1...5, 0.1) { RentedGPU.money($0) }
@@ -184,7 +184,16 @@ struct RentedGPUQuestion: ViewModifier {
     }
 
     static func text(_ question: RentedGPU.Question, _ model: AppModel) -> String {
-        let what = model.setting("remote_faces") == "1" ? "faces, hands and mouths" : "hands and mouths"
-        return "\(AppModel.count(question.images.count, "image")) may send close-ups of \(what) to Runpod. The GPU (\(question.offer.gpu)) costs \(RentedGPU.money(question.offer.price)) an hour, and this run stops using it at \(RentedGPU.money(Double(model.setting("remote_spend_limit")) ?? 0)). It is deleted when the run ends."
+        let faces = model.setting("remote_faces") == "1", limit = Double(model.setting("remote_spend_limit")) ?? 0
+        let each = RentedGPU.closeUpsPerImage(withFaces: faces), images = question.images.count
+        let cost = RentedGPU.estimate(images: images, withFaces: faces, price: question.offer.price, limit: limit)
+        let low = RentedGPU.money(cost.lowerBound), high = RentedGPU.money(cost.upperBound)
+        return """
+            \(AppModel.count(images, "image")) may send close-ups of \(faces ? "faces, hands and mouths" : "hands and mouths") to Runpod. \
+            Each hand is sent twice, the second time from closer. That is at most \(each) close-ups per image, \((each * images).formatted()) in total.
+
+            The GPU (\(question.offer.gpu)) costs \(RentedGPU.money(question.offer.price)) an hour. A rough guess for this run is \(low == high ? low : "\(low) to \(high)"). \
+            It is never used beyond \(RentedGPU.money(limit)), and it is deleted when the run ends.
+            """
     }
 }

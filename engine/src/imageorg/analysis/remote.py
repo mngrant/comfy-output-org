@@ -27,17 +27,17 @@ from PIL import Image
 
 from ..common import home
 from . import prompts
-from .images import CROP_SIDE, Box, covered, crop, jpeg
+from .images import Box, View, covered, jpeg
 from .ollama import Pieces, _NoRedirect
 
 API = "https://api.runpod.io/v2"
 POD = "https://{id}-8000.proxy.runpod.net"
 PREFIX = "comfy-output-org-"
 SERVED = "close-ups"  # what the model is called inside the pod
-AT_ONCE = 6
+AT_ONCE = 8  # as many as the pod works on together, see --max-num-seqs in pod/template.json
 PATIENCE = 95.0  # seconds for one close-up; Runpod's proxy gives up after 100
 _MAX_REPLY = 2_000_000
-_GIVE_UP_AFTER = 3  # failures in a row
+_GIVE_UP_AFTER = 6  # failed views in a row, such as both views of three hands
 _FACE_SHARE = 0.25  # a hand close-up showing more of a face than this counts as a picture of the face
 
 
@@ -200,9 +200,9 @@ class _Question:
     """One close-up on its way. Runs in a thread that can never keep the engine from ending."""
 
     def __init__(self, pod: dict, key: str, picture: bytes, kind: str, factor: float, gate: threading.Semaphore):
-        self.id, self.model = _identity(kind, picture, factor), pod.get("model")
+        self.model = pod.get("model")
         self.sent, self.text, self.answer, self.problem = False, "", None, ""
-        self._done, self._end = threading.Event(), time.monotonic() + PATIENCE
+        self._done, self._end, self._lock = threading.Event(), time.monotonic() + PATIENCE, threading.Lock()
         self._args = pod["id"], key, request_body(kind, picture, factor), question(kind, factor)[1], gate
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -210,10 +210,11 @@ class _Question:
         pod_id, key, body, schema, gate = self._args
         try:
             with gate:
-                left = self._end - time.monotonic()
-                if left < 1:
-                    raise RemoteProblem("The rented GPU was too busy.")
-                self.sent = True
+                with self._lock:
+                    left = self._end - time.monotonic()
+                    if left < 1:
+                        raise RemoteProblem("The rented GPU was too busy.")
+                    self.sent = True
                 reply = call_pod(pod_id, key, "/v1/chat/completions", body, timeout=left)
             choice = reply["choices"][0]
             text = choice["message"]["content"]
@@ -229,14 +230,16 @@ class _Question:
             self._args = None
             self._done.set()
 
+    def cancel(self) -> bool:
+        """Nothing is sent that hasn't been yet. Says whether it had been."""
+        with self._lock:
+            self._end = 0.0
+            return self.sent
+
     def wait(self) -> None:
         """Never longer than PATIENCE after the close-up was handed over."""
         if not self._done.wait(max(0.0, self._end - time.monotonic()) + 1):
             self.problem = "The rented GPU took too long."
-
-
-def _identity(kind: str, picture: bytes, factor: float) -> tuple:
-    return kind, round(factor, 4), hashlib.sha256(picture).digest()
 
 
 class CloseUps:
@@ -246,35 +249,31 @@ class CloseUps:
         self._key, self._name = pod_key, pod_name(pod_key)
         self._kinds = {"hand", "mouth"} | ({"face"} if settings.get("remote_faces") == "1" else set())
         self._gate = threading.Semaphore(AT_ONCE)
-        self._ahead: dict[tuple, _Question] = {}  # by kind and place
+        self._ahead: dict[tuple, _Question] = {}  # by close-up and view
         self._faces: list[Box] = []
         self._told: set[str] = set()
         self._failures = 0
 
-    def start(self, im: Image.Image, frames: list[tuple[str, Box]], faces: list[Box]) -> None:
-        """A new image: send its close-ups now, while the model on this Mac looks at the whole picture."""
+    def start(self, views: list[View], faces: list[Box]) -> None:
+        """A new image: send its close-ups now, all at once, while the model on this Mac looks at the whole picture."""
         self._ahead, self._faces, self._told = {}, faces, set()
         pod, _ = self._pod()
-        for kind, frame in frames:
-            if pod and self._may_go(kind, frame):
-                part = crop(im, frame, CROP_SIDE)
-                self._ahead[kind, _spot(frame)] = self._send(pod, kind, part, part.width / max(1.0, frame[2] * im.width))
+        for view in views:
+            if pod and self._may_go(view):
+                self._ahead[_place(view.kind, view.frame, view.name)] = self._send(pod, view)
 
-    def ask(self, kind: str, part: Image.Image, factor: float, record: dict, heard, tell, here: Callable[[], dict]) -> dict:
-        """`here` asks the model on this Mac. Notes in `record` where the close-up was checked."""
-        check = {"on": "mac", "sent": False}
+    def ask(self, view: View, record: dict, heard, tell, here: Callable[[], dict]) -> dict:
+        """`here` asks the model on this Mac. Notes in `record` where this view was checked."""
+        check = {"view": view.name, "on": "mac", "sent": False}
         record.setdefault("checks", []).append(check)
-        if not self._may_go(kind, tuple(record["box"])):
+        if not self._may_go(view):
             return here()
-        pod, why = self._pod()
-        asked = self._ahead.pop((kind, _spot(record["box"])), None)
-        if asked and asked.id != _identity(kind, clean_jpeg(part), factor):
-            check["sent"], asked = True, None  # another view of the same place went out earlier
+        asked, (pod, why) = self._ahead.pop(_place(view.kind, view.frame, view.name), None), self._pod()
         if asked is None and pod:
-            asked = self._send(pod, kind, part, factor)
+            asked = self._send(pod, view)
         if asked:
             asked.wait()
-            check["sent"], why = check["sent"] or asked.sent, asked.problem
+            check["sent"], why = asked.sent, asked.problem
             if asked.answer is not None:
                 self._failures = 0
                 check.update(on="runpod", model=asked.model)
@@ -288,10 +287,16 @@ class CloseUps:
             tell(kind="note", text=f"{why} This Mac checks the close-up instead.")
         return here()
 
-    def _may_go(self, kind: str, frame: Box) -> bool:
-        if kind not in self._kinds:
+    def skip(self, record: dict) -> None:
+        """This close-up is given up. Views of it that are already on their way still have to be on record."""
+        for name in ("wide", "closer"):
+            if asked := self._ahead.pop(_place(record["kind"], record["box"], name), None):
+                record["checks"].append({"view": name, "on": None, "sent": asked.cancel()})
+
+    def _may_go(self, view: View) -> bool:
+        if view.kind not in self._kinds:
             return False
-        return kind != "hand" or "face" in self._kinds or not any(covered(f, frame) > _FACE_SHARE for f in self._faces)
+        return view.kind != "hand" or "face" in self._kinds or not any(covered(f, view.spot) > _FACE_SHARE for f in self._faces)
 
     def _pod(self) -> tuple[dict | None, str]:
         note = read_note()
@@ -303,9 +308,9 @@ class CloseUps:
             return None, "The rented GPU is still starting."
         return note, ""
 
-    def _send(self, pod: dict, kind: str, part: Image.Image, factor: float) -> _Question:
-        return _Question(pod, self._key, clean_jpeg(part), kind, factor, self._gate)
+    def _send(self, pod: dict, view: View) -> _Question:
+        return _Question(pod, self._key, clean_jpeg(view.part), view.kind, view.factor, self._gate)
 
 
-def _spot(box) -> tuple:
-    return tuple(round(v, 5) for v in box)
+def _place(kind: str, frame, name: str) -> tuple:
+    return kind, tuple(round(v, 5) for v in frame), name

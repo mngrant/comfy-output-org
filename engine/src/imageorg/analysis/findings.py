@@ -121,34 +121,73 @@ def needs_second_look(issue: Issue) -> bool:
     return issue["category"] in ("limbs", "anatomy") and issue["severity"] >= 4
 
 
-def doubt(answer: dict, found: list[Issue], again: dict | None) -> list[Issue]:
-    """A finger resting on something is easily taken for one that has melted into it. A serious complaint about a hand
-    has to come back in a second look. Fingers that can be counted one by one have not melted into a mass, so a claim
-    about a single one of them asks for a look at most. Answers without a second look count for less when they
-    contradict themselves in this way."""
-    if not serious(found):
-        return found
+def _one_digit_merged(issue: Issue) -> bool:
+    """The claim that a single finger has melted into something, not the whole hand."""
+    part = _PART.search(issue["description"])
+    return bool(_MERGED.search(issue["description"]) and part) and part[0].lower() in ("finger", "thumb", "pinky", "digit")
+
+
+def _counted(answer: dict) -> bool:
+    """Whether the model could tell the fingers of every hand apart. Then they have not melted into a mass."""
     counts = [_finite(h.get("fingers_visible")) for h in answer.get("hands") or [] if isinstance(h, dict)]
-    counted = bool(counts) and all(n is not None and 4 <= n <= 5 for n in counts)
-    second = None
-    if again is not None:
-        second = [i for i in parse_issues(again, _BODY, "vlm:hand") if i["category"] in _BODY and i["severity"] >= 3]
-        if extra := finger_count_issue(again, [], _FULL_FRAME):
-            second.append(extra)
+    return bool(counts) and all(n is not None and 4 <= n <= 5 for n in counts)
 
-    def weigh(issue: Issue) -> Issue:
-        if issue["category"] not in _BODY:
+
+def doubt(answer: dict, found: list[Issue]) -> list[Issue]:
+    """For answers from a time when only one view was asked for: a finger resting on something is easily taken for one
+    that has melted into it, so such a claim counts for less when the fingers could all be counted."""
+    if not _counted(answer):
+        return found
+    return [_soften(i, 2 if _one_digit_merged(i) else 3) if i["category"] in _BODY and _MERGED.search(i["description"]) else i
+            for i in found]
+
+
+def closer_frame(frame: Box) -> Box:
+    """The middle of a hand close-up, for the second view."""
+    x, y, w, h = frame
+    return x + w * 0.15, y + h * 0.15, w * 0.7, h * 0.7
+
+
+def mirrored(box: Box) -> Box:
+    return 1 - box[0] - box[2], *box[1:]
+
+
+def _hand_view(answer: dict, categories: tuple[str, ...], frame: Box) -> tuple[list[Issue], list[Issue]]:
+    found, dropped = drop_hidden_digits(answer, parse_issues(answer, categories, "vlm:hand", frame))
+    if extra := finger_count_issue(answer, found, frame):
+        found.append(extra)
+    return found, dropped
+
+
+def two_views(answer: dict, again: dict, categories: tuple[str, ...], frame: Box) -> tuple[list[Issue], list[Issue]]:
+    """(found, dropped) for a hand that was looked at twice. The closer view sees more, the wide one also sees what lies
+    beside the hand. A problem seen in only one of them asks for a look. It takes both to fail an image."""
+    wide, dropped = _hand_view(answer, categories, frame)
+    near = []
+    for issue in _hand_view(again, categories, mirrored(closer_frame(frame)))[0]:  # the closer view was mirrored
+        x, y, w, h = mirrored(box_of(issue))
+        near.append({**issue, "x": round(x, 5), "y": round(y, 5), "w": w, "h": h})
+
+    def weigh(issue: Issue, view: dict, others: list[Issue], is_wide: bool) -> Issue:
+        if issue["category"] not in _BODY or issue["severity"] < 3:
             return issue
-        merged = bool(_MERGED.search(issue["description"]))
-        part = _PART.search(issue["description"])
-        one_digit = merged and bool(part) and part[0].lower() in ("finger", "thumb", "pinky", "digit")
-        if second is not None:
-            if not any(_MERGED.search(i["description"]) or not one_digit for i in second):
-                return _soften(issue, 2)
-            return {**issue, "severity": min(issue["severity"], 3)} if one_digit and counted else issue
-        return _soften(issue, 2 if one_digit else 3) if merged and counted else issue
+        single = _one_digit_merged(issue) and _counted(view)
+        agreed = any(i["category"] in _BODY and i["severity"] >= 3 and (_MERGED.search(i["description"]) or not _one_digit_merged(issue))
+                     for i in others)
+        if single and is_wide and not agreed:
+            return _soften(issue, 2)
+        return {**issue, "severity": min(issue["severity"], 3)} if single or not agreed else issue
 
-    return [weigh(i) for i in found]
+    found = [weigh(i, again, wide, False) for i in near]
+    for issue in (weigh(i, answer, near, True) for i in wide):
+        box = box_of(issue)
+        twin = next((n for n in found if n["category"] in _BODY and issue["category"] in _BODY
+                     and max(covered(box, box_of(n)), covered(box_of(n), box)) > 0.3), None)
+        if twin:  # one problem, two descriptions: the closer view's is the better one
+            twin.update(severity=max(twin["severity"], issue["severity"]), confidence=max(twin["confidence"], issue["confidence"]))
+        else:
+            found.append(issue)
+    return dedupe(found), dropped
 
 
 def _soften(issue: Issue, severity: int) -> Issue:
@@ -207,11 +246,11 @@ def close_up_issues(kind: str, record: dict, categories: tuple[str, ...]) -> tup
     """(found, dropped) for one close-up."""
     answer, frame = record["answer"], tuple(record["box"])
     found, dropped = parse_issues(answer, categories, f"vlm:{kind}", frame), []
-    if kind == "hand":
-        found, dropped = drop_hidden_digits(answer, found)
-        if extra := finger_count_issue(answer, found, frame):
-            found.append(extra)
-        found = doubt(answer, found, record.get("again"))
+    if kind == "hand" and isinstance(record.get("again"), dict):
+        found, dropped = two_views(answer, record["again"], categories, frame)
+    elif kind == "hand":
+        found, dropped = _hand_view(answer, categories, frame)
+        found = doubt(answer, found)
     elif kind == "face":
         found, dropped = drop_enlarged_skin(found, _finite(record.get("enlarged")) or 1)
     elif kind == "mouth" and good_teeth(answer):

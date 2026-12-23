@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 from .. import __version__
 from ..common import DEFAULTS, EngineError
 from . import findings, grading, likeness, ollama, prompts, remote, vision
-from .images import CROP_SIDE, Box, ImageProblem, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
+from .images import CROP_SIDE, Box, ImageProblem, View, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
 from .people import People, face_frame
 
 _FULL_SIDE = 1536
@@ -109,7 +109,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         crops=[{"part": part, "box": frame} for part, frame in frames])
 
     if away:
-        away.start(im, frames, [f.box for f in seen.faces])
+        away.start([view for kind, frame in frames for view in close_up_views(kind, im, frame)], [f.box for f in seen.faces])
     say(kind="look", step=1)
     def look(view: Image.Image, heard) -> dict:
         return ollama.ask(model, prompts.SYSTEM, prompts.full(prompt, image["is_composite"]), jpeg(fit(view, _FULL_SIDE)), prompts.FULL_SCHEMA, heard)
@@ -136,6 +136,8 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         except ollama.BadReply as e:
             record["error"] = str(e)  # the full-image pass still stands
             say(kind="note", text="No usable answer, so this close-up doesn’t count.")
+            if away:
+                away.skip(record)
     issues, dropped = findings.combine(answer, raw["crops"], prompts.CATEGORIES, [f.box for f in seen.faces], again)
 
     if analysis["sharpness"] is not None and analysis["sharpness"] < _BLURRY and not any(
@@ -160,6 +162,20 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
     return issues
 
 
+def close_up_views(kind: str, im: Image.Image, frame: Box) -> list[View]:
+    """What the model is shown for one close-up. Every hand gets a second view: closer, and mirrored as well, because a
+    slip rarely survives a different view and a broken hand does."""
+    def view(name: str, im: Image.Image, cut: Box, spot: Box) -> View:
+        part = crop(im, cut, CROP_SIDE)
+        return View(kind, name, frame, spot, part, part.width / max(1.0, cut[2] * im.width))
+
+    views = [view("wide", im, frame, frame)]
+    if kind == "hand":
+        closer = findings.closer_frame(frame)
+        views.append(view("closer", ImageOps.mirror(im), findings.mirrored(closer), closer))
+    return views
+
+
 def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, frame: Box, record: dict,
                   tell: Tell | None, away: remote.CloseUps | None = None) -> list[dict]:
     ask, schema, categories = {
@@ -168,32 +184,28 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
         "mouth": (prompts.mouth, prompts.MOUTH_SCHEMA, prompts.MOUTH_CATEGORIES),
     }[kind]
 
-    def look(im: Image.Image, frame: Box, heard) -> tuple[dict, float]:
-        part = crop(im, frame, CROP_SIDE)
-        factor = part.width / max(1.0, frame[2] * im.width)
-
+    def look(view: View, heard) -> dict:
         def here() -> dict:
-            return ollama.ask(model, prompts.SYSTEM, ask(prompt, factor), jpeg(part), schema, heard)
+            return ollama.ask(model, prompts.SYSTEM, ask(prompt, view.factor), jpeg(view.part), schema, heard)
 
-        return (away.ask(kind, part, factor, record, heard, tell, here) if away else here()), factor
+        return away.ask(view, record, heard, tell, here) if away else here()
 
-    record["answer"], factor = look(im, frame, _listener(tell, categories, f"vlm:{kind}", frame))
-    record["enlarged"] = round(factor, 2)
-    found = findings.close_up_issues(kind, {**record, "again": record["answer"]}, categories)[0]
-    if kind == "hand" and findings.serious(found):
+    wide, *closer = close_up_views(kind, im, frame)
+    record["answer"] = look(wide, _listener(tell, categories, f"vlm:{kind}", frame))
+    record["enlarged"] = round(wide.factor, 2)
+    if closer:
         if tell:
-            tell(kind="note", text="Looking again from closer to make sure.")
-        x, y, w, h = frame
-        # Tighter and mirrored: a slip rarely survives a different view, a broken hand does.
-        closer = (1 - x - w * 0.85, y + h * 0.15, w * 0.7, h * 0.7)
+            tell(kind="note", text="Looking again from closer.")
         try:
-            record["again"] = look(ImageOps.mirror(im), closer, None)[0]
+            record["again"] = look(closer[0], None)
         except ollama.BadReply:
             pass  # the first look stands
-        else:
-            found = findings.close_up_issues(kind, record, categories)[0]
-            if tell:
-                tell(kind="note", text="The second look agrees." if findings.serious(found) else "The second look does not agree, so this counts for little.")
+    found = findings.close_up_issues(kind, record, categories)[0]
+    if kind == "hand" and tell and "again" in record:
+        alone = findings.close_up_issues(kind, {k: v for k, v in record.items() if k != "again"}, categories)[0]
+        if findings.serious(found) or findings.serious(alone):
+            both = any(i["severity"] >= 4 for i in found)
+            tell(kind="note", text="Both views show a problem." if both else "Only a possible problem, so this asks for a look.")
     return found
 
 

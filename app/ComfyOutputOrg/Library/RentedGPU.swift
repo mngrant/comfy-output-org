@@ -232,6 +232,18 @@ final class RentedGPU {
         }
     }
 
+    /// The most close-ups one image can send: four hands seen twice, two mouths, and three faces if they may go.
+    /// The numbers are those of the engine (pipeline.py), and its tests check that they agree.
+    nonisolated static func closeUpsPerImage(withFaces: Bool) -> Int { 4 * 2 + 2 + (withFaces ? 3 : 0) }
+
+    /// Roughly what a run costs. The pod exists for as long as the run takes: about 15 seconds per image for the whole
+    /// picture on this Mac, and at worst 1.5 seconds more for each close-up. Both are guesses until a real run is measured.
+    nonisolated static func estimate(images: Int, withFaces: Bool, price: Double, limit: Double) -> ClosedRange<Double> {
+        let hourly = Double(images) / 3600 * price
+        let most = min(limit, hourly * (15 + 1.5 * Double(closeUpsPerImage(withFaces: withFaces))))
+        return min(most, hourly * 15)...most
+    }
+
     nonisolated static func money(_ amount: Double) -> String {
         amount > 0 && amount < 0.01 ? "less than $0.01" : amount.formatted(.currency(code: "USD").locale(Locale(identifier: "en_US")))
     }

@@ -196,35 +196,39 @@ struct NamedModel: Identifiable, Sendable, Equatable {
 }
 
 /// Everything the inspector and viewer show, loaded only for the image in focus.
-/// Where a close-up was checked. Recorded only for runs that used a rented GPU.
+/// Where one view of a close-up was checked. Hands have two views. Recorded only for runs that used a rented GPU.
 struct CloseUpPlace: Sendable, Equatable {
+    enum Place: Sendable { case rentedGPU, thisMac, nowhere }
     let kind: String
-    let onRentedGPU: Bool
+    let place: Place
     /// The pixels left this Mac, even if the answer then came from here.
     let wasSent: Bool
 
     static func read(_ raw: String?) -> [CloseUpPlace] {
         guard let raw, let json = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8)) else { return [] }
-        return (json["crops"]?.array ?? []).compactMap { crop in
-            guard let kind = crop["kind"]?.string, let checks = crop["checks"]?.array, let first = checks.first else { return nil }
-            return CloseUpPlace(kind: kind, onRentedGPU: first["on"]?.string == "runpod", wasSent: checks.contains { $0["sent"]?.bool == true })
+        return (json["crops"]?.array ?? []).flatMap { crop in
+            (crop["checks"]?.array ?? []).map { check in
+                let place: Place = switch check["on"]?.string { case "runpod": .rentedGPU; case "mac": .thisMac; default: .nowhere }
+                return CloseUpPlace(kind: crop["kind"]?.string ?? "", place: place, wasSent: check["sent"]?.bool == true)
+            }
         }
     }
 
     /// Nil when nothing is recorded.
     static func summary(_ places: [CloseUpPlace]) -> String? {
         func list(_ some: [CloseUpPlace]) -> String {
-            ["face", "mouth", "hand"].compactMap { kind in
+            [("face", "face"), ("mouth", "mouth"), ("hand", "view of hands")].compactMap { kind, name in
                 let n = some.count { $0.kind == kind }
-                return n == 0 ? nil : AppModel.count(n, kind)
+                return n == 0 ? nil : AppModel.count(n, name, plural: kind == "hand" ? "views of hands" : nil)
             }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
         }
-        let away = places.filter(\.onRentedGPU), here = places.filter { !$0.onRentedGPU }, sent = here.filter(\.wasSent)
+        let away = places.filter { $0.place == .rentedGPU }, here = places.filter { $0.place == .thisMac }
+        let unused = places.filter { $0.wasSent && $0.place != .rentedGPU }
         guard !places.isEmpty else { return nil }
         var parts: [String] = []
         if !away.isEmpty { parts.append("checked on a rented GPU: \(list(away))") }
         if !here.isEmpty { parts.append("checked on this Mac: \(list(here))") }
-        return "Close-ups " + parts.joined(separator: "; ") + "." + (sent.isEmpty ? "" : " Sent without a usable answer: \(list(sent)).")
+        return "Close-ups " + parts.joined(separator: "; ") + "." + (unused.isEmpty ? "" : " Sent, but the answer wasn’t used: \(list(unused)).")
     }
 }
 

@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops, ImageOps, ImageStat
 
 from imageorg import cli, db
 from imageorg.analysis import analyze_image, likeness, pipeline, prompts, remote, rental, vision
@@ -40,6 +40,7 @@ class FakeRunpod:
         self.ready = self.create_answers = True
         self.create_fails = []  # statuses for the next tries; "lost" makes the pod but drops the reply
         self.delete_fails, self.chat, self.pause, self.cost = [], None, 0, None
+        self.fails = lambda text: False  # by the question asked
         self.offer = [("NVIDIA L40", 0.82, "LOW"), ("NVIDIA A40", 0.59, "HIGH"), ("NVIDIA H200", 3.9, "HIGH")]
         self.together = self.most_together = 0
         lock, fake = threading.Lock(), self
@@ -106,6 +107,8 @@ class FakeRunpod:
                 time.sleep(fake.pause)
                 with lock:
                     fake.together -= 1
+                if fake.fails(body["messages"][1]["content"][1]["text"]):
+                    return self.send(500, {})
                 if fake.chat:
                     return self.send(*fake.chat)
                 answer = fake.answers[body["response_format"]["json_schema"]["name"]]
@@ -204,7 +207,7 @@ def analyze(conn, image, settings=SETTINGS, away=True):
 def test_only_pixels_and_the_fixed_question_leave(conn, image, runpod, ollama):
     pod_is(runpod)
     _, _, crops = analyze(conn, image)
-    assert len(runpod.asked) == 3 and [c["checks"][0]["on"] for c in crops] == ["mac", "runpod", "runpod", "runpod"]
+    assert len(runpod.asked) == 5 and [[k["on"] for k in c["checks"]] for c in crops] == [["mac"], ["runpod"], ["runpod"] * 2, ["runpod"] * 2]
     assert all(m == "POST" and p == "/pod/abc12345/v1/chat/completions" for m, p, _, _ in runpod.log)
     for raw, body in runpod.asked:
         everything = raw.decode() + json.dumps([x[2] for x in runpod.log])
@@ -235,16 +238,70 @@ def test_clean_jpeg_drops_whatever_a_picture_carries():
 def test_faces_go_only_with_their_own_switch(conn, image, runpod, ollama):
     pod_is(runpod)
     analyze(conn, image, {**SETTINGS, "remote_faces": "1"})
-    assert sorted(b["response_format"]["json_schema"]["name"] for _, b in runpod.asked) == ["face", "hand", "hand", "mouth"]
+    assert sorted(b["response_format"]["json_schema"]["name"] for _, b in runpod.asked) == ["face"] + ["hand"] * 4 + ["mouth"]
 
 
 def test_a_hand_close_up_that_shows_a_face_stays_here(conn, image, runpod, ollama, monkeypatch):
     pod_is(runpod)
     monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.6, 0.6, 0.3, 0.3)), ("hand", (0.1, 0.6, 0.3, 0.3))])
-    monkeypatch.setattr(vision, "detect", lambda im: vision.Detections(faces=[vision.Face((0.7, 0.7, 0.1, 0.1), 0.9)], hands=[], lone_wrists=[], aesthetic=None))
+    here, there = {"on": "mac", "sent": False}, {"on": "runpod", "sent": True, "model": "far-model"}
+
+    def checks(*face):
+        runpod.asked.clear()
+        monkeypatch.setattr(vision, "detect", lambda im: vision.Detections(faces=[vision.Face(face, 0.9)], hands=[], lone_wrists=[], aesthetic=None))
+        found = [c["checks"] for c in analyze(conn, image)[2]]
+        assert [[k["view"] for k in c] for c in found] == [["wide", "closer"]] * 2
+        assert len(runpod.asked) == sum(k["on"] == "runpod" for c in found for k in c)
+        return [[{x: k[x] for x in k if x != "view"} for k in c] for c in found]
+
+    assert checks(0.7, 0.7, 0.1, 0.1) == [[here, here], [there, there]]
+    # The second view is mirrored, but a face is looked for where it really is: this one is in the other hand's pictures.
+    assert checks(0.2, 0.7, 0.1, 0.1) == [[there, there], [here, here]]
+    # At the edge of the wide view and outside the closer one: each view is judged by what it shows.
+    assert checks(0.6, 0.6, 0.04, 0.3) == [[here, there], [there, there]]
+
+
+def test_both_views_of_a_hand_go_once_each_with_their_own_enlargement(conn, image, runpod, ollama, monkeypatch):
+    frame = (0.6, 0.6, 0.3, 0.3)
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", frame)])
+    pod_is(runpod)
+    runpod.pause = 0.2
     _, _, crops = analyze(conn, image)
-    assert [c["checks"][0] for c in crops] == [{"on": "mac", "sent": False}, {"on": "runpod", "sent": True, "model": "far-model"}]
-    assert len(runpod.asked) == 1
+    assert len(runpod.asked) == runpod.most_together == 2 and len(ollama.chats) == 1
+    assert [(k["view"], k["on"]) for k in crops[0]["checks"]] == [("wide", "runpod"), ("closer", "runpod")] and "again" in crops[0]
+    with Image.open(image["path"]) as im:
+        im = im.convert("RGB")
+    expected = [im.crop((540, 420, 810, 630)), ImageOps.mirror(im).crop((130, 452, 320, 598))]  # worked out by hand
+    sent = {}
+    for _, body in runpod.asked:
+        picture, text = body["messages"][1]["content"]
+        sent[text["text"].split("The crop was enlarged ")[1][:3]] = Image.open(io.BytesIO(base64.b64decode(picture["image_url"]["url"].split(",")[1])))
+    assert set(sent) == {"3.3", "4.0"}
+    for part, want in zip((sent["3.3"], sent["4.0"]), expected):
+        near, far = part.resize((40, 30)), want.resize((40, 30))
+        off = lambda a, b: sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3
+        assert off(near, far) < 6 < off(near, ImageOps.mirror(far))
+
+
+@pytest.mark.parametrize("enlarged, places", [("3.3", ["mac", "runpod"]), ("4.0", ["runpod", "mac"])])
+def test_each_view_falls_back_on_its_own(enlarged, places, conn, image, runpod, ollama, monkeypatch):
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.6, 0.6, 0.3, 0.3))])
+    pod_is(runpod)
+    runpod.fails = lambda text: f"enlarged {enlarged}" in text
+    _, seen, crops = analyze(conn, image)
+    assert [k["on"] for k in crops[0]["checks"]] == places and all(k["sent"] for k in crops[0]["checks"])
+    assert crops[0]["answer"] == crops[0]["again"] == HAND and len(runpod.asked) == 2
+    assert len(ollama.chats) == 2 and f"enlarged {enlarged}" in ollama.chats[1]["messages"][1]["content"]
+    assert sum("This Mac checks the close-up instead." in e.get("text", "") for e in seen) == 1
+
+
+def test_a_view_that_was_sent_but_not_needed_is_still_on_record(conn, image, runpod, ollama, monkeypatch):
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.6, 0.6, 0.3, 0.3))])
+    pod_is(runpod)
+    runpod.fails = lambda text: "enlarged 3.3" in text
+    ollama.replies = [CLEAN, "junk", "junk"]  # so nobody gives a usable answer to the wide view
+    _, _, crops = analyze(conn, image)
+    assert crops[0]["error"] and crops[0]["checks"] == [{"view": "wide", "on": "mac", "sent": True}, {"view": "closer", "on": None, "sent": True}]
 
 
 @pytest.mark.parametrize("off", ["setting", "no list", "other image", "quick", "no key"])
@@ -271,7 +328,7 @@ def test_the_command_line_sends_close_ups_of_agreed_images(conn, image, runpod, 
     (tmp_path / "yes.txt").write_text(str(image["id"]))
     with standard_input({"pod_key": POD_KEY}):
         assert cli.main(["--db", conn.execute("PRAGMA database_list").fetchone()["file"], "analyze", "--all", "--remote", str(tmp_path / "yes.txt")]) == 0
-    assert len(runpod.asked) == 3 and events()[-1]["analyzed"] == 1
+    assert len(runpod.asked) == 5 and events()[-1]["analyzed"] == 1
     everything = b"".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
     assert POD_KEY.encode() not in everything  # not in the library, sidecars, notes or lists
 
@@ -343,8 +400,9 @@ def test_any_trouble_falls_back_to_this_mac_with_a_note(trouble, conn, image, ru
     assert time.monotonic() - started < 15
     assert result["analysis"]["grade"] and all(c["checks"][0]["on"] == "mac" and c.get("answer") for c in crops)
     assert sum("This Mac checks the close-up instead." in e.get("text", "") for e in seen) == (1 if trouble != "slow" else len({e["text"] for e in seen if "instead" in e.get("text", "")}))
-    assert len(ollama.chats) == 5
-    assert crops[2]["checks"][0]["sent"] == (trouble in ("error", "junk", "wrong shape", "cut off", "slow"))
+    assert len(ollama.chats) == 7 and [len(c["checks"]) for c in crops] == [1, 1, 2, 2]
+    assert all(k["on"] == "mac" for c in crops for k in c["checks"])
+    assert crops[2]["checks"][1]["sent"] == crops[2]["checks"][0]["sent"] == (trouble in ("error", "junk", "wrong shape", "cut off", "slow"))
 
 
 def test_a_broken_pod_is_not_asked_forever(conn, image, runpod, ollama):
@@ -353,7 +411,7 @@ def test_a_broken_pod_is_not_asked_forever(conn, image, runpod, ollama):
     away = remote.CloseUps(POD_KEY, SETTINGS)
     for _ in range(4):
         analyze_image(conn, image, SETTINGS, False, None, away)
-    assert len(runpod.asked) == 3
+    assert len(runpod.asked) == 10  # five views in each of two images, then no more
 
 
 def test_answers_are_checked_against_the_schema():
@@ -372,7 +430,7 @@ def test_close_ups_go_together_and_events_keep_their_order(conn, image, runpod, 
     pod_is(runpod)
     runpod.pause = 0.3
     first, seen, crops = analyze(conn, image)
-    assert runpod.most_together == 3
+    assert runpod.most_together == 5
     for _ in range(3):
         again, seen_again, _ = analyze(conn, image)
         strip = lambda es: [{k: v for k, v in e.items() if k != "duration_s"} for e in es]
@@ -380,7 +438,7 @@ def test_close_ups_go_together_and_events_keep_their_order(conn, image, runpod, 
     assert [e["step"] for e in seen if e["kind"] == "look"] == [1, 2, 3, 4, 5, 6]
     at = [n for n, e in enumerate(seen) if e["kind"] == "look"]
     for n in (3, 4):  # each hand's notes come between its own step and the next
-        assert [e["kind"] for e in seen[at[n]:at[n + 1]]] == ["look", "note", "found"]
+        assert [e["kind"] for e in seen[at[n]:at[n + 1]]] == ["look", "note", "found", "note"]
     assert here is ollama.replies
 
 
@@ -393,15 +451,6 @@ def test_same_answer_gives_the_same_result_wherever_it_was_checked(conn, image, 
     for c in crops:
         c.pop("checks")
     assert crops == json.loads(local["analysis"]["raw_json"])["crops"]
-
-
-def test_second_look_at_a_hand_goes_there_too(conn, image, runpod, ollama, monkeypatch):
-    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.5, 0.5, 0.4, 0.4))])
-    pod_is(runpod)
-    runpod.answers["hand"] = {**HAND, "issues": [issue("anatomy", 5, description="Two fingers are fused.")]}
-    _, _, crops = analyze(conn, image)
-    assert len(runpod.asked) == 2 and [c["on"] for c in crops[0]["checks"]] == ["runpod", "runpod"] and "again" in crops[0]
-    assert len({raw for raw, _ in runpod.asked}) == 2
 
 
 # ---- renting and deleting ----
@@ -765,4 +814,8 @@ def test_the_app_shows_the_same_defaults():
     if not app.exists():
         pytest.skip("only in the full project")
     text = app.read_text()
+    # What the question before a run says: at most four hands, seen twice, two mouths and three faces.
+    assert (pipeline._MAX_HANDS, pipeline._MAX_MOUTHS, pipeline._MAX_FACES) == (4, 2, 3)
+    assert len(pipeline.close_up_views("hand", Image.new("RGB", (99, 99)), (0, 0, 1, 1))) == 2
+    assert "4 * 2 + 2 + (withFaces ? 3 : 0)" in app.with_name("RentedGPU.swift").read_text()
     assert [k for k, v in DEFAULTS.items() if k.startswith("remote_") and f'"{k}": "{v}"' not in text] == []

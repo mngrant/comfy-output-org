@@ -149,7 +149,7 @@ def cmd_remove_folder(conn, a) -> dict:
     return {"removed": path, "images": images}
 
 
-RULES = 4  # raise this when the same model answers should give different issues
+RULES = 5  # raise this when the same model answers should give different issues
 
 
 def apply_rules(conn) -> int:

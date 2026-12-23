@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -13,6 +14,16 @@ from ..common import IMAGE_FORMATS, is_dataless
 
 CROP_SIDE = 896  # long side of every close-up
 Box = tuple[float, float, float, float]  # x, y, w, h in 0..1, origin top-left
+
+
+class View(NamedTuple):
+    """One picture for the vision model: a close-up, or for hands one of the two views of it."""
+    kind: str
+    name: str  # "wide" or "closer"
+    frame: Box  # the close-up it belongs to
+    spot: Box  # what it shows, on the image as it is, even when `part` is mirrored
+    part: Image.Image
+    factor: float  # how much it was enlarged
 
 
 class ImageProblem(Exception):
