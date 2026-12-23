@@ -14,6 +14,7 @@ struct LiveView: View {
                     if let id = live.imageID { picture(live, id) } else { gettingReady }
                     Divider()
                     VStack(spacing: 0) {
+                        RentedGPUPanel()
                         if live.imageID != nil { LiveSteps(live: live).frame(maxHeight: .infinity) }
                         if model.queueIsOpen {
                             if live.imageID != nil { Divider() }
@@ -156,6 +157,11 @@ private struct LiveQueue: View {
                 }
             }
             Spacer(minLength: 4)
+            if model.rented.status != nil, model.rented.agreed.contains(item.id) {
+                Image(systemName: "network").foregroundStyle(.orange)
+                    .help("Close-ups of this image may be sent to the rented GPU")
+                    .accessibilityLabel("May use the rented GPU")
+            }
             Button("Analyze \(item.filename) Next", systemImage: "arrow.up.to.line") { model.analyzeNext(item.id) }
                 .help("Analyze this one next")
                 .disabled(isFirst)
@@ -225,6 +231,10 @@ private struct LiveSteps: View {
         switch line {
         case .note(let text):
             Text(text).font(.callout).foregroundStyle(.secondary)
+        case .place(let text, let wasSent):
+            Label(text, systemImage: wasSent ? "network" : "desktopcomputer")
+                .font(.callout)
+                .foregroundStyle(wasSent ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
         case .issue(let issue):
             let isRuledOut = live.ruledOut.contains(issue.text)
             HStack(alignment: .firstTextBaseline, spacing: 6) {

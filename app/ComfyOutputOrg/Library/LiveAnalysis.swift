@@ -6,6 +6,8 @@ struct LiveAnalysis: Sendable, Equatable {
 
     enum Line: Sendable, Equatable {
         case note(String)
+        /// Where a close-up was checked, when some may go to a rented GPU.
+        case place(String, wasSent: Bool)
         case issue(Issue)
     }
 
@@ -74,6 +76,8 @@ struct LiveAnalysis: Sendable, Equatable {
             if let step = event["step"]?.int { go(to: step) }
         case "note":
             if let text = event["text"]?.string { say(.note(text)) }
+        case "checked":
+            say(.place(Self.place(event), wasSent: event["sent"]?.bool == true))
         case "found":
             guard let issue = Self.issue(event["issue"], id: -Int64(issues.count) - 1) else { return }
             issues.append(issue)
@@ -107,6 +111,16 @@ struct LiveAnalysis: Sendable, Equatable {
     private mutating func say(_ line: Line) {
         guard let index = steps.firstIndex(where: { $0.progress == .now }) else { return }
         steps[index].lines.append(line)
+    }
+
+    private static func place(_ event: JSONValue) -> String {
+        let view = event["part"]?.string != "hand" ? "" : event["view"]?.string == "closer" ? " (closer view)" : " (first view)"
+        if event["on"]?.string == "runpod" {
+            let time = event["seconds"]?.double.map { " in \($0.formatted(.number.precision(.fractionLength(0...1)))) seconds" } ?? ""
+            return "Sent to the rented GPU\(view), answered\(time)"
+        }
+        if event["sent"]?.bool == true { return "Sent to the rented GPU\(view), but checked on this Mac" }
+        return event["why"]?.string == "faces" ? "Not sent\(view), because it shows a face" : "Not sent\(view), checked on this Mac"
     }
 
     private static func boxes(_ value: JSONValue?) -> [NormalizedBox] { (value?.array ?? []).compactMap(box) }

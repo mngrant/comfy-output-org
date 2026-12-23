@@ -653,6 +653,7 @@ final class AppModel {
                     }
                 case .live(let moment):
                     live?.apply(moment)
+                    rented.note(moment)
                     if moment["kind"]?.string == "open", let id = moment["image_id"]?.int { queue.removeAll { $0 == Int64(id) } }
                 case .result(let value):
                     result = value

@@ -9,6 +9,8 @@ final class RentedGPU {
         enum State: String { case starting, ready, ending }
         var state = State.starting
         var gpu = ""
+        /// Runpod's name for it. Nil until Runpod has made one.
+        var pod: String?
         var price = 0.0
         var limit = 0.0
         var since = Date.now
@@ -29,10 +31,30 @@ final class RentedGPU {
         fileprivate let work: @MainActor () async -> Void
     }
 
+    /// What happened to the close-ups of a run.
+    struct Tally: Equatable {
+        /// Views that left this Mac, by kind.
+        var sent: [String: Int] = [:]
+        var answered = 0
+        var here = 0
+        var sentCount: Int { sent.values.reduce(0, +) }
+
+        mutating func add(_ event: JSONValue) {
+            if event["sent"]?.bool == true { sent[event["part"]?.string ?? "", default: 0] += 1 }
+            if event["on"]?.string == "runpod" { answered += 1 } else { here += 1 }
+        }
+    }
+
     enum Connection: Equatable { case untested, testing, works(Offer), failed(String) }
 
     /// Set while a pod exists or is about to.
     private(set) var status: Status?
+    /// This run, or the last one.
+    private(set) var tally = Tally()
+    /// Why this run doesn't use a rented GPU, or how the rental ended.
+    private(set) var explanation: String?
+    /// Images whose close-ups may be sent in this run.
+    private(set) var agreed: Set<Int64> = []
     var question: Question?
     /// Looking up the price before the question.
     private(set) var isPreparing = false
@@ -82,7 +104,8 @@ final class RentedGPU {
     /// Asks first when close-ups could go to a rented GPU, and otherwise starts `work` right away.
     func offer(for images: [Int64], _ work: @escaping @MainActor () async -> Void) {
         guard let model else { return }
-        guard isOn, !model.quickAnalysis, images.count >= (Int(model.setting("remote_min_images")) ?? 20), keys.hasKey else {
+        if !isOn || whyNot(images.count) != nil {
+            if status == nil { tally = Tally(); explanation = whyNot(images.count) }
             Task { await work() }
             return
         }
@@ -90,24 +113,48 @@ final class RentedGPU {
         isPreparing = true
         Task {
             await end()  // one from a run that has just finished
+            tally = Tally()
+            explanation = nil
             do {
                 let offer = try await check()
                 isPreparing = false
                 question = Question(images: images, offer: offer, work: work)
             } catch {
                 isPreparing = false
+                explanation = "No GPU was rented. \(AppModel.plain(error))"
                 model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) The images are analyzed on this Mac instead.")
                 await work()
             }
         }
     }
 
+    /// Why a run of this size stays on this Mac without a question.
+    private func whyNot(_ count: Int) -> String? {
+        guard let model else { return nil }
+        let least = Int(model.setting("remote_min_images")) ?? 20
+        if !keys.hasKey { return "There is no Runpod key yet." }
+        if model.quickAnalysis { return "Quick analysis makes no close-ups, so there is nothing to send." }
+        if count < least { return "This run has \(AppModel.count(count, "image")). A GPU is only rented for \(least.formatted()) or more, because it takes minutes to start." }
+        return nil
+    }
+
+    /// Counts what the analysis reports about its close-ups.
+    func note(_ event: JSONValue) {
+        if event["kind"]?.string == "checked" { tally.add(event) }
+    }
+
     func answer(_ question: Question, useGPU: Bool) {
         self.question = nil
+        if !useGPU { explanation = "You chose to analyze this run on this Mac only." }
         Task {
             if useGPU { begin(question) }
             await question.work()
             await end()
+            // Kept until now, because the analysis may still have been about to read it when the pod ended.
+            if useGPU, let agreedFile {
+                try? FileManager.default.removeItem(at: agreedFile)
+                self.agreedFile = nil
+            }
             if useGPU, let ending {
                 let text = ending.reason == "stopped" ? "" : " \(ending.reason)"
                 model?.notice?.text += "\(text) The rented GPU is deleted. It cost about \(Self.money(ending.cost))."
@@ -152,9 +199,11 @@ final class RentedGPU {
             let input = line(["api_key": try accountKey(), "pod_key": new])
             agreedFile = try model.writeIDs(question.images)
             podKey = new
+            agreed = Set(question.images)
             status = Status(gpu: question.offer.gpu, price: question.offer.price, limit: Double(model.setting("remote_spend_limit")) ?? 0)
             watching = Task { await watch(input) }
         } catch {
+            explanation = "No GPU was rented. \(AppModel.plain(error))"
             model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) The images are analyzed on this Mac instead.")
         }
     }
@@ -172,18 +221,25 @@ final class RentedGPU {
             }
         } catch {
             model.alert = AlertMessage(title: "The rented GPU had a problem", text: "\(AppModel.plain(error)) Close-ups are checked on this Mac.")
-            await deleteLeftover()  // when the engine broke, its note is still there
+            explanation = "The rented GPU had a problem. \(AppModel.plain(error))"
+        }
+        // When the engine broke, its note is still there. Also after a stop: an engine that breaks while it is stopping
+        // looks as if it had stopped as asked.
+        await deleteLeftover()
+        if let ending {
+            let reason = ending.reason == "stopped" ? "" : "\(ending.reason) "
+            explanation = "\(reason)The pod is deleted. It cost about \(Self.money(ending.cost))."
         }
         status = nil
         podKey = nil
-        if let agreedFile { try? FileManager.default.removeItem(at: agreedFile) }
-        agreedFile = nil
+        agreed = []
     }
 
     private func apply(_ event: JSONValue) {
         guard var new = status, let state = event["state"]?.string.flatMap(Status.State.init) else { return }
         if new.state != .ending { new.state = state }
         if let gpu = event["gpu"]?.string { new.gpu = gpu }
+        if let pod = event["pod"]?.string { new.pod = pod }
         if let price = event["price"]?.double { new.price = price }
         if let limit = event["limit"]?.double { new.limit = limit }
         if let seconds = event["seconds"]?.double { new.since = Date.now - seconds }

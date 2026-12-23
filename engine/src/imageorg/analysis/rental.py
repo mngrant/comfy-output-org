@@ -271,7 +271,7 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
                 _write_note(note)
                 price = note["price"] = max(price, float(pod.get("cost") or 0))
                 _write_note(note)
-                _tell(state="starting", gpu=note["gpu"], price=price, limit=limit, cost=0.0, seconds=0)
+                _tell(state="starting", pod=note["id"], gpu=note["gpu"], price=price, limit=limit, cost=0.0, seconds=0)
                 if price > most:
                     failure = RemoteProblem(f"Runpod wanted ${price:.2f} an hour, more than your limit, so the pod was deleted again.")
                 else:
@@ -318,6 +318,6 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, price: float
                     return "The rented GPU ended by itself."
             if ready and silent * POLL > 60:
                 return "The rented GPU stopped answering."
-        _tell(state="ready" if ready else "starting", gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), seconds=round(seconds))
+        _tell(state="ready" if ready else "starting", pod=note["id"], gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), seconds=round(seconds))
         watch.sleep(POLL)
     return "stopped"

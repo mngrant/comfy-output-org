@@ -201,7 +201,7 @@ class _Question:
 
     def __init__(self, pod: dict, key: str, picture: bytes, kind: str, factor: float, gate: threading.Semaphore):
         self.model = pod.get("model")
-        self.sent, self.text, self.answer, self.problem = False, "", None, ""
+        self.sent, self.text, self.answer, self.problem, self.seconds = False, "", None, "", 0.0
         self._done, self._end, self._lock = threading.Event(), time.monotonic() + PATIENCE, threading.Lock()
         self._args = pod["id"], key, request_body(kind, picture, factor), question(kind, factor)[1], gate
         threading.Thread(target=self._run, daemon=True).start()
@@ -215,7 +215,9 @@ class _Question:
                     if left < 1:
                         raise RemoteProblem("The rented GPU was too busy.")
                     self.sent = True
+                began = time.monotonic()
                 reply = call_pod(pod_id, key, "/v1/chat/completions", body, timeout=left)
+                self.seconds = round(time.monotonic() - began, 1)
             choice = reply["choices"][0]
             text = choice["message"]["content"]
             answer = json.loads(text)
@@ -281,7 +283,12 @@ class CloseUps:
         """`here` asks the model on this Mac. Notes in `record` where this view was checked."""
         place, check = _place(view), {"view": view.name, "on": "mac", "sent": False}
         record.setdefault("checks", []).append(check)
+        def told(**more) -> None:
+            if tell:
+                tell(kind="checked", part=view.kind, **check, **more)
+
         if not self._may_go(view):
+            told(why="faces")
             return here()
         asked, (pod, why) = self._ahead.pop(place, None), self._pod()
         if asked is None and pod:
@@ -294,6 +301,7 @@ class CloseUps:
             if asked.answer is not None:
                 self._failures = 0
                 check.update(on="runpod", model=asked.model)
+                told(seconds=asked.seconds)
                 if heard:
                     for piece in Pieces().feed(asked.text):
                         heard(piece)
@@ -302,6 +310,7 @@ class CloseUps:
         if tell and why not in self._told:
             self._told.add(why)
             tell(kind="note", text=f"{why} This Mac checks the close-up instead.")
+        told()
         return here()
 
     def skip(self, record: dict) -> None:

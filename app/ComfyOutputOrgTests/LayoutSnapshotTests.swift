@@ -164,8 +164,15 @@ struct LayoutSnapshotTests {
         defer { renting.remove() }
         try renting.create { db in
             for id in 1...2 { try db.addImage(Int64(id)) }
-            try db.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_min_images', '1')")
+            try db.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_min_images', '2')")
         }
+        func event(_ rest: String) -> String { #"{"event":"live","image_id":1,"path":"/nowhere/1.png",\#(rest)}"# + "\n" }
+        try Data((event(#""kind":"open","model":"qwen3.8:27b-mxfp8""#)
+            + event(#""kind":"plan","faces":[[0.3,0.1,0.2,0.25]],"hands":[[0.15,0.55,0.12,0.15]],"crops":[{"part":"face","box":[0.2,0.02,0.4,0.5]},{"part":"mouth","box":[0.3,0.3,0.2,0.1]},{"part":"hand","box":[0.1,0.5,0.25,0.3]}]"#)
+            + event(#""kind":"look","step":2"#) + event(#""kind":"checked","part":"face","view":"wide","on":"mac","sent":false,"why":"faces""#)
+            + event(#""kind":"look","step":3"#) + event(#""kind":"checked","part":"mouth","view":"wide","on":"runpod","sent":true,"seconds":2.4"#)
+            + event(#""kind":"look","step":4"#) + event(#""kind":"checked","part":"hand","view":"wide","on":"runpod","sent":true,"seconds":3.1"#)).utf8)
+            .write(to: renting.folder.appending(path: "live.txt"))
         try renting.writeEngine(RentedGPUTests.engine)
         FileManager.default.createFile(atPath: renting.folder.appending(path: "hold").path, contents: nil)
         let renter = renting.model(keys: MemoryKeyStore("key"))
@@ -175,8 +182,20 @@ struct LayoutSnapshotTests {
         renter.rented.answer(try #require(renter.rented.question), useGPU: true)
         while renter.rented.status?.state != .ready || renter.job == nil { try await Task.sleep(for: .milliseconds(20)) }
         try await draw(RootView().environment(renter), "rented-gpu-badge", dark: false)
+        while renter.rented.tally.sentCount != 2 { try await Task.sleep(for: .milliseconds(20)) }
+        renter.openLive()
+        try await draw(RootView().environment(renter), "rented-gpu-live", dark: false)
         try FileManager.default.removeItem(at: renting.folder.appending(path: "hold"))
         while renter.rented.status != nil || renter.job != nil { try await Task.sleep(for: .milliseconds(20)) }
+        FileManager.default.createFile(atPath: renting.folder.appending(path: "hold").path, contents: nil)
+        let live = renting.folder.appending(path: "live.txt")
+        try Data(String(contentsOf: live, encoding: .utf8).split(separator: "\n").filter { !$0.contains("checked") }.joined(separator: "\n").utf8).write(to: live)
+        renter.analyze([1], again: true)
+        while renter.live?.current?.id != 4 { try await Task.sleep(for: .milliseconds(20)) }
+        renter.openLive()
+        try await draw(RootView().environment(renter), "rented-gpu-not-used", dark: false)
+        try FileManager.default.removeItem(at: renting.folder.appending(path: "hold"))
+        while renter.job != nil { try await Task.sleep(for: .milliseconds(20)) }
 
         let empty = try TestLibrary()
         defer { empty.remove() }

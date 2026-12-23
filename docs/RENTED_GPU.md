@@ -23,7 +23,7 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 4. Press **Test Connection**. It asks for a price and rents nothing.
 5. Turn on **Check close-ups on a rented GPU**.
 
-From then on the app asks before every run of 20 images or more. Images you add to the queue later are checked on this Mac.
+From then on the app asks before every run of 20 images or more. Smaller runs stay on this Mac; **Only offer it from** in the same settings changes that number. The live view shows which pod is in use, what was sent and answered, or why nothing is. Images you add to the queue later are checked on this Mac.
 
 ## What it costs
 Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15, 2026 (Secure Cloud, per hour). The app shows the current price before each run.
@@ -73,7 +73,8 @@ These can only be checked with a real pod. Keep the Runpod console open.
 3. The console shows one pod: Secure Cloud, the right GPU, the price from the question.
 4. When the run ends, the pod disappears from the console within a minute.
 5. Start again and press **Stop and Delete Pod** while it is starting. The pod disappears.
-6. Start again and force-quit the app. The pod disappears.
-7. Start again and turn off Wi-Fi once it is ready. After about 3 minutes the pod disappears by itself (check on another device).
-8. The image details say where the close-ups were checked, with two views for each hand, and grades are about the same as before.
-9. The next day, compare the charges under Billing with the guess in the question.
+6. Start again, and in the live view compare the pod's ID with the console.
+7. Start again and force-quit the app. The pod disappears.
+8. Start again and turn off Wi-Fi once it is ready. After about 3 minutes the pod disappears by itself (check on another device).
+9. The image details say where the close-ups were checked, with two views for each hand, and grades are about the same as before.
+10. The next day, compare the charges under Billing with the guess in the question.

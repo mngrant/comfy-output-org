@@ -244,6 +244,22 @@ def test_faces_go_only_with_their_own_switch(conn, image, runpod, ollama):
     assert sorted(b["response_format"]["json_schema"]["name"] for _, b in runpod.asked) == ["face"] + ["hand"] * 4 + ["mouth"]
 
 
+def test_the_live_view_hears_where_every_close_up_went(conn, image, runpod, ollama):
+    def told():
+        _, seen, crops = analyze(conn, image)
+        found = [e for e in seen if e["kind"] == "checked"]
+        assert [(e["part"], e["view"], e["on"], e["sent"]) for e in found] == [(c["kind"], k["view"], k["on"], k["sent"]) for c in crops for k in c["checks"]]
+        return found
+
+    pod_is(runpod)
+    found = told()
+    assert {(e["part"], e["on"], e.get("why")) for e in found} == {("face", "mac", "faces"), ("mouth", "runpod", None), ("hand", "runpod", None)}
+    assert all(e["seconds"] >= 0 for e in found if e["on"] == "runpod")
+    pod_is(runpod, state="starting")
+    assert {(e["on"], e["sent"]) for e in told()} == {("mac", False)}
+    assert not [e for e in analyze(conn, image, away=False)[1] if e["kind"] == "checked"]
+
+
 def test_a_hand_close_up_that_shows_a_face_stays_here(conn, image, runpod, ollama, monkeypatch):
     pod_is(runpod)
     monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("hand", (0.6, 0.6, 0.3, 0.3)), ("hand", (0.1, 0.6, 0.3, 0.3))])
@@ -565,12 +581,12 @@ def test_close_ups_go_together_and_events_keep_their_order(conn, image, runpod, 
     assert runpod.most_together == 5
     for _ in range(3):
         again, seen_again, _ = analyze(conn, image)
-        strip = lambda es: [{k: v for k, v in e.items() if k != "duration_s"} for e in es]
+        strip = lambda es: [{k: v for k, v in e.items() if k not in ("duration_s", "seconds")} for e in es]
         assert strip(seen_again) == strip(seen) and again["issues"] == first["issues"]
     assert [e["step"] for e in seen if e["kind"] == "look"] == [1, 2, 3, 4, 5, 6]
     at = [n for n, e in enumerate(seen) if e["kind"] == "look"]
     for n in (3, 4):  # each hand's notes come between its own step and the next
-        assert [e["kind"] for e in seen[at[n]:at[n + 1]]] == ["look", "note", "found", "note"]
+        assert [e["kind"] for e in seen[at[n]:at[n + 1]]] == ["look", "checked", "note", "found", "note", "checked"]
     assert here is ollama.replies
 
 
@@ -579,7 +595,7 @@ def test_same_answer_gives_the_same_result_wherever_it_was_checked(conn, image, 
     pod_is(runpod)
     far, seen_far, crops = analyze(conn, image)
     assert far["issues"] == local["issues"] and far["analysis"]["grade"] == local["analysis"]["grade"]
-    assert [e["kind"] for e in seen_far] == [e["kind"] for e in seen_local]
+    assert [e["kind"] for e in seen_far if e["kind"] != "checked"] == [e["kind"] for e in seen_local]
     for c in crops:
         c.pop("checks")
     assert crops == json.loads(local["analysis"]["raw_json"])["crops"]

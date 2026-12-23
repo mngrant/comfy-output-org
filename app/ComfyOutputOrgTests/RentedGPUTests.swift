@@ -21,10 +21,10 @@ struct RentedGPUTests {
       stop) rm -f "$D/rented-pod.json"; echo '{"event":"result","deleted":1}';;
       run)
         # The app may ask twice, and macOS also signals the commands this script starts. The real engine starts none.
-        finish() { trap '' TERM; echo "$1" > "$D/ended.txt"; rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"stopped","cost":0.21}'; exit 0; }
+        finish() { trap '' TERM; [ -f "$D/crash-ending" ] && exit 3; echo "$1" > "$D/ended.txt"; rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"stopped","cost":0.21}'; exit 0; }
         trap 'finish term' TERM
         touch "$D/rented-pod.json"
-        echo '{"event":"remote","state":"ready","gpu":"L40","price":0.82,"limit":1.0,"cost":0.01,"seconds":60}'
+        echo '{"event":"remote","state":"ready","pod":"abc123","gpu":"L40","price":0.82,"limit":1.0,"cost":0.01,"seconds":60}'
         [ -f "$D/crash" ] && exit 3
         [ -f "$D/limit" ] && { echo '{"event":"result","ended":"The spending limit was reached.","cost":1}'; rm -f "$D/rented-pod.json"; echo limit > "$D/ended.txt"; exit 0; }
         trap 'finish closed' USR1
@@ -35,6 +35,7 @@ struct RentedGPUTests {
       LINE=""; case "$ARGS" in *--remote*) read -r LINE; cp "${ARGS##*--remote }" "$D/agreed.txt";; esac
       echo "$LINE" >> "$D/input-analyze.txt"
       echo '{"event":"start","total":2}'
+      [ -f "$D/live.txt" ] && cat "$D/live.txt"
       while [ -f "$D/hold" ]; do sleep 0.05; done
       echo '{"event":"result","analyzed":2,"failed":0,"skipped":0}';;
     *) echo '{"event":"result"}';;
@@ -79,6 +80,8 @@ struct RentedGPUTests {
         model.analyze(why == "few" ? [1] : [1, 2, 3])
         try await until { model.notice != nil && model.job == nil }
         #expect(!library.text("calls.txt").contains("remote"))
+        let reason = try #require(model.rented.explanation)
+        #expect(reason.contains(why == "few" ? "only rented for 2 or more" : why == "quick" ? "Quick" : "no Runpod key"))
     }
 
     @Test(.timeLimit(.minutes(1))) func asksThenRentsAndDeletesAtTheEnd() async throws {
@@ -179,11 +182,57 @@ struct RentedGPUTests {
         let (library, model) = try await prepared()
         defer { library.remove() }
         try touch(library, "crash")
+        try touch(library, "hold")  // it breaks while images are still being analyzed
         model.analyze([1, 2])
         try await until { model.rented.question != nil }
         model.rented.answer(try #require(model.rented.question), useGPU: true)
-        try await until { model.alert != nil && model.rented.status == nil && model.job == nil }
+        try await until { model.alert != nil && model.rented.status == nil }
         #expect(!has(library, "rented-pod.json") && library.text("calls.txt").contains("remote stop"))
+        #expect(model.job != nil && model.rented.explanation?.contains("had a problem") == true)
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until { model.job == nil }
+    }
+
+    @Test func anEngineThatBreaksWhileStoppingDoesNotLeaveThePodBehind() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        try touch(library, "crash-ending")
+        try touch(library, "hold")
+        model.analyze([1, 2])
+        try await until { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until { model.rented.status?.state == .ready && model.job != nil }
+        #expect(has(library, "rented-pod.json"))
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until { model.rented.status == nil && model.job == nil }
+        #expect(!has(library, "rented-pod.json") && library.text("calls.txt").contains("remote stop"))
+    }
+
+    @Test func theLiveViewSaysWhatWasSent() async throws {
+        let (library, model) = try await prepared()
+        defer { library.remove() }
+        func event(_ rest: String) -> String { #"{"event":"live","image_id":1,"path":"/nowhere/1.png",\#(rest)}"# + "\n" }
+        try Data((event(#""kind":"open","model":"m""#) + event(#""kind":"plan","faces":[],"hands":[],"crops":[{"part":"hand","box":[0,0,1,1]},{"part":"face","box":[0,0,1,1]}]"#)
+            + event(#""kind":"look","step":2"#) + event(#""kind":"checked","part":"hand","view":"wide","on":"runpod","sent":true,"seconds":3.2"#)
+            + event(#""kind":"checked","part":"hand","view":"closer","on":"mac","sent":true"#)
+            + event(#""kind":"look","step":3"#) + event(#""kind":"checked","part":"face","view":"wide","on":"mac","sent":false,"why":"faces""#)).utf8)
+            .write(to: library.folder.appending(path: "live.txt"))
+        try touch(library, "hold")
+        model.analyze([1, 2])
+        try await until { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until { model.rented.status?.pod == "abc123" && model.rented.tally.here == 2 }
+        #expect(model.rented.agreed == [1, 2])
+        #expect(RentedGPUPanel.counts(model.rented.tally) == "Sent: 2 views of hands. Answered: 1. Checked on this Mac: 2.")
+        #expect(model.live?.steps[2].lines == [.place("Sent to the rented GPU (first view), answered in 3.2 seconds", wasSent: true),
+                                               .place("Sent to the rented GPU (closer view), but checked on this Mac", wasSent: true)])
+        #expect(model.live?.steps[3].lines == [.place("Not sent, because it shows a face", wasSent: false)])
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until { model.rented.status == nil && model.job == nil }
+        #expect(model.rented.tally.sentCount == 2 && model.rented.explanation == "The pod is deleted. It cost about $0.21.")
+
+        model.analyze([3])  // the next run is too small, and starts counting again
+        try await until { model.job == nil && model.rented.explanation?.contains("This run has 1 image.") == true }
     }
 
     @Test func aPodLeftByACrashIsDeletedAtLaunch() async throws {

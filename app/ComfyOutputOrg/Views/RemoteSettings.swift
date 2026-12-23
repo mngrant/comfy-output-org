@@ -17,7 +17,7 @@ struct RemoteSettings: View {
                     get: { rented.isOn }, set: { if $0 { isWarning = true } else { model.setSetting("remote_enabled", "0") } }))
                 LabeledContent("Status") { status }
             } footer: {
-                note("Speeds up large analyses. Close-ups of hands (two of each) and mouths go to a computer you rent by the second from Runpod. Whole images, prompts and file names stay on this Mac. The app asks before every run and deletes the rented computer afterwards.")
+                note("Speeds up large analyses. Close-ups of hands (two of each) and mouths go to a computer you rent by the second from Runpod. Whole images, prompts and file names stay on this Mac. A GPU is rented only for runs of \(model.setting("remote_min_images")) images or more. The app asks before each of them, and deletes the rented computer afterwards.")
             }
             Section {
                 SecureField(rented.hasKey ? "Replace key" : "Runpod key", text: $newKey, prompt: Text("Paste it here"))
@@ -91,7 +91,7 @@ struct RemoteSettings: View {
             switch rented.connection {
             case .untested: Text("Key saved, not tested")
             case .testing: ProgressView().controlSize(.small)
-            case .works(let offer): Text("Connected. \(offer.gpu) for \(RentedGPU.money(offer.price)) an hour")
+            case .works(let offer): Text("Connected. \(offer.gpu) is available for \(RentedGPU.money(offer.price)) an hour. Nothing is rented yet.")
             case .failed(let problem): Text(problem).foregroundStyle(.red).textSelection(.enabled)
             }
         }
@@ -166,6 +166,63 @@ struct RentedGPUBadge: View {
         case .ready: "Close-ups are being sent to a rented GPU (\(status.gpu))"
         case .ending: "Deleting the rented GPU…"
         }
+    }
+}
+
+/// In the live view: which pod is in use and what went there, or why none is.
+struct RentedGPUPanel: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let rented = model.rented
+        if rented.isOn || rented.status != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label(title, systemImage: "network").font(.headline)
+                        .foregroundStyle(rented.status == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                    Spacer()
+                    SettingsLink { Text("Settings…") }.controlSize(.small)
+                }
+                if let status = rented.status {
+                    Text("\(status.gpu) on Runpod, \(RentedGPU.money(status.price)) an hour")
+                    if let pod = status.pod {
+                        HStack(spacing: 6) {
+                            Text("Pod \(pod)").monospaced().textSelection(.enabled)
+                            if let console = URL(string: "https://console.runpod.io/pods") { Link("Open Runpod", destination: console) }
+                        }
+                    }
+                } else if let explanation = rented.explanation {
+                    Text(explanation).fixedSize(horizontal: false, vertical: true)
+                }
+                if rented.status != nil || rented.tally.sentCount > 0 {
+                    Text(Self.counts(rented.tally)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Nothing was sent.")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            Divider()
+        }
+    }
+
+    private var title: String {
+        switch model.rented.status?.state {
+        case nil: "Rented GPU: not in use"
+        case .starting: "Rented GPU: starting"
+        case .ready: "Rented GPU: ready"
+        case .ending: "Rented GPU: being deleted"
+        }
+    }
+
+    static func counts(_ tally: RentedGPU.Tally) -> String {
+        let kinds = [("hand", "view of hands", "views of hands"), ("mouth", "mouth", "mouths"), ("face", "face", "faces")].compactMap { kind, one, many in
+            tally.sent[kind].map { AppModel.count($0, one, plural: many) }
+        }
+        let sent = kinds.isEmpty ? "Nothing was sent yet." : "Sent: \(kinds.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))). Answered: \(tally.answered.formatted())."
+        return tally.here == 0 ? sent : "\(sent) Checked on this Mac: \(tally.here.formatted())."
     }
 }
 
