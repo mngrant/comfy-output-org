@@ -28,10 +28,15 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 From then on the app asks before every run of 20 images or more. Smaller runs stay on this Mac; **Only offer it from** in the same settings changes that number. The live view shows which pod is in use, what was sent and answered, or why nothing is. Images you add to the queue later are checked on this Mac.
 
 ### Whole images
-Without whole images, the rented GPU mostly waits: this Mac looks at each whole image itself, and that takes the longest. With **Send whole images too**, the pod does it, and the app sends up to three images ahead while one is finished. Finding faces and hands, the hand checker and the likeness comparison still run on this Mac. How much faster a run gets has not been measured yet.
+Without whole images, the rented GPU mostly waits: this Mac looks at each whole image itself, and that takes the longest. With **Send whole images too**, the pod does it, and the app prepares up to six images ahead, so there is always something waiting for the pod. This Mac keeps the work it is quick at or that must stay here: finding faces and hands and cutting the close-ups takes it about 0.1 seconds per image, and the hand checker and the likeness comparison run here too. When eight or more pictures are waiting, the vision model on this Mac also takes some from the end of the line.
 
-### Keeping the pod
-Under **Limits**, **Keep for the next run** lets an unused pod wait for 5 to 60 minutes. The next run starts at once, whatever its size, and also after you quit the app or stop it in Xcode: at the next launch the app looks for the pod it made and goes on with it. It costs its hourly price while it waits. The orange bar shows how long it stays and has the button to delete it now. The limits for money and time apply to the whole life of the pod, not to each run. If the app was updated in a way that changes the program in the pod, the pod is deleted and the next run rents a new one.
+### When a run ends
+The pod stays on for 15 minutes, so the next batch starts at once, whatever its size. **When a run ends**, under **Limits**, changes that to 5 to 60 minutes, or to deleting it right away.
+- **Stop** asks whether to leave the GPU on for another batch or delete it. Your answer counts for this pod, whatever the setting says.
+- **Quitting** warns you when a pod would stay on, and offers to delete it. If you leave it on, the next launch goes on with it.
+- **Stop and Delete Pod** in the orange bar is always there. The bar also shows how long the pod still waits.
+
+The pod costs its hourly price while it waits. The limits for money and time apply to its whole life, not to each run, so raise them if you want several batches from one pod. If the app was updated in a way that changes the program in the pod, the pod is deleted and the next run rents a new one.
 
 ## What it costs
 Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15, 2026 (Secure Cloud, per hour). The app shows the current price before each run.
@@ -47,14 +52,14 @@ Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15,
 - You pay from the moment the pod starts, including the start itself. Expect 4 to 10 minutes and $0.05 to $0.15 per start. The first real one took 8 minutes on an RTX 6000 Ada: 5:20 until Runpod had downloaded and unpacked the software, half a minute to download the model, and about 2 minutes to start the server, load the model and warm up. Runpod's console already shows a green light after the first part. The app shows which step it is at. Close-ups are checked on this Mac until it is ready.
 - The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac (at best 5 when whole images go to the pod too), while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.34 to $0.68. **These are our estimates**, not measurements.
 - The standard limits are $1.20 an hour, $1.00 per rental and 60 minutes. The amount shown is an estimate. Disk space adds less than one cent an hour.
-- Nothing costs anything between runs, unless you keep the pod or add a network volume. A pod that waits 10 minutes on an L40 costs about $0.14.
+- Nothing costs anything once the pod is deleted, unless you add a network volume. A pod that waits 10 minutes on an L40 costs about $0.14.
 
 ## How the pod gets deleted
 Deleted, not just stopped, so nothing keeps costing money:
-- by the app: at the end of the run, on **Stop**, on **Stop and Delete Pod**, when you quit, and when a limit is reached. A pod you chose to keep is deleted by the button, when it was unused for the time you chose, and by the limits
-- by the engine, if the app crashes, unless you chose to keep it
+- by the app: when it was unused for the time you chose, when a limit is reached, on **Stop and Delete Pod**, and when you choose it on **Stop** or when quitting. If you set **When a run ends** to delete, also at the end of the run and when you quit
+- by the engine, if the app crashes and **When a run ends** is set to delete
 - at the next launch, if both crashed. The app deletes only the pod it noted down, and only if the name matches too
-- by the pod itself: after 3 minutes without hearing from this Mac, after 5 minutes without a close-up (or, for both, the time you chose to keep it), and at the maximum time. This works even if your Mac is off
+- by the pod itself: after 3 minutes without hearing from this Mac, after 5 minutes without a close-up (or, for both, the time you chose to leave it on, if that is longer), and at the maximum time. This works even if your Mac is off
 - by Runpod, which stops the pod at the maximum time in any case
 
 If the app says that a pod could not be deleted, open [console.runpod.io](https://console.runpod.io), choose **Pods**, and delete the one whose name starts with `comfy-output-org-`.
@@ -66,7 +71,7 @@ If the app says that a pod could not be deleted, open [console.runpod.io](https:
 |---|---|---|---|
 | **Download the model each time (standard)** | 4 to 10 min | none | slowest start |
 | [Network volume](https://docs.runpod.io/storage/network-volumes) of 40 GB with the model on it | about half a minute less | about $3.60 a month | tied to one data center, which may have no free GPU |
-| **Smaller server software**, under Advanced: 7.9 GB instead of 10 GB, and in a format that [unpacks faster](https://aws.amazon.com/blogs/containers/reducing-aws-fargate-startup-times-with-zstd-compressed-container-images/) | unknown, perhaps 1 to 3 minutes less | none | Runpod does not say whether its computers can unpack it. If they can't, the pod never gets past step 1: delete it and choose the standard again |
+| **Smaller server software (standard choice)**: 7.9 GB instead of 10 GB, and in a format that [unpacks faster](https://aws.amazon.com/blogs/containers/reducing-aws-fargate-startup-times-with-zstd-compressed-container-images/) | unknown, perhaps 1 to 3 minutes less | none | Not tried on Runpod yet, which does not say whether its computers can unpack it. If nothing runs after 10 minutes, the pod is deleted and the app says so. Then choose **Standard, 10 GB** under Advanced |
 | Own image with the model inside (about 41 GB) | similar to downloading, unless the host has it already | none | has to be published and kept up to date |
 
 To use a network volume, create it in Runpod and enter its ID and data center under **Advanced**. The first run fills it. Runpod's pages disagree on the price ($0.07 or $0.09 per GB each month).
@@ -80,13 +85,13 @@ These can only be checked with a real pod. Keep the Runpod console open.
 1. **Test Connection** shows a GPU and a price.
 2. Run 20 images. The orange bar counts through the three steps of starting, then says "being sent". Note how long that takes.
 3. The console shows one pod: Secure Cloud, the right GPU, the price from the question.
-4. When the run ends, the pod disappears from the console within a minute.
+4. Press **Stop** and choose to delete the GPU. The pod disappears from the console within a minute.
 5. Start again and press **Stop and Delete Pod** while it is starting. The pod disappears.
 6. Start again, and in the live view compare the pod's ID with the console.
-7. Start again and force-quit the app. The pod disappears.
+7. Set **When a run ends** to delete the GPU, start again and force-quit the app. The pod disappears.
 8. Start again and turn off Wi-Fi once it is ready. After about 3 minutes the pod disappears by itself (check on another device).
-9. Turn on **Keep for the next run** (10 minutes) and run again. Quit the app when the run is over and open it: the orange bar shows the same pod. Then leave it alone. It disappears from the console after about 10 minutes.
+9. Leave it on for 10 minutes after a run and run again. Quit the app when the run is over, choose to leave the GPU on, and open the app: the orange bar shows the same pod. Then leave it alone. It disappears from the console after about 10 minutes.
 10. Turn on **Send whole images too** and run the same images again. Compare the time and the grades.
-11. Choose the smaller server software and compare how long step 1 takes.
+11. Compare how long step 1 takes with the standard server software, which took 2 to 5 minutes.
 12. The image details say where the close-ups were checked, with two views for each hand, and grades are about the same as before.
 13. The next day, compare the charges under Billing with the guess in the question.

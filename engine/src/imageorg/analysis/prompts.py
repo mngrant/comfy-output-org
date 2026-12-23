@@ -183,3 +183,9 @@ MOUTH_SCHEMA = _object(
     mouth=_object(teeth_visible={"type": "boolean"}, upper_teeth=_COUNT, separate={"type": "boolean"}, regular={"type": "boolean"}),
     issues=_issues(MOUTH_CATEGORIES),
 )
+
+
+def question(kind: str, factor: float, sheet: int | None, positive_prompt: str | None) -> tuple[str, dict]:
+    """The text and the answer's shape for a view of any kind."""
+    text = full(positive_prompt, sheet) if kind == "full" else {"face": face, "hand": hand, "mouth": mouth}[kind](positive_prompt, factor)
+    return text, {"full": FULL_SCHEMA, "face": FACE_SCHEMA, "hand": HAND_SCHEMA, "mouth": MOUTH_SCHEMA}[kind]

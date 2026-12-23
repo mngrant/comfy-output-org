@@ -29,7 +29,7 @@ struct RemoteSettings: View {
                     get: { rented.isOn }, set: { if $0 { isWarning = true } else { model.setSetting("remote_enabled", "0") } }))
                 LabeledContent("Status") { status }
             } footer: {
-                note("Speeds up large analyses. Close-ups of hands (two of each) and mouths go to a computer you rent by the second from Runpod. Prompts and file names always stay on this Mac, and so do whole images unless you choose otherwise below. A GPU is rented only for runs of \(model.setting("remote_min_images")) images or more. The app asks before each of them, and deletes the rented computer afterwards or after the time you choose below.")
+                note("Speeds up large analyses. Close-ups of hands (two of each) and mouths go to a computer you rent by the second from Runpod. Prompts and file names always stay on this Mac, and so do whole images unless you choose otherwise below. A GPU is rented only for runs of \(model.setting("remote_min_images")) images or more. The app asks before each of them, and says below how long the rented computer stays on afterwards.")
             }
             .disabled(hasPod)
             Section {
@@ -67,15 +67,15 @@ struct RemoteSettings: View {
                 stepper("Most to spend per rental", "remote_spend_limit", 0.25...50, 0.25) { RentedGPU.money($0) }
                 stepper("Longest time", "remote_max_minutes", 10...720, 10) { "\(Int($0)) minutes" }
                 stepper("Delete when unused for", "remote_idle_minutes", 1...30, 1) { AppModel.count(Int($0), "minute") }
-                Picker("Keep for the next run", selection: Binding(get: { model.setting("remote_keep_minutes") }, set: { model.setSetting("remote_keep_minutes", $0) })) {
-                    Text("Don’t keep").tag("0")
-                    ForEach(keepChoices, id: \.self) { Text(AppModel.count($0, "minute")).tag(String($0)) }
+                Picker("When a run ends", selection: Binding(get: { model.setting("remote_keep_minutes") }, set: { model.setSetting("remote_keep_minutes", $0) })) {
+                    Text("Delete the GPU").tag("0")
+                    ForEach(keepChoices, id: \.self) { Text("Leave it on for \(AppModel.count($0, "minute"))").tag(String($0)) }
                 }
                 stepper("Only offer it from", "remote_min_images", 1...500, 5) { AppModel.count(Int($0), "image") }
             } header: {
                 Text("Limits")
             } footer: {
-                note("The rented computer needs several minutes to start, so small runs are quicker on this Mac.\n\nA kept computer waits for the next run, even after you quit the app, and costs money while it waits. It is deleted when it was unused for the time you chose, or when a limit is reached. Runs of any size can use it.")
+                note("The rented computer needs several minutes to start, so small runs are quicker on this Mac.\n\nWhen a run ends, the computer stays on for the time you chose, even after you quit the app, and costs money while it waits. It is deleted when it stayed unused that long, or when a limit is reached. Stopping an analysis always asks what to do with it. Runs of any size can use it.")
             }
             .disabled(hasPod)
             Section {
@@ -83,15 +83,15 @@ struct RemoteSettings: View {
                     field("Model on Hugging Face", "remote_model")
                     field("Model version", "remote_model_revision")
                     field("GPU types, best first", "remote_gpus")
-                    Picker("Server software", selection: Binding(get: { model.setting("remote_image") }, set: { model.setSetting("remote_image", $0) })) {
-                        Text("Standard, 10 GB").tag("")
-                        Text("Smaller download, 8 GB (untested)").tag(Self.smallImage)
+                    Picker("Server software", selection: Binding(get: { model.setting("remote_image") == Self.standardImage ? Self.standardImage : "" }, set: { model.setSetting("remote_image", $0) })) {
+                        Text("Smaller download, 8 GB").tag("")
+                        Text("Standard, 10 GB").tag(Self.standardImage)
                     }
                     field("Network volume ID", "remote_volume", prompt: "None")
                     field("Data center of the volume", "remote_data_center", prompt: "None")
                 }
             } footer: {
-                note("The standard model needs a GPU with 48 GB. A network volume keeps the model between runs for a monthly fee. Both kinds of server software do the same. The smaller one should start faster, if Runpod’s computers can unpack it.")
+                note("The standard model needs a GPU with 48 GB. A network volume keeps the model between runs for a monthly fee. Both kinds of server software do the same. The smaller one should start faster. If Runpod can’t start it within 10 minutes, the GPU is deleted and the app says so. Then choose the standard one.")
             }
             .disabled(hasPod)
         }
@@ -118,8 +118,8 @@ struct RemoteSettings: View {
         }
     }
 
-    static let smallImage = "vllm/vllm-openai:v0.35.0-x86_64-zstd"
-    private var keepChoices: [Int] { Set([5, 10, 20, 30, 60] + (rented.keepMinutes > 0 ? [rented.keepMinutes] : [])).sorted() }
+    static let standardImage = "vllm/vllm-openai:v0.35.0"
+    private var keepChoices: [Int] { Set([5, 10, 15, 20, 30, 60] + (rented.keepMinutes > 0 ? [rented.keepMinutes] : [])).sorted() }
 
     @ViewBuilder private var status: some View {
         if !rented.hasKey {
@@ -292,6 +292,18 @@ struct RentedGPUQuestion: ViewModifier {
             Button("Analyze on This Mac Only") { model.rented.answer(question, useGPU: false) }
             Button("Cancel", role: .cancel) {}
         } message: { Text(Self.text($0, model)) }
+        .background {  // a view of its own, because one view shows only one dialog
+            @Bindable var model = model
+            Color.clear.confirmationDialog("Leave the rented GPU on for another batch?", isPresented: $model.isAskingAboutPod, titleVisibility: .visible) {
+                Button("Stop and Leave GPU On") { model.stopJob(keepingPod: true) }
+                Button("Stop and Delete GPU", role: .destructive) { model.stopJob(keepingPod: false) }
+                Button("Keep Analyzing", role: .cancel) {}
+            } message: { Text(Self.stopText(model)) }
+        }
+    }
+
+    static func stopText(_ model: AppModel) -> String {
+        "Finished grades are saved. If you leave the GPU on, the next batch starts right away. It costs \(RentedGPU.money(model.rented.status?.price ?? 0)) an hour and deletes itself when it was unused for \(AppModel.count(model.rented.waitMinutes, "minute"))."
     }
 
     static func text(_ question: RentedGPU.Question, _ model: AppModel) -> String {
@@ -306,7 +318,7 @@ struct RentedGPUQuestion: ViewModifier {
             Each hand is sent twice, the second time from closer. That is at most \(each) close-ups per image, \((each * images).formatted()) in total.
             """
         let keep = model.rented.keepMinutes
-        let after = keep > 0 ? "it is deleted when it was unused for \(AppModel.count(keep, "minute"))" : "it is deleted when the run ends"
+        let after = keep > 0 ? "it is deleted when it was unused for \(AppModel.count(model.rented.waitMinutes, "minute"))" : "it is deleted when the run ends"
         if question.isRunning {
             return "\(what)\n\nThe GPU (\(question.offer.gpu)) is already rented for \(RentedGPU.money(question.offer.price)) an hour. It is never used beyond \(RentedGPU.money(limit)) in all, and \(after)."
         }

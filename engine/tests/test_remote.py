@@ -24,7 +24,7 @@ from imageorg.common import DEFAULTS, EngineError
 from test_analysis import CLEAN, MODEL, FakeOllama, issue
 
 API_KEY, POD_KEY = "account-key-for-tests", "p" * 43
-SETTINGS = {**DEFAULTS, "vision_model": MODEL, "remote_enabled": "1"}
+SETTINGS = {**DEFAULTS, "vision_model": MODEL, "remote_enabled": "1", "remote_keep_minutes": "0"}
 HAND = {"hands": [{"fingers_visible": 5, "partly_hidden": False, "stray_fingertips": 0, "missing_in_plain_view": 0}], "issues": []}
 MOUTH = {"mouth": {"teeth_visible": True, "upper_teeth": 8, "separate": True, "regular": True}, "issues": []}
 FACE = {"issues": []}
@@ -662,7 +662,9 @@ def images(conn, image, tmp_path):
     return conn.execute("SELECT * FROM images").fetchall()
 
 
-def wholes(conn, image, tmp_path, monkeypatch, images, yes=None, **settings):
+def wholes(conn, image, tmp_path, monkeypatch, images, yes=None, helps=False, **settings):
+    if not helps:  # how much this Mac takes over depends on the moment
+        monkeypatch.setattr(remote._Line, "help_out", lambda self: None)
     run = cli_ready(conn, image, tmp_path, monkeypatch, **{"remote_whole": "1", **settings})
     (tmp_path / "yes.txt").write_text("\n".join(str(i["id"]) for i in images if yes is None or i["id"] in yes))
     return run
@@ -813,8 +815,9 @@ def test_nothing_to_pick_up(runpod):
 
 
 def test_only_official_server_software(runpod):
-    rent({**SETTINGS, "remote_image": "vllm/vllm-openai:v0.35.0-x86_64-zstd"}, stop_after=0.2)
-    assert runpod.calls("POST", "/api/pods")[0][3]["image"] == "vllm/vllm-openai:v0.35.0-x86_64-zstd"
+    rent({**SETTINGS, "remote_image": "vllm/vllm-openai:v0.35.0"}, stop_after=0.2)
+    rent(stop_after=0.2)
+    assert [c[3]["image"] for c in runpod.calls("POST", "/api/pods")] == ["vllm/vllm-openai:v0.35.0", "vllm/vllm-openai:v0.35.0-x86_64-zstd"]
     with pytest.raises(EngineError, match="official"):
         rent({**SETTINGS, "remote_image": "someone/else:latest"}, stop_after=0.2)
     assert deleted(runpod)
@@ -922,6 +925,7 @@ def test_deleted_at_the_spending_limit(runpod, monkeypatch):
             cls.now += seconds
 
     monkeypatch.setattr(rental, "time", Clock)
+    monkeypatch.setattr(rental, "POLL", 5)
     result = rent({**SETTINGS, "remote_spend_limit": "0.30"})
     assert 0.28 < result["cost"] <= 0.30 and result["ended"] == "The spending limit was reached." and deleted(runpod)
 
@@ -1089,7 +1093,7 @@ def test_renting_needs_the_setting_a_key_and_sane_limits(runpod, conn, events):
 
 def test_as_a_real_process_that_loses_its_app_or_is_told_to_stop(runpod, tmp_path, conn):
     """The whole path the app uses: arguments without keys, a pipe, SIGTERM, and a pipe that closes."""
-    conn.execute("INSERT INTO settings VALUES ('remote_enabled', '1')")
+    conn.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_keep_minutes', '0')")
     code = (f"import sys; from imageorg import cli; from imageorg.analysis import remote, rental; rental.POLL = .05; "
             f"remote.API = {remote.API!r}; remote.POD = {remote.POD!r}; sys.exit(cli.main())")
     for how in ("close", "terminate", "terminate again and again"):
@@ -1286,3 +1290,142 @@ def test_the_app_shows_the_same_defaults():
     assert len(pipeline.close_up_views("hand", Image.new("RGB", (99, 99)), (0, 0, 1, 1))) == 2
     assert "4 * 2 + 2 + (withFaces ? 3 : 0)" in app.with_name("RentedGPU.swift").read_text()
     assert [k for k, v in DEFAULTS.items() if k.startswith("remote_") and f'"{k}": "{v}"' not in text] == []
+
+
+# ---- a steady flow ----
+
+HANDS = "clef"
+
+
+def test_this_mac_takes_pictures_from_the_end_of_a_long_line(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    runpod.pause = 0.15
+    monkeypatch.setattr(remote, "AT_ONCE", 2)
+    run = wholes(conn, image, tmp_path, monkeypatch, images, helps=True)
+    assert run() == 0 and events()[-1]["analyzed"] == 6
+    raws = [json.loads(r["raw_json"]) for r in conn.execute("SELECT raw_json FROM analyses ORDER BY image_id")]
+    checks = [k for raw in raws for c in [*raw["crops"], raw["whole"]] for k in c["checks"]]
+    here, there = [k for k in checks if k["on"] == "mac"], [k for k in checks if k["on"] == "runpod"]
+    assert here and there and len(checks) == 6 * 7  # nothing is checked twice
+    assert len(there) == len(runpod.asked) == sum(k["sent"] for k in checks) and len(here) == len(ollama.chats)
+    assert SECRET in json.dumps(ollama.chats) and SECRET not in json.dumps([x[1:] for x in runpod.log])
+
+
+def test_a_broken_model_here_leaves_everything_to_the_pod(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    runpod.pause = 0.05
+    monkeypatch.setattr(remote, "AT_ONCE", 2)
+    ollama.replies = [(500, {"error": "broken"})]
+    run = wholes(conn, image, tmp_path, monkeypatch, images, helps=True)
+    assert run() == 0 and events()[-1]["analyzed"] == 6 and len(runpod.asked) == 6 * 7
+
+
+def test_hand_checks_and_second_looks_do_not_hold_up_the_line(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    ollama.models[HANDS] = {"capabilities": ["decision", "vision"]}
+    monkeypatch.setattr(pipeline.judge, "_missing", set())
+    runpod.answers["full"] = {**CLEAN, "issues": [issue("limbs", severity=5, confidence=0.9, description="A third arm.")]}
+    main, real, by = threading.get_ident(), pipeline.judge.look, []
+    monkeypatch.setattr(pipeline.judge, "look", lambda *a: by.append(threading.get_ident()) or real(*a))
+    asks, ask = [], remote.Sending._send
+    monkeypatch.setattr(remote.Sending, "_send", lambda self, views, first=False: asks.append((threading.get_ident(), [v.name for v in views])) or ask(self, views, first))
+    run = wholes(conn, image, tmp_path, monkeypatch, images, hand_model=HANDS)
+    assert run() == 0
+    heard = events()
+    assert heard[-1]["analyzed"] == 6 and not [e["text"] for e in heard if "instead" in e.get("text", "")]
+    assert len(by) == 12 and main not in by
+    assert sum(names == ["mirrored"] for _, names in asks) == 6 and main not in {who for who, _ in asks}
+    for r in conn.execute("SELECT raw_json FROM analyses"):
+        raw = json.loads(r["raw_json"])
+        assert raw["again"] and [c["view"] for c in raw["whole"]["checks"]] == ["whole", "mirrored"]
+        assert all(c["judge"] for c in raw["crops"] if c["kind"] == "hand")
+    assert asked_kinds(runpod).count("full") == 12
+
+
+def test_what_waits_in_line_is_not_sent_to_a_pod_that_is_ending(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    monkeypatch.setattr(remote, "AT_ONCE", 1)
+    runpod.pause = 0.05
+    runpod.fails = lambda text: len(runpod.asked) == 5 and pod_is(runpod, state="ending")  # true for nobody, but the note changes
+    run = wholes(conn, image, tmp_path, monkeypatch, images)
+    assert run() == 0 and events()[-1]["analyzed"] == 6 and len(runpod.asked) == 5
+    assert len(ollama.chats) == 6 * 7 - 5
+
+
+@pytest.fixture
+def cloud(monkeypatch, conn, images):
+    """Images that are only in iCloud until their id is in `here`."""
+    class Cloud:
+        here, inodes = set(), {}
+
+    for r in images:
+        Cloud.inodes[os.stat(r["path"]).st_ino] = r["id"]
+    away = lambda st: Cloud.inodes.get(st.st_ino, 0) not in Cloud.here | {0}
+    monkeypatch.setattr(cli.indexer, "is_dataless", away)
+    monkeypatch.setitem(pipeline.load_rgb.__globals__, "is_dataless", away)
+    conn.execute("UPDATE images SET status='cloud_only', positive_prompt=NULL")
+    return Cloud
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_one_run_goes_on_while_images_arrive(whole, conn, image, images, runpod, ollama, cloud, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    run = wholes(conn, image, tmp_path, monkeypatch, images, remote_whole=str(int(whole)))
+    ids = tmp_path / "ids.txt"
+    ids.write_text("5\n1\n2\n3\n4\n6\n")
+
+    def download():
+        for iid in (1, 2, 4, 5, 6):
+            time.sleep(0.25)
+            cloud.here.add(iid)
+        time.sleep(0.3)
+        (tmp_path / "new").write_text("6\n")  # 3 could not be downloaded
+        os.replace(tmp_path / "new", ids)
+
+    thread = threading.Thread(target=download)
+    thread.start()
+    with standard_input({"pod_key": POD_KEY}):
+        arguments = [str(ids) if x == "--all" else x for x in run.arguments]
+        arguments.insert(arguments.index(str(ids)), "--ids-file")
+        assert cli.main([*arguments, "--follow", "--wait"]) == 0
+    thread.join()
+    heard = events()
+    assert heard[-1]["analyzed"] == 5 and heard[-1]["failed"] == 0 and heard[-1]["skipped"] == 0
+    assert [e["image_id"] for e in heard if e["event"] == "progress"][0] == 1  # the first to arrive, not the first in the list
+    assert {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM images")} == {**dict.fromkeys((1, 2, 4, 5, 6), "present"), 3: "cloud_only"}
+    assert conn.execute("SELECT COUNT(*) FROM images WHERE sha256 IS NOT NULL").fetchone()[0] == 5  # their details were read
+
+
+def test_waiting_ends_when_it_is_stopped_or_the_app_is_gone(conn, image, images, ollama, cloud, tmp_path, monkeypatch, events):
+    run = cli_ready(conn, image, tmp_path, monkeypatch)
+    ids = tmp_path / "ids.txt"
+    ids.write_text("1\n2\n")
+    where = run.arguments[1]
+    go = lambda: cli.main(["--db", where, "analyze", "--ids-file", str(ids), "--follow", "--wait"])
+    parents = iter([10, 10, 10])
+    monkeypatch.setattr(cli.os, "getppid", lambda: next(parents, 1))
+    assert go() == 0 and events()[-1]["analyzed"] == 0
+    monkeypatch.setattr(cli.os, "getppid", lambda: 10)
+    started = time.monotonic()
+    monkeypatch.setattr(cli, "stopped", lambda: time.monotonic() - started > 0.3)
+    go()
+    assert any(e["event"] == "cancelled" for e in events())
+
+
+def test_an_image_whose_copy_left_can_come_back(conn, images, cloud):
+    first = images[0]["id"]
+    assert cli.indexer.arrived(conn, [first]) == []
+    cloud.here.add(first)
+    assert cli.indexer.arrived(conn, [first]) == [first] and cli.indexer.returned(conn, [first]) == []
+    cloud.here.discard(first)
+    assert cli.indexer.returned(conn, [first]) == [first] and cli.indexer.returned(conn, [first]) == []
+    assert conn.execute("SELECT status FROM images WHERE id=?", (first,)).fetchone()["status"] == "cloud_only"
+
+
+@pytest.mark.parametrize("image", ["", "vllm/vllm-openai:v0.35.0"])
+def test_says_when_the_smaller_software_does_not_start(image, runpod, monkeypatch):
+    monkeypatch.setattr(rental, "UNPACK_LIMIT", 0.3)
+    monkeypatch.setattr(rental, "START_LIMIT", 0.8)
+    runpod.ready, runpod.step = False, "silent"
+    ended = rent({**SETTINGS, "remote_image": image})["ended"]
+    assert ("smaller server software" in ended) == (not image) and deleted(runpod)

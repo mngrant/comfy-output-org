@@ -2,8 +2,8 @@ import CryptoKit
 import Foundation
 
 /// The opt-in that sends close-ups to a GPU rented on Runpod (see docs/RENTED_GPU.md). One engine process looks after
-/// the pod for as long as an analysis needs it, and deletes it when it is told to stop or when this app disappears.
-/// With “Keep for the next run”, the pod waits a while instead, also while this app is closed.
+/// the pod. When a run ends, the pod waits a while for the next one, also while this app is closed, unless the person
+/// has chosen to have it deleted.
 @MainActor @Observable
 final class RentedGPU {
     struct Status: Equatable {
@@ -91,8 +91,10 @@ final class RentedGPU {
     @ObservationIgnored private var podKey: String?
     /// The current pod's own key, only while that pod may be picked up by the next launch.
     @ObservationIgnored private let podKeys: any KeyStore
-    /// The current pod stays when a run ends and when the app quits.
+    /// The current pod can wait for the next launch when the app quits.
     private(set) var isKept = false
+    /// The current pod stays when this run ends. The person can also decide that when stopping.
+    private var staysAfterRun = false
     /// From the answer to the question until the run has ended.
     private var runIsOpen = false
     @ObservationIgnored private var agreedFile: URL?
@@ -112,10 +114,16 @@ final class RentedGPU {
     var isBusy: Bool { isPreparing || question != nil || runIsOpen }
     /// There is a pod, and no run is using it.
     var isWaiting: Bool { status?.state == .ready && !runIsOpen }
+    /// Stopping the analysis now raises the question of what happens to the pod.
+    var isUsedByRun: Bool { runIsOpen && status != nil && status?.state != .ending }
+    /// Quitting now would leave a pod on that costs money.
+    var wouldOutliveApp: Bool { isKept && status != nil && status?.state != .ending }
+    /// How long the pod really waits: the engine takes the longer of the two times.
+    var waitMinutes: Int { max(keepMinutes, Int(model?.setting("remote_idle_minutes") ?? "") ?? 0) }
 
     /// The pod that is there can also take the next run.
     private var canReuse: Bool {
-        guard let status, isKept, status.state != .ending else { return false }
+        guard let status, staysAfterRun, status.state != .ending else { return false }
         return status.model == nil || status.model == model?.setting("remote_model")
     }
 
@@ -197,7 +205,7 @@ final class RentedGPU {
             await question.work()
             defer { runIsOpen = false }
             agreed = []
-            let stays = isKept && status != nil && status?.state != .ending
+            let stays = staysAfterRun && status != nil && status?.state != .ending
             if !stays { await end() }
             // Kept until now, because the analysis may still have been about to read it when the pod ended.
             if useGPU, let agreedFile {
@@ -205,7 +213,7 @@ final class RentedGPU {
                 self.agreedFile = nil
             }
             if useGPU, stays {
-                model?.notice?.text += " The rented GPU waits up to \(AppModel.count(keepMinutes, "minute")) for the next run."
+                model?.notice?.text += " The rented GPU waits up to \(AppModel.count(waitMinutes, "minute")) for the next run."
             } else if useGPU, let ending {
                 let text = ending.reason == "stopped" ? "" : " \(ending.reason)"
                 model?.notice?.text += "\(text) The rented GPU is deleted. It cost about \(Self.money(ending.cost))."
@@ -253,6 +261,7 @@ final class RentedGPU {
                 }
                 agreedFile = try model.writeIDs(question.images)
                 agreed = Set(question.images)
+                staysAfterRun = keepMinutes > 0
                 runIsOpen = true
                 return
             }
@@ -263,6 +272,7 @@ final class RentedGPU {
             agreed = Set(question.images)
             runIsOpen = true
             isKept = keepMinutes > 0 && (try? podKeys.save(new)) != nil  // without its key, nobody could use it again
+            staysAfterRun = keepMinutes > 0
             status = Status(gpu: question.offer.gpu, price: question.offer.price, limit: Double(model.setting("remote_spend_limit")) ?? 0)
             watching = Task { await watch("run", keys) }
         } catch {
@@ -298,6 +308,7 @@ final class RentedGPU {
         status = nil
         podKey = nil
         isKept = false
+        staysAfterRun = false
         agreed = []
     }
 
@@ -322,8 +333,12 @@ final class RentedGPU {
         Task { await end() }
     }
 
-    /// The person stopped the analysis. A pod that should be kept waits for the next one.
-    func runWasStopped() { if !isKept { stop() } }
+    /// The person stopped the analysis, and may have said whether the pod should wait for the next one.
+    func runWasStopped(keepingPod: Bool? = nil) {
+        guard isUsedByRun else { return }
+        if let keepingPod { staysAfterRun = keepingPod }
+        if !staysAfterRun { stop() }
+    }
 
     /// Deletes the pod and waits until that is done.
     func end() async {
@@ -338,9 +353,9 @@ final class RentedGPU {
     }
 
     /// Before the app quits. The engine goes on deleting by itself if this takes longer.
-    func endBeforeQuitting(within limit: Duration = .seconds(20)) async {
-        guard let status else { return }
-        if isKept, status.state != .ending { return }  // the engine notices that the app is gone, and leaves the pod for the next launch
+    func endBeforeQuitting(deleting: Bool, within limit: Duration = .seconds(20)) async {
+        guard status != nil else { return }
+        if wouldOutliveApp, !deleting { return }  // the engine notices that the app is gone, and leaves the pod for the next launch
         let done = Task { await end() }
         let deadline = ContinuousClock.now + limit
         while self.status != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
@@ -362,6 +377,7 @@ final class RentedGPU {
         }
         podKey = saved
         isKept = true
+        staysAfterRun = true
         status = Status(state: note.state == "ready" ? .ready : .starting, gpu: note.gpu ?? "", pod: note.id, model: note.model, price: note.price ?? 0,
                         limit: note.limit ?? 0, since: note.created.map(Date.init(timeIntervalSince1970:)) ?? .now)
         watching = Task {

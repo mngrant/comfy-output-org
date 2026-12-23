@@ -169,7 +169,7 @@ struct LayoutSnapshotTests {
         defer { renting.remove() }
         try renting.create { db in
             for id in 1...2 { try db.addImage(Int64(id)) }
-            try db.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_min_images', '2')")
+            try db.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_min_images', '2'), ('remote_keep_minutes', '0')")
         }
         func event(_ rest: String) -> String { #"{"event":"live","image_id":1,"path":"/nowhere/1.png",\#(rest)}"# + "\n" }
         try Data((event(#""kind":"open","model":"qwen3.8:27b-mxfp8""#)

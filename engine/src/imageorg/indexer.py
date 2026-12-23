@@ -203,6 +203,56 @@ def index(conn, paths: list[str], source_dirs: list[str], include_cloud: bool, s
     return counts
 
 
+def arrived(conn, ids: list[int]) -> list[int]:
+    """Those of these images that were only in iCloud and are on this Mac now. Reads what is new about them, so they can be
+    analyzed. Grouping has to look at the whole library, so that waits for the next `index`."""
+    here = []
+    for iid in ids:
+        old = conn.execute("SELECT id, path, root_id, mtime, size_bytes, sha256 FROM images WHERE id=? AND status='cloud_only'", (iid,)).fetchone()
+        try:
+            if not old or is_dataless(st := os.stat(old["path"])):
+                continue
+            if not (old["sha256"] and (st.st_mtime, st.st_size) == (old["mtime"], old["size_bytes"])):
+                rec = _read(old["path"], False)
+                if rec["status"] != "present":
+                    continue  # gone again
+                rec.pop("problem", None)
+                rec["status"] = "cloud_only"  # until its sources are known too
+                with db.transaction(conn):
+                    if old["sha256"] and old["sha256"] != rec["sha256"]:
+                        conn.execute("DELETE FROM analyses WHERE image_id=?", (iid,))  # new pixels, old grade is wrong
+                        conn.execute("DELETE FROM issues WHERE image_id=?", (iid,))
+                    _store(conn, rec, old["root_id"], iid)
+        except OSError:
+            continue
+        except (sqlite3.DataError, sqlite3.IntegrityError, sqlite3.InterfaceError, OverflowError, ValueError):
+            pass  # its details are odd, but it can still be looked at
+        here.append(iid)
+    if here:
+        try:
+            resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1", only=set(here))
+        finally:
+            with db.transaction(conn):
+                conn.executemany("UPDATE images SET status='present' WHERE id=?", [(iid,) for iid in here])
+    return here
+
+
+def returned(conn, ids: list[int]) -> list[int]:
+    """Those of these images whose copy on this Mac was removed again. The library then says so right away."""
+    gone = []
+    for iid in ids:
+        r = conn.execute("SELECT path FROM images WHERE id=? AND status='present'", (iid,)).fetchone()
+        try:
+            if r and is_dataless(os.stat(r["path"])):
+                gone.append(iid)
+        except OSError:
+            pass  # moved or deleted, which the next `index` finds out
+    if gone:
+        with db.transaction(conn):
+            conn.executemany("UPDATE images SET status='cloud_only' WHERE id=?", [(iid,) for iid in gone])
+    return gone
+
+
 # ---------- source photos ----------
 
 def _vault(path: str, sha: str) -> str:
@@ -248,7 +298,7 @@ class _Fingerprints:
             self.new = {}
 
 
-def _find_by_content(conn, wanted: set[str], prints: _Fingerprints, stopped) -> dict[str, str]:
+def _find_by_content(conn, wanted: set[str], prints: _Fingerprints, stopped, quiet: bool = False) -> dict[str, str]:
     """fingerprint -> path. Reads each source photo on this Mac once, and downloads nothing."""
     found: dict[str, str] = {}
     if not wanted:
@@ -271,7 +321,7 @@ def _find_by_content(conn, wanted: set[str], prints: _Fingerprints, stopped) -> 
     for n, (p, st) in enumerate(unread):
         if stopped() or len(found) == len(wanted):
             break
-        if time.monotonic() - told > 0.5:
+        if not quiet and time.monotonic() - told > 0.5:
             told = time.monotonic()
             emit("progress", done=n, total=len(unread), path=p)
         try:
@@ -287,11 +337,12 @@ def _find_by_content(conn, wanted: set[str], prints: _Fingerprints, stopped) -> 
     return found
 
 
-def resolve_sources(conn, keep_copies: bool, stopped=lambda: False) -> None:
-    """Match workflow source filenames to files. A match must be certain; anything else is marked, not guessed."""
-    pending = conn.execute("""SELECT s.id, s.filename, s.resolved_path, s.match_status, i.path AS image_path, i.created_at
+def resolve_sources(conn, keep_copies: bool, stopped=lambda: False, only: set[int] | None = None) -> None:
+    """Match workflow source filenames to files. A match must be certain; anything else is marked, not guessed. With `only`,
+    just the sources of these images are looked for, without reporting progress."""
+    pending = conn.execute("""SELECT s.id, s.image_id, s.filename, s.resolved_path, s.match_status, i.path AS image_path, i.created_at
                               FROM image_sources s JOIN images i ON i.id = s.image_id""").fetchall()
-    pending = [r for r in pending if not (r["match_status"] == "found" and r["resolved_path"] and os.path.exists(r["resolved_path"]))]
+    pending = [r for r in pending if (only is None or r["image_id"] in only) and not (r["match_status"] == "found" and r["resolved_path"] and os.path.exists(r["resolved_path"]))]
     if not pending:
         return
     wanted = {grouping.bare_filename(r["filename"]).lower() for r in pending}
@@ -309,7 +360,7 @@ def resolve_sources(conn, keep_copies: bool, stopped=lambda: False) -> None:
         if r["resolved_path"] and os.path.exists(r["resolved_path"]):
             kept.setdefault(grouping.bare_filename(r["filename"]).lower(), set()).add((r["resolved_path"], r["sha256"]))
     prints = _Fingerprints(conn)
-    by_content = _find_by_content(conn, {c for r in pending if (c := grouping.content_name(r["filename"]))}, prints, stopped)
+    by_content = _find_by_content(conn, {c for r in pending if (c := grouping.content_name(r["filename"]))}, prints, stopped, only is not None)
 
     def look(cands: list[str], generic: bool, made: float) -> tuple[str, str | None, str | None]:
         cloud, found = False, {}

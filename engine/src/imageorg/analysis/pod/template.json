@@ -7,7 +7,7 @@
     "https://docs.runpod.io/api-reference-v2/pods/create-a-pod and https://docs.runpod.io/pods/pod-lifecycle"
   ],
   "request": {
-    "image": "vllm/vllm-openai:v0.35.0",
+    "image": "vllm/vllm-openai:v0.35.0-x86_64-zstd",
     "cloud": "SECURE",
     "gpu": {"count": 1, "minCudaVersion": "13.0"},
     "disk": 60,

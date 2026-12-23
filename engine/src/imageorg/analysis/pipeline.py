@@ -1,6 +1,7 @@
 """Analyze one image: look with Apple Vision, inspect with the local vision model, compare faces, grade."""
 from __future__ import annotations
 
+import functools
 import json
 import sqlite3
 import threading
@@ -39,14 +40,17 @@ class Prepared:
     faces: list | None
     face_seen: bool
     frames: list[tuple[str, Box]]
+    hand_checks: dict[Box, Future]  # those that are done ahead
 
 
 # Finding faces and comparing them happens in two threads when images are prepared ahead.
 _one_at_a_time = threading.Lock()
 
 
-def _prepare(image, quick: bool, away: remote.Sending | None) -> Prepared:
-    """Everything that needs no written answer. Ends by sending what may be sent."""
+def _prepare(image, quick: bool, away: remote.Sending | None, here: Callable[[View], dict] | None = None,
+             check_hand: Callable[[View], Future] | None = None) -> Prepared:
+    """Everything that needs no written answer. Ends by sending what may be sent. `here` and `check_hand` are for images that
+    are prepared ahead: the models on this Mac then don't have to wait for their turn either."""
     im = load_rgb(image["path"])
     with _one_at_a_time:
         seen = vision.detect(im)
@@ -58,21 +62,29 @@ def _prepare(image, quick: bool, away: remote.Sending | None) -> Prepared:
             seen.faces.append(vision.Face(face.box, round(face.confidence, 4)))
     seen.faces.sort(key=lambda f: f.box[2] * f.box[3], reverse=True)
     frames = [] if quick else choose_crops(seen, im)
+    hand_checks = {}
     if away:
+        def second_look(answer: dict) -> View | None:
+            return _whole_view(im, image["is_composite"], "mirrored") if not quick and _doubtful(answer, seen) else None
+
         views = [view for kind, frame in frames for view in close_up_views(kind, im, frame)]
-        away.start(([_whole_view(im, image["is_composite"])] if away.whole else []) + views, [f.box for f in seen.faces])
-    return Prepared(im, seen, faces, face_seen, frames)
+        away.start(([_whole_view(im, image["is_composite"])] if away.whole else []) + views, [f.box for f in seen.faces], here, second_look)
+        if check_hand:
+            hand_checks = {view.frame: check_hand(view) for view in views if view.name == "closer"}
+    return Prepared(im, seen, faces, face_seen, frames, hand_checks)
 
 
 class Ahead:
     """Prepares the next images and gets their pictures on the way while the current one is finished. Worth it only when
     whole images may be sent: otherwise the model on this Mac is what everything waits for."""
 
-    IMAGES = 3  # with their close-ups, enough to keep the pod busy, and not much to lose when the person stops
+    IMAGES = 6  # about half a minute of work for the pod. What still waits in line when the person stops is never sent
 
-    def __init__(self, away: remote.CloseUps):
-        self._away, self._worker = away, ThreadPoolExecutor(1)
+    def __init__(self, away: remote.CloseUps, settings: dict):
+        self._away, self._settings = away, settings
+        self._worker, self._hand_checker = ThreadPoolExecutor(1), ThreadPoolExecutor(1)
         self._ready: dict[int, tuple[remote.Sending, Future]] = {}
+        away.line.help_out()
 
     def plan(self, images: list) -> None:
         """The image that is next, and up to `IMAGES` after it."""
@@ -81,16 +93,24 @@ class Ahead:
                 return
             if image["id"] not in self._ready:
                 sending = self._away.begin(image["id"])
-                self._ready[image["id"]] = sending, self._worker.submit(_prepare, image, False, sending)
+                here = functools.partial(_ask_here, self._settings["vision_model"], image["positive_prompt"])
+                self._ready[image["id"]] = sending, self._worker.submit(_prepare, image, False, sending, here, self._check_hand)
+
+    def _check_hand(self, view: View) -> Future:
+        def check() -> dict | None:
+            with self._away.line.hand_check():
+                return judge.look(self._settings["hand_model"], view)
+
+        return self._hand_checker.submit(check)
 
     def take(self, image_id: int) -> tuple[remote.Sending, Future] | None:
         return self._ready.pop(image_id, None)
 
     def close(self) -> dict[int, list[dict]]:
         """Stops sending. Returns what had been sent of each image that nobody took any more."""
-        for _, future in self._ready.values():
-            future.cancel()
-        self._worker.shutdown(wait=True)
+        self._away.line.stop_helping()
+        self._worker.shutdown(wait=True, cancel_futures=True)
+        self._hand_checker.shutdown(wait=True, cancel_futures=True)
         return {image_id: sending.sent() for image_id, (sending, _) in self._ready.items()}
 
 
@@ -177,13 +197,13 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         view = _whole_view(im, image["is_composite"], name)
 
         def here() -> dict:
-            return ollama.ask(model, prompts.SYSTEM, prompts.full(prompt, image["is_composite"]), jpeg(view.part), prompts.FULL_SCHEMA, heard)
+            return _ask_here(model, prompt, view, heard)
 
         return away.ask(view, whole, heard, tell, here) if away and away.whole else here()
 
     answer = look("whole", _listener(tell, prompts.FULL_CATEGORIES, "vlm:full"))
     again = None
-    if not quick and any(findings.needs_second_look(i) for i in findings.combine(answer, [], prompts.CATEGORIES, [f.box for f in seen.faces])[0]):
+    if not quick and _doubtful(answer, seen):
         say(kind="note", text="Looking again to make sure.")
         try:
             again = look("mirrored", None)
@@ -200,7 +220,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         record = {"kind": kind, "box": [round(v, 5) for v in frame]}
         raw["crops"].append(record)
         try:
-            _inspect_crop(model, prompt, im, kind, frame, record, tell, away, settings["hand_model"])
+            _inspect_crop(model, prompt, im, kind, frame, record, tell, away, settings["hand_model"], ready.hand_checks.get(frame))
         except ollama.BadReply as e:
             record["error"] = str(e)  # the full-image pass still stands
             say(kind="note", text="No usable answer, so this close-up doesn’t count.")
@@ -231,6 +251,16 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
     return issues
 
 
+def _doubtful(answer: dict, seen: vision.Detections) -> bool:
+    return any(findings.needs_second_look(i) for i in findings.combine(answer, [], prompts.CATEGORIES, [f.box for f in seen.faces])[0])
+
+
+def _ask_here(model: str, prompt: str | None, view: View, heard=None) -> dict:
+    """The model on this Mac, which may also know the image's own prompt."""
+    text, schema = prompts.question(view.kind, view.factor, view.sheet, prompt)
+    return ollama.ask(model, prompts.SYSTEM, text, jpeg(view.part), schema, heard)
+
+
 def _whole_view(im: Image.Image, sheet: int | None, name: str = "whole") -> View:
     """The whole image as the model is shown it. "mirrored" is for a second look."""
     small = fit(im, _FULL_SIDE)
@@ -252,23 +282,20 @@ def close_up_views(kind: str, im: Image.Image, frame: Box) -> list[View]:
 
 
 def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, frame: Box, record: dict,
-                  tell: Tell | None, away: remote.Sending | None = None, hand_model: str = judge.OFF) -> list[dict]:
-    ask, schema, categories = {
-        "face": (prompts.face, prompts.FACE_SCHEMA, prompts.FACE_CATEGORIES),
-        "hand": (prompts.hand, prompts.HAND_SCHEMA, prompts.HAND_CATEGORIES),
-        "mouth": (prompts.mouth, prompts.MOUTH_SCHEMA, prompts.MOUTH_CATEGORIES),
-    }[kind]
+                  tell: Tell | None, away: remote.Sending | None = None, hand_model: str = judge.OFF,
+                  hand_check: Future | None = None) -> list[dict]:
+    categories = {"face": prompts.FACE_CATEGORIES, "hand": prompts.HAND_CATEGORIES, "mouth": prompts.MOUTH_CATEGORIES}[kind]
 
     def look(view: View, heard) -> dict:
         def here() -> dict:
-            return ollama.ask(model, prompts.SYSTEM, ask(prompt, view.factor), jpeg(view.part), schema, heard)
+            return _ask_here(model, prompt, view, heard)
 
         return away.ask(view, record, heard, tell, here) if away else here()
 
     wide, *closer = close_up_views(kind, im, frame)
     record["answer"] = look(wide, _listener(tell, categories, f"vlm:{kind}", frame))
     record["enlarged"] = round(wide.factor, 2)
-    if closer and (opinion := judge.look(hand_model, closer[0])):
+    if closer and (opinion := hand_check.result() if hand_check else judge.look(hand_model, closer[0])):
         record["judge"] = opinion
         doubt = judge.doubt(opinion)
         if tell:

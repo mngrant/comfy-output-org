@@ -59,26 +59,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model = Self.model, !ComfyOutputOrgApp.isTesting else { return .terminateNow }
-        if let warning = model.quitWarning, !confirmQuit(warning.title, warning.text) {
-            // Closing the last window also asks to quit, so the window may already be gone.
-            Self.reopen()
-            return .terminateCancel
+        var deletesPod = false
+        if let warning = model.quitWarning {
+            let answer = ask(warning)
+            guard answer != .alertFirstButtonReturn else {
+                // Closing the last window also asks to quit, so the window may already be gone.
+                Self.reopen()
+                return .terminateCancel
+            }
+            deletesPod = answer == .alertThirdButtonReturn
         }
         Task {
-            await model.prepareToQuit()
+            await model.prepareToQuit(deletingPod: deletesPod)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
     }
 
-    private func confirmQuit(_ title: String, _ text: String) -> Bool {
+    private func ask(_ warning: AppModel.QuitWarning) -> NSApplication.ModalResponse {
         let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = text
+        alert.messageText = warning.title
+        alert.informativeText = warning.text
         alert.addButton(withTitle: "Keep Working")
-        alert.addButton(withTitle: "Quit").hasDestructiveAction = true
+        alert.addButton(withTitle: warning.leavesPodOn ? "Quit and Leave GPU On" : "Quit").hasDestructiveAction = !warning.leavesPodOn
+        if warning.leavesPodOn { alert.addButton(withTitle: "Quit and Delete GPU").hasDestructiveAction = true }
         NSApp.activate()
-        return alert.runModal() == .alertSecondButtonReturn
+        return alert.runModal()
     }
 }
 

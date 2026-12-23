@@ -29,6 +29,7 @@ from .remote import PREFIX, RemoteProblem, call_api, call_pod, note_path, pod_na
 POLL = 5.0
 STEPS = ("software", "model", "loading")  # of starting. Nothing answers during the first, and Runpod calls the pod running after it
 START_LIMIT = 20 * 60  # a pod that is not ready by then won't be
+UNPACK_LIMIT = 10 * 60  # Runpod doesn't say whether it can unpack the smaller server software. The standard one took 2 to 5 minutes
 SILENCE = 180  # the pod ends itself when this Mac says nothing for so long
 _TRIES = 6
 _PAUSE = 0.5  # doubles with every try
@@ -273,7 +274,8 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
             delete(key, old)
         options = choices(key, settings)
         note = {"name": pod_name(pod_key), "id": None, "state": "starting", "model": settings["remote_model"], "created": time.time(),
-                "limit": limit, "longest": longest, "unused": unused, "keep": bool(keep), "program": _version()}
+                "limit": limit, "longest": longest, "unused": unused, "keep": bool(keep), "program": _version(),
+                "compact": "zstd" in (settings.get("remote_image") or template()["request"]["image"])}
         started, price, why, failure, maybe = time.monotonic(), 0.0, "stopped", None, False
         try:
             pod = None
@@ -367,6 +369,7 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, watch: _Watc
     """Watches the pod until something ends it, and says what. `_KEPT` when it should go on without us."""
     price, limit = note["price"], note["limit"]
     ready, silent, step, left = note["state"] == "ready", 0, STEPS[0], None
+    heard = ready  # whether the pod has said anything, which it can once the server software is there
     while not watch:
         seconds = time.monotonic() - started
         cost = seconds / 3600 * price
@@ -378,7 +381,7 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, watch: _Watc
             return "The rented GPU did not start in time."
         try:
             health = call_pod(note["id"], pod_key, "/health", timeout=10)
-            silent = 0
+            silent, heard = 0, True
             if health.get("step") in STEPS:
                 step = health["step"]
             if not ready and health.get("ready") is True:
@@ -397,6 +400,8 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, watch: _Watc
                 pod = _look(key, note["id"])
                 if pod is None or pod.get("status") in ("EXITED", "ERROR"):
                     return "The rented GPU ended by itself."
+            if not heard and note.get("compact") and seconds > UNPACK_LIMIT:
+                return "Runpod could not start the smaller server software. Choose the standard one in Settings > Rented GPU > Advanced."
             if ready and silent * POLL > 60:
                 return "The rented GPU stopped answering."
         _tell(state="ready" if ready else "starting", pod=note["id"], model=note["model"], gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), seconds=round(seconds),

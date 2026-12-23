@@ -321,31 +321,78 @@ struct AppModelTests {
         #expect((1...6).allSatisfy { model.item($0)?.isGraded == true })
     }
 
-    @Test(.timeLimit(.minutes(1))) func iCloudQueueTakesEditsBetweenBatches() async throws {
+    @Test(.timeLimit(.minutes(1))) func iCloudQueueTakesEditsWhileItRuns() async throws {
         let library = try TestLibrary()
         defer { library.remove() }
         let model = try await ready(library) { db in
-            for id in 1...16 { try db.addImage(Int64(id), path: "/cloud/\(id).png", status: "cloud_only") }
-            try db.addImage(17, path: "/cloud/17.png")
+            for id in 1...30 { try db.addImage(Int64(id), path: "/cloud/\(id).png", status: "cloud_only") }
+            try db.addImage(31, path: "/cloud/31.png")
         }
         let cloud = FakeCloud(library)
-        cloud.local = ["/cloud/17.png"]
+        cloud.local = ["/cloud/31.png"]
         cloud.attach(to: model)
         try library.writeEngine(FakeCloud.engine)
         let start = model.cloudDownload.start
+        var starts: [String] = []
         model.cloudDownload.start = { path in
+            starts.append(path)
             try start(path)
             guard path == "/cloud/1.png" else { return }
-            model.addToQueue([16, 17])       // one from iCloud and one already here
-            model.removeFromQueue([2, 12])   // one from this batch and one from the next
-            model.analyzeNext(14)
-            #expect(Array(model.queue.prefix(10)) == [1, 3, 4, 5, 6, 7, 8, 9, 10, 14])  // downloaded ones stay first
-            #expect(model.job?.total == 15)
+            model.addToQueue([30, 31])       // one from iCloud and one already here
+            model.removeFromQueue([2, 20])   // one that is about to be downloaded and one much later
+            model.analyzeNext(29)
+            #expect(Array(model.queue.prefix(3)) == [29, 1, 3] && model.job?.total == 29)
         }
-        await model.analyzeFromCloud(Array(1...15))
-        #expect(cloud.local == ["/cloud/17.png"] && model.borrowed.isEmpty)
-        #expect((1...17).filter { model.item(Int64($0))?.isGraded == false } == [2, 12])
-        #expect(model.notice?.text == "Analyzed 15 images from iCloud." && model.queue.isEmpty && !model.queueIsOpen)
+        await model.analyzeFromCloud(Array(1...29))
+        #expect(cloud.local == ["/cloud/31.png"] && model.borrowed.isEmpty)
+        #expect((1...31).filter { model.item(Int64($0))?.isGraded == false } == [2, 20])
+        #expect(starts.firstIndex(of: "/cloud/29.png")! < 12 && !starts.contains("/cloud/20.png") && !starts.contains("/cloud/31.png"))
+        #expect(model.notice?.text == "Analyzed 29 images from iCloud." && model.queue.isEmpty && !model.queueIsOpen)
+        #expect(library.text("calls.txt").components(separatedBy: " analyze ").count == 2)  // one engine for all of them
+    }
+
+    @Test(.timeLimit(.minutes(1))) func anImageTakenOutAndPutBackIsDownloadedAgain() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) { db in for id in 1...3 { try db.addImage(Int64(id), path: "/cloud/\(id).png", status: "cloud_only") } }
+        let cloud = FakeCloud(library)
+        cloud.attach(to: model)
+        try library.writeEngine("while [ -e \"$(dirname \"$DB\")/hold\" ]; do sleep 0.02; done\n" + FakeCloud.engine)
+        let hold = library.folder.appending(path: "hold")
+        try Data().write(to: hold)
+        let run = Task { await model.analyzeFromCloud([1, 2, 3]) }
+        while cloud.local.count < 3 { try await Task.sleep(for: .milliseconds(5)) }
+        model.removeFromQueue([2])
+        while cloud.local.contains("/cloud/2.png") { try await Task.sleep(for: .milliseconds(5)) }
+        model.addToQueue([2])
+        while !cloud.local.contains("/cloud/2.png") { try await Task.sleep(for: .milliseconds(5)) }
+        try FileManager.default.removeItem(at: hold)
+        await run.value
+        #expect((1...3).allSatisfy { model.item($0)?.isGraded == true } && cloud.local.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["one fails", "offline", "cannot start"]) func aFailedDownloadDoesNotHoldUpTheRest(_ what: String) async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) { db in for id in 1...12 { try db.addImage(Int64(id), path: "/cloud/\(id).png", status: "cloud_only") } }
+        let cloud = FakeCloud(library)
+        cloud.attach(to: model)
+        model.cloudDownload.patience = .milliseconds(300)
+        try library.writeEngine(FakeCloud.engine)
+        let start = model.cloudDownload.start
+        model.cloudDownload.start = { path in
+            if what == "offline", path != "/cloud/1.png" { return }
+            if path == "/cloud/4.png" { if what == "cannot start" { throw CocoaError(.fileReadNoPermission) } else { return } }
+            try start(path)
+        }
+        if what == "one fails" { model.cloudDownload.problem = { $0 == "/cloud/4.png" ? "Not found on the server" : nil } }
+        await model.analyzeFromCloud(Array(1...12))
+        let graded = (1...12).filter { model.item(Int64($0))?.isGraded == true }
+        #expect(graded == (what == "offline" ? [1] : [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12]))
+        #expect((model.alert?.text.hasPrefix("iCloud stopped responding") == true) == (what == "offline"))
+        if what != "offline" { #expect(model.notice?.details.count == 1 && model.notice?.details.first?.hasPrefix("4.png: ") == true) }
+        while !model.borrowed.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(cloud.local.isEmpty && model.job == nil)
     }
 
     /// A pretend iCloud: files named in local.txt are on this Mac, and the engine's `index` notices, as the real one does.
@@ -369,6 +416,7 @@ struct AppModelTests {
             }
         }
 
+        /// `analyze` takes the first image in the list that is here, and waits while the others are on their way.
         static let engine = #"""
         D="$(dirname "$DB")"
         if [ "$CMD" = index ]; then
@@ -376,11 +424,20 @@ struct AppModelTests {
           while read -r P; do sqlite3 "$DB" "UPDATE images SET status='present' WHERE path='$P'"; done < "$D/local.txt"
           echo '{"event":"result","added":0}'
         else
-          N=0
-          while read -r I; do N=$((N+1))
-            sqlite3 "$DB" "INSERT INTO analyses (image_id, engine_version, grade, letter, verdict, likeness_verdict, summary, analyzed_at) VALUES ($I,'t',90,'A','pass','not_graded','',0)"
+          N=0; SEEN=" "
+          trap 'echo "{\"event\":\"cancelled\",\"done\":$N}"; exit 130' TERM
+          while :; do
+            I=""; LEFT=""
+            for X in $(cat "$IDS"); do case "$SEEN" in *" $X "*) ;; *)
+              LEFT=1; P=$(sqlite3 -cmd ".timeout 5000" "$DB" "SELECT path FROM images WHERE id=$X")
+              grep -qxF "$P" "$D/local.txt" && { I=$X; break; };; esac; done
+            [ -z "$LEFT" ] && break
+            [ -z "$I" ] && { sleep 0.01; continue; }
+            SEEN="$SEEN$I "; N=$((N+1))
+            echo "{\"event\":\"live\",\"kind\":\"open\",\"image_id\":$I,\"path\":\"$P\",\"model\":\"m\"}"
+            sqlite3 -cmd ".timeout 5000" "$DB" "UPDATE images SET status='present' WHERE id=$I; INSERT INTO analyses (image_id, engine_version, grade, letter, verdict, likeness_verdict, summary, analyzed_at) VALUES ($I,'t',90,'A','pass','not_graded','',0)"
             echo "{\"event\":\"progress\",\"done\":$N,\"total\":10,\"image_id\":$I}"
-          done < "$D/ids-analyze.txt"
+          done
           echo "{\"event\":\"result\",\"analyzed\":$N,\"failed\":0,\"skipped\":0}"
         fi
         """#
@@ -422,7 +479,7 @@ struct AppModelTests {
         #expect(cloud.local == ["/cloud/26.png"])
 
         await model.analyzeFromCloud(Array(1...26))
-        #expect(cloud.most <= AppModel.cloudBatch + 1)
+        #expect(cloud.most > 2 && cloud.most <= AppModel.cloudAhead + 6)  // the one being graded, those just graded, and one that stays
         #expect(cloud.local == ["/cloud/26.png"])
         #expect(cloud.removed.count == 24 && !cloud.removed.contains("/cloud/25.png"))  // graded ones aren't fetched again
         #expect((1...24).allSatisfy { model.item($0)?.isGraded == true && model.item($0)?.status == .cloudOnly })
@@ -439,7 +496,7 @@ struct AppModelTests {
         cloud.attach(to: model)
         try library.writeEngine(#"if [ "$CMD" = analyze ]; then echo '{"event":"error","message":"Ollama isn’t running."}'; exit 1; fi"# + "\n" + FakeCloud.engine)
         await model.analyzeFromCloud(Array(1...15))
-        #expect(cloud.local.isEmpty && cloud.removed.count == 10)  // the second batch was never downloaded
+        #expect(cloud.local.isEmpty && cloud.removed.count <= AppModel.cloudAhead)
         #expect(model.alert?.text == "Ollama isn’t running." && model.alert?.offersHealthCheck == true)
         #expect(model.job == nil)
     }
@@ -475,8 +532,7 @@ struct AppModelTests {
         await model.analyzeFromCloud(Array(1...15))
         while !model.borrowed.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
         #expect(cloud.local.isEmpty && model.job == nil)
-        #expect(!library.text("calls.txt").contains(" analyze "))
-        #expect(model.notice?.text == "Analyzed 0 images from iCloud. Stopped.")
+        #expect(model.notice?.text.hasSuffix("from iCloud. Stopped.") == true && (1...15).contains { model.item($0)?.isGraded == false })
     }
 
     @Test func nextToAnalyzeSkipsGradedAndCloudImages() async throws {

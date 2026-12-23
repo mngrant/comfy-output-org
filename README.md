@@ -88,7 +88,7 @@ Previews are in the library's folder. They move with the library and are locked 
 
 ## Images in iCloud
 - **Previews:** iCloud keeps a thumbnail of files over 1 MB, and the app shows that without downloading the original. For smaller files, macOS may download the file itself. The app saves these previews, so they also show when you're offline. If larger files start arriving because of previews, the app pauses previews and says so.
-- **Analyzing:** open **In iCloud Only** and press Analyze. The app downloads 10 images at a time, grades them, and removes those local copies. Originals stay in iCloud. Only copies the app downloaded for this are removed, and never one that was edited in the meantime. If the app quits partway, it finishes tidying up at the next launch.
+- **Analyzing:** open **In iCloud Only** and press Analyze. The app keeps the next 16 images downloaded while it grades, and removes each local copy once its image is graded. Originals stay in iCloud. Only copies the app downloaded for this are removed, and never one that was edited in the meantime. If the app quits partway, it finishes tidying up at the next launch.
 - **Keeping originals on this Mac:** choose Download from iCloud and Keep. The app checks free space first and keeps 5 GB spare.
 - **Moving out of iCloud:** use Organize and choose a folder outside iCloud. Each image is downloaded and then moved, and its workflow is read on the way. It leaves iCloud and your other devices. Moves within iCloud Drive download nothing.
 - **Reading only the workflow:** Apple documents no way to do this for iCloud Drive. `engine/.venv/bin/imageorg probe-cloud` tests it on one image from your library, and may download that image.

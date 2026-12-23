@@ -44,7 +44,7 @@ struct RentedGPUTests {
     esac
     """#
 
-    private func prepared(_ settings: [String: String] = ["remote_enabled": "1", "remote_min_images": "2"], key: String? = Self.key) async throws -> (TestLibrary, AppModel) {
+    private func prepared(_ settings: [String: String] = ["remote_enabled": "1", "remote_min_images": "2", "remote_keep_minutes": "0"], key: String? = Self.key) async throws -> (TestLibrary, AppModel) {
         let library = try TestLibrary()
         try library.create { db in
             for id in 1...4 { try db.addImage(Int64(id)) }
@@ -309,7 +309,7 @@ struct RentedGPUTests {
         try touch(library, "hold")
         try await rent(model, for: [1, 2])
         try await until("ready") { model.rented.status?.state == .ready && model.job != nil && library.text("input-analyze.txt") != "" }
-        #expect(model.quitWarning?.text.contains("stays on for up to 10 minutes") == true)
+        #expect(model.quitWarning?.leavesPodOn == true && model.quitWarning?.text.contains("waits up to 10 minutes") == true)
         if way == "stop" { model.stopJob() } else { await model.prepareToQuit() }
         try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
         try await until("the job") { model.job == nil }
@@ -331,6 +331,58 @@ struct RentedGPUTests {
             try await until("deleted") { one.rented.status == nil }
         }
         #expect(!has(library, "rented-pod.json") && !podKeys.hasKey)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false]) func stoppingAsksWhatHappensToThePod(_ keeps: Bool) async throws {
+        // Whatever the setting says, the answer counts.
+        let (library, model) = try await prepared(["remote_enabled": "1", "remote_min_images": "2", "remote_keep_minutes": keeps ? "0" : "10"])
+        defer { library.remove() }
+        try touch(library, "hold")
+        try await rent(model, for: [1, 2])
+        try await until("ready") { model.rented.status?.state == .ready && model.job != nil && library.text("input-analyze.txt") != "" }
+        model.requestStop()
+        #expect(model.isAskingAboutPod && model.job?.isStopping == false)
+        #expect(RentedGPUQuestion.stopText(model).contains(keeps ? "unused for 5 minutes" : "unused for 10 minutes"))
+        model.stopJob(keepingPod: keeps)
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until("the job") { model.job == nil }
+        if keeps {
+            try await until("waiting") { model.rented.isWaiting }
+            #expect(!has(library, "ended.txt"))
+            model.analyze([3])  // even a small run may use it
+            try await until("asking") { model.rented.question != nil }
+            #expect(model.rented.question?.isRunning == true)
+            model.rented.question = nil
+            model.rented.stop()
+        }
+        try await until("deleted") { model.rented.status == nil }
+        #expect(library.text("ended.txt") == "term\n")
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false]) func quittingWarnsAboutAWaitingPod(_ deletes: Bool) async throws {
+        let (library, model) = try await kept(MemoryKeyStore())
+        defer { library.remove() }
+        #expect(model.quitWarning == nil)
+        try await rent(model, for: [1, 2])
+        try await until("waiting") { model.job == nil && model.rented.isWaiting }
+        #expect(model.quitWarning?.title == "Leave the rented GPU on?" && model.quitWarning?.leavesPodOn == true)
+        await model.prepareToQuit(deletingPod: deletes)
+        #expect((model.rented.status == nil) == deletes && has(library, "rented-pod.json") != deletes)
+        #expect((model.quitWarning == nil) == deletes)
+        model.rented.stop()
+        try await until("deleted") { model.rented.status == nil }
+    }
+
+    @Test func withoutAPodStopDoesNotAsk() async throws {
+        let (library, model) = try await prepared([:])
+        defer { library.remove() }
+        try touch(library, "hold")
+        model.analyze([1, 2])
+        try await until { model.job != nil }
+        model.requestStop()
+        #expect(!model.isAskingAboutPod && model.job?.isStopping == true)
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until { model.job == nil }
     }
 
     @Test func aKeptPodThatEndedMeanwhileIsReported() async throws {
@@ -360,7 +412,7 @@ struct RentedGPUTests {
     // MARK: Whole images
 
     @Test func wholeImagesAreAnnouncedPlainly() async throws {
-        let (library, model) = try await prepared(["remote_enabled": "1", "remote_min_images": "2", "remote_whole": "1"])
+        let (library, model) = try await prepared(["remote_enabled": "1", "remote_min_images": "2", "remote_whole": "1", "remote_keep_minutes": "0"])
         defer { library.remove() }
         #expect(model.rented.sendsWholeImages && model.rented.sendsFaces)
         model.analyze([1, 2])

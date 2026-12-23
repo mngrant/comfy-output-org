@@ -109,7 +109,7 @@ struct LibraryView: View {
             Button("Analyze") { model.startCloudAnalysis(ids) }
             Button("Cancel", role: .cancel) {}
         } message: { ids in
-            Text("Images are downloaded \(AppModel.cloudBatch) at a time, graded, then removed from this Mac. The originals stay in iCloud. This downloads \(model.downloadSize(ids).formatted(.byteCount(style: .file))) in total and takes \(AppModel.analysisTime(ids.count)) plus download time. You can stop and continue later.")
+            Text("While images are graded, the next \(AppModel.cloudAhead) are downloaded. Each copy is removed from this Mac once its image is graded. The originals stay in iCloud. This downloads \(model.downloadSize(ids).formatted(.byteCount(style: .file))) in total and takes \(AppModel.analysisTime(ids.count)) plus download time. You can stop and continue later.")
         }
         .confirmationDialog("Download \(AppModel.count(model.downloadRequest?.count ?? 0, "image")) from iCloud?",
                             isPresented: Binding(get: { model.downloadRequest != nil }, set: { if !$0 { model.downloadRequest = nil } }),
@@ -269,7 +269,7 @@ struct StatusBar: View {
                     Button("Watch Live", systemImage: "eye") { model.openLive() }
                         .help("See what the vision model is looking at and what it finds")
                 }
-                Button("Stop") { model.stopJob() }
+                Button("Stop") { model.requestStop() }
                     .disabled(job.isStopping)
             }
         } else if let notice = model.notice {

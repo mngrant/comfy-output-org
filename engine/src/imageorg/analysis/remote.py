@@ -7,6 +7,8 @@ stays limited to this Mac.
 from __future__ import annotations
 
 import base64
+import collections
+import contextlib
 import hashlib
 import http.client
 import io
@@ -134,9 +136,7 @@ def read_note() -> dict | None:
 
 def question(kind: str, factor: float, sheet: int | None = 0) -> tuple[str, dict]:
     """The fixed question and answer shape. The image's own prompt is always left out."""
-    if kind == "full":
-        return prompts.full(None, sheet), prompts.FULL_SCHEMA
-    return getattr(prompts, kind)(None, factor), getattr(prompts, f"{kind.upper()}_SCHEMA")
+    return prompts.question(kind, factor, sheet, None)
 
 
 def clean_jpeg(part: Image.Image) -> bytes:
@@ -180,52 +180,147 @@ def fits(value, schema: dict) -> bool:
 
 
 class _Question:
-    """One close-up on its way. Runs in a thread that can never keep the engine from ending."""
+    """One picture to be checked: by the rented GPU, or by the model on this Mac when that has time and the line is long."""
 
-    def __init__(self, pod: dict, key: str, view: View, gate: threading.Semaphore):
-        self.model = pod.get("model")
-        self.sent, self.text, self.answer, self.problem, self.seconds = False, "", None, "", 0.0
-        self._done, self._end, self._lock = threading.Event(), time.monotonic() + PATIENCE, threading.Lock()
-        body = request_body(view.kind, clean_jpeg(view.part), view.factor, view.sheet)
-        self._args = pod["id"], key, body, question(view.kind, view.factor, view.sheet)[1], gate
-        threading.Thread(target=self._run, daemon=True).start()
+    def __init__(self, view: View, here: Callable[[View], dict] | None = None, then: Callable[[dict], None] | None = None):
+        self.sent, self.on, self.model, self.text, self.answer, self.problem, self.seconds = False, None, None, "", None, "", 0.0
+        self.can_stay, self.urgent = here is not None, False
+        self._view, self._here, self._then = view, here, then
+        self._body = request_body(view.kind, clean_jpeg(view.part), view.factor, view.sheet)
+        self._done, self._lock, self._cancelled, self._began = threading.Event(), threading.Lock(), False, 0.0
 
-    def _run(self) -> None:
-        pod_id, key, body, schema, gate = self._args
+    def send(self, run: CloseUps) -> None:
+        """Runs in a thread that can never keep the engine from ending."""
         try:
-            with gate:
-                with self._lock:
-                    left = self._end - time.monotonic()
-                    if left < 1:
-                        raise RemoteProblem("The rented GPU was too busy.")
-                    self.sent = True
-                began = time.monotonic()
-                reply = call_pod(pod_id, key, "/v1/chat/completions", body, timeout=left)
-                self.seconds = round(time.monotonic() - began, 1)
+            pod, why = run.pod()  # it may have ended while this was waiting
+            with self._lock:
+                if self._cancelled or not pod:
+                    raise RemoteProblem(why)
+                self.sent, self.on, self.model, self._began = True, "runpod", pod.get("model"), time.monotonic()
+            reply = call_pod(pod["id"], run.key, "/v1/chat/completions", self._body, timeout=PATIENCE)
+            self.seconds = round(time.monotonic() - self._began, 1)
             choice = reply["choices"][0]
             text = choice["message"]["content"]
             answer = json.loads(text)
-            if choice.get("finish_reason") != "stop" or not fits(answer, schema):
+            if choice.get("finish_reason") != "stop" or not fits(answer, question(self._view.kind, self._view.factor, self._view.sheet)[1]):
                 raise ValueError
-            self.text, self.answer = text, answer
+            self._finish(text, answer)
         except RemoteProblem as e:
-            self.problem = str(e)
-        except (LookupError, TypeError, ValueError, RecursionError):
-            self.problem = "The rented GPU gave no usable answer."
-        finally:
-            self._args = None
-            self._done.set()
+            self._finish(problem=str(e))
+        except Exception:  # noqa: BLE001 - whatever came back, somebody is waiting for this to end
+            self._finish(problem="The rented GPU gave no usable answer.")
+
+    def stay(self) -> bool:
+        """Asks the model on this Mac. False when it gave no answer; then the rented GPU can still be asked."""
+        with self._lock:
+            if self._cancelled:
+                return True
+            self.on = "mac"
+        try:
+            answer = self._here(self._view)
+        except Exception:  # noqa: BLE001 - this was only an offer to help
+            self.on, self.can_stay = None, False
+            return False
+        self._finish(json.dumps(answer), answer)
+        return True
+
+    def _finish(self, text: str = "", answer: dict | None = None, problem: str = "") -> None:
+        self.text, self.answer, self.problem = text, answer, problem
+        if answer is not None and self._then:
+            with contextlib.suppress(Exception):  # a second look that isn't sent now is asked for later
+                self._then(answer)  # before anyone hears of this answer, so what follows from it is on its way by then
+        self._body = self._view = self._here = self._then = None
+        self._done.set()
 
     def cancel(self) -> bool:
         """Nothing is sent that hasn't been yet. Says whether it had been."""
         with self._lock:
-            self._end = 0.0
+            self._cancelled = True
             return self.sent
 
     def wait(self) -> None:
-        """Never longer than PATIENCE after the close-up was handed over."""
-        if not self._done.wait(max(0.0, self._end - time.monotonic()) + 1):
+        """Never longer than PATIENCE for a place, and PATIENCE for the answer. The model on this Mac has limits of its own."""
+        if self._done.wait(PATIENCE + 1):
+            return
+        if self.on == "mac":
+            self._done.wait()
+        elif not self.cancel():
+            self.problem = "The rented GPU was too busy."
+        elif not self._done.wait(max(0.0, self._began + PATIENCE + 1 - time.monotonic())):
             self.problem = "The rented GPU took too long."
+
+
+class _Line:
+    """The pictures waiting for the rented GPU, which works on AT_ONCE of them together. The image that is being finished
+    goes first. While the line is long, the model on this Mac takes pictures from its end."""
+
+    def __init__(self, run: CloseUps):
+        self._run, self._waiting, self._change = run, collections.deque(), threading.Condition()
+        self._senders = self._hand_checks = 0
+        self._helping = False
+
+    def add(self, asked: list[_Question], first: bool = False) -> None:
+        with self._change:
+            self._waiting.extendleft(reversed(asked)) if first else self._waiting.extend(asked)
+            for _ in range(min(AT_ONCE - self._senders, len(asked))):
+                self._senders += 1
+                threading.Thread(target=self._send, daemon=True).start()
+            self._change.notify_all()
+
+    def hurry(self, asked: _Question) -> None:
+        with self._change:
+            asked.urgent = True
+            if asked in self._waiting:
+                self._waiting.remove(asked)
+                self._waiting.appendleft(asked)
+
+    def _send(self) -> None:
+        while True:
+            with self._change:
+                if not self._change.wait_for(lambda: self._waiting, timeout=2):
+                    self._senders -= 1
+                    return
+                asked = self._waiting.popleft()
+            asked.send(self._run)
+
+    def help_out(self) -> None:
+        """Lets the model on this Mac take part, until `stop_helping`."""
+        self._helping = True
+        threading.Thread(target=self._help, daemon=True).start()
+
+    def stop_helping(self) -> None:
+        with self._change:
+            self._helping = False
+            self._change.notify_all()
+
+    @contextlib.contextmanager
+    def hand_check(self):
+        """Hand checks use the same GPU as the model on this Mac, and only this Mac can do them, so they go first."""
+        with self._change:
+            self._hand_checks += 1
+        try:
+            yield
+        finally:
+            with self._change:
+                self._hand_checks -= 1
+                self._change.notify_all()
+
+    def _help(self) -> None:
+        while asked := self._last():
+            if not asked.stay():
+                self.add([asked], first=asked.urgent)
+
+    def _last(self) -> _Question | None:
+        with self._change:
+            while self._helping:
+                # A shorter line is finished by the rented GPU before one answer is written here.
+                if len(self._waiting) >= AT_ONCE and not self._hand_checks:
+                    for asked in reversed(self._waiting):
+                        if asked.can_stay:
+                            self._waiting.remove(asked)
+                            return asked
+                self._change.wait()
+        return None
 
 
 class CloseUps:
@@ -239,8 +334,8 @@ class CloseUps:
         self.save, self.key, self._name = save, pod_key, pod_name(pod_key)
         self.whole = settings.get("remote_whole") == "1"
         self.kinds = {"hand", "mouth"} | ({"face"} if self.whole or settings.get("remote_faces") == "1" else set()) | ({"full"} if self.whole else set())
-        self.gate = threading.Semaphore(AT_ONCE)
         self.failures = 0
+        self.line = _Line(self)
 
     def begin(self, image_id: int) -> Sending:
         """A new image, of which nothing has been sent."""
@@ -267,18 +362,24 @@ class Sending:
         self._ahead: dict[tuple, _Question] = {}  # by close-up and view
         self._faces: list[Box] = []
         self._told: set[str] = set()
+        self._lock, self._closed = threading.RLock(), False  # a second look is sent by the thread that got the first answer
+        self._here: Callable[[View], dict] | None = None
+        self._second_look: Callable[[dict], View | None] | None = None
 
-    def start(self, views: list[View], faces: list[Box]) -> None:
-        """Send the image's pictures now, all at once, while this Mac does something else."""
-        self._faces = faces
-        pod, _ = self._run.pod()
-        if pod:
-            self._ahead = self._send(pod, [view for view in views if self._may_go(view)])
+    def start(self, views: list[View], faces: list[Box], here: Callable[[View], dict] | None = None,
+              second_look: Callable[[dict], View | None] | None = None) -> None:
+        """Send the image's pictures now, all at once, while this Mac does something else. With `here`, the model on this Mac
+        may take some of them. `second_look` says what else to send once the whole image was answered."""
+        self._faces, self._here, self._second_look = faces, here, second_look
+        if self._run.pod()[0]:
+            self._send([view for view in views if self._may_go(view)])
 
     def sent(self) -> list[dict]:
         """What left this Mac for this image, in the form of raw_json's crops, for an image that ends in an error.
         Stops what is still waiting to be sent."""
-        gone = [(place, {**check, "sent": asked.cancel() if asked else True}) for place, (asked, check) in self._sent.items()]
+        with self._lock:
+            self._closed = True
+            gone = [(place, {**check, "sent": asked.cancel() if asked else True}) for place, (asked, check) in self._sent.items()]
         return _as_crops([(place, check) for place, check in gone if check["sent"]])
 
     def ask(self, view: View, record: dict, heard, tell, here: Callable[[], dict]) -> dict:
@@ -292,23 +393,29 @@ class Sending:
         if not self._may_go(view):
             told(why="faces")
             return here()
-        asked, (pod, why) = self._ahead.pop(place, None), self._run.pod()
+        asked, (pod, why) = self._take(place), self._run.pod()
         if asked is None and pod:
-            asked = self._send(pod, [view]).get(place)
+            self._send([view], first=True)
+            asked = self._take(place)
             why = "What is sent could not be recorded, so nothing was sent."
         if asked:
-            self._sent[place] = asked, check
+            with self._lock:
+                self._sent[place] = asked, check
+            self._run.line.hurry(asked)
             asked.wait()
             check["sent"], why = asked.sent, asked.problem
             if asked.answer is not None:
-                self._run.failures = 0
-                check.update(on="runpod", model=asked.model)
-                told(seconds=asked.seconds)
+                if asked.on == "runpod":
+                    self._run.failures = 0
+                    check.update(on="runpod", model=asked.model)
+                    told(seconds=asked.seconds)
+                else:
+                    told()
                 if heard:
                     for piece in Pieces().feed(asked.text):
                         heard(piece)
                 return asked.answer
-            self._run.failures += 1
+            self._run.failures += asked.sent
         if tell and why not in self._told:
             self._told.add(why)
             tell(kind="note", text=f"{why} This Mac checks the {'image' if view.kind == 'full' else 'close-up'} instead.")
@@ -318,8 +425,12 @@ class Sending:
     def skip(self, record: dict) -> None:
         """This close-up is given up. Views of it that are already on their way still have to be on record."""
         for name in ("wide", "closer"):
-            if asked := self._ahead.pop((record["kind"], tuple(record["box"]), name), None):
+            if asked := self._take((record["kind"], tuple(record["box"]), name)):
                 record["checks"].append({"view": name, "on": None, "sent": asked.cancel()})
+
+    def _take(self, place: tuple) -> _Question | None:
+        with self._lock:
+            return self._ahead.pop(place, None)
 
     def _may_go(self, view: View) -> bool:
         if view.kind not in self._run.kinds:
@@ -329,22 +440,25 @@ class Sending:
         # The whole close-up counts for both of its views. A large face can fill a picture that shows only a small part of it.
         return not any(max(covered(face, part), covered(part, face)) > _FACE_SHARE for face in self._faces for part in (view.frame, view.spot))
 
-    def _send(self, pod: dict, views: list[View]) -> dict[tuple, _Question]:
-        planned = {_place(v): (None, {"view": v.name, "on": None, "sent": True}) for v in views}
-        if not planned:
-            return {}
-        if self._run.save:
-            everything = {**self._sent, **planned}
-            try:
-                self._run.save(self._image, _as_crops([(place, {**check, "sent": True}) for place, (_, check) in everything.items()]))
-            except Exception:  # noqa: BLE001 - whatever is wrong with the library, the picture stays here
-                return {}
-        questions = {}
-        for view in views:
-            place = _place(view)
-            questions[place] = _Question(pod, self._run.key, view, self._run.gate)
-            self._sent[place] = questions[place], planned[place][1]
-        return questions
+    def _send(self, views: list[View], first: bool = False) -> None:
+        with self._lock:
+            if self._closed or not views:
+                return
+            planned = {_place(v): {"view": v.name, "on": None, "sent": True} for v in views}
+            if self._run.save:
+                everything = {**{place: check for place, (_, check) in self._sent.items()}, **planned}
+                try:
+                    self._run.save(self._image, _as_crops([(place, {**check, "sent": True}) for place, check in everything.items()]))
+                except Exception:  # noqa: BLE001 - whatever is wrong with the library, the picture stays here
+                    return
+            asked = {_place(v): _Question(v, self._here, self._look_again if v.kind == "full" and v.name == "whole" else None) for v in views}
+            self._sent.update({place: (asked[place], check) for place, check in planned.items()})
+            self._ahead.update(asked)
+            self._run.line.add(list(asked.values()), first)
+
+    def _look_again(self, answer: dict) -> None:
+        if self._second_look and self._run.pod()[0] and (view := self._second_look(answer)):
+            self._send([view], first=True)
 
 
 def _place(view: View) -> tuple:

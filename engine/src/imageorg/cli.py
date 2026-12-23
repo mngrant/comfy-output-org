@@ -95,25 +95,36 @@ def cmd_analyze(conn, a) -> dict | None:
         settings["vision_model"] = a.model
     started = time.time()
     usable: dict[int, bool] = {}
+    coming: list[int] = []
 
     def waiting() -> list[int]:
         ids = db.read_ids(conn, a.ids_file)
+        coming[:] = []
         for iid in ids:
+            if len(coming) == _LOOK_FOR:
+                break
             if iid not in usable:
                 r = conn.execute("SELECT i.status, a.image_id AS has, a.error FROM images i LEFT JOIN analyses a ON a.image_id=i.id WHERE i.id=?", (iid,)).fetchone()
-                usable[iid] = bool(r and r["status"] == "present" and (a.force or not r["has"] or r["error"]))
-        return [iid for iid in ids if usable[iid]]
+                if a.wait and r and r["status"] == "cloud_only":
+                    coming.append(iid)
+                else:
+                    usable[iid] = bool(r and r["status"] == "present" and (a.force or not r["has"] or r["error"]))
+        return [iid for iid in ids if usable.get(iid)]
 
     todo = waiting()
     if a.limit:
         todo = todo[: a.limit]
     emit("start", command="analyze", total=len(todo))
-    if todo:
+    if todo or coming:
         analysis.preflight(settings)
-    ahead = analysis.Ahead(away) if away and away.whole else None
+    ahead = analysis.Ahead(away, settings) if away and away.whole else None
+    ended = threading.Event()
+    if a.wait:
+        threading.Thread(target=_watch_cloud, args=(conn.execute("PRAGMA database_list").fetchone()["file"], coming, usable, ended), daemon=True).start()
     try:
-        finished = _analyze_all(conn, a, settings, todo, waiting, away, agreed, ahead)
+        finished = _analyze_all(conn, a, settings, todo, waiting, coming, away, agreed, ahead)
     finally:
+        ended.set()
         # Images that were on their way when the run ended or that were taken out of the queue. What left stays on record.
         for iid, crops in (ahead.close() if ahead else {}).items():
             _record_sent(conn, iid, crops) if crops else _forget_sent(conn, iid)
@@ -123,7 +134,24 @@ def cmd_analyze(conn, a) -> dict | None:
     return {"analyzed": good, "failed": failed, "skipped": sum(not ok for ok in usable.values()), "seconds": round(time.time() - started, 1)}
 
 
-def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, away, agreed: frozenset[int], ahead) -> tuple[int, int] | None:
+_LOOK_FOR = 50  # images that are looked for in iCloud at a time. The app downloads far fewer, in the order of the list
+
+
+def _watch_cloud(where: str, coming: list[int], usable: dict[int, bool], ended: threading.Event) -> None:
+    """Reads images as they arrive from iCloud, while the ones before them are analyzed, and notes which have left again."""
+    here: set[int] = set()
+    with contextlib.closing(db.connect(where)) as own:  # a connection belongs to one thread
+        while not ended.wait(0.1):
+            try:
+                here.update(indexer.arrived(own, list(coming)))
+                for iid in indexer.returned(own, list(here)):
+                    here.discard(iid)
+                    usable.pop(iid, None)  # it may be put back into the list
+            except (sqlite3.OperationalError, OSError):
+                pass  # the library was busy, so it is tried again
+
+
+def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list[int], away, agreed: frozenset[int], ahead) -> tuple[int, int] | None:
     """How many worked and how many failed. None when it was stopped."""
     from . import analysis
 
@@ -132,10 +160,25 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, away, agreed
 
     handled: set[int] = set()
     good = failed = 0
-    while todo:
+    app = os.getppid()
+
+    def look_again() -> list[int]:
+        try:
+            return [i for i in waiting() if i not in handled]
+        except EngineError:
+            coming[:] = []  # nobody writes the list any more
+            return todo  # keep going with the list from before
+
+    while todo or coming:
         if stopped():
             emit("cancelled", done=len(handled))
             return None
+        if not todo:
+            if os.getppid() != app:
+                break  # whoever was downloading is gone
+            time.sleep(0.1)
+            todo = look_again()
+            continue
         iid = todo.pop(0)
         handled.add(iid)
         row = image(iid)
@@ -153,10 +196,7 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, away, agreed
         except OSError as e:
             emit("warning", message=f"Could not write the sidecar file: {e.strerror}", path=row["path"])
         if a.follow:
-            try:
-                todo = [i for i in waiting() if i not in handled]
-            except EngineError:
-                pass  # keep going with the list from before
+            todo = look_again()
         emit("progress", done=len(handled), total=len(handled) + len(todo), path=row["path"], image_id=iid)
     return good, failed
 
@@ -330,6 +370,7 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--follow", action="store_true", help="read the ids file again before each image, so it can be edited while this runs")
     q.add_argument("--model")
     q.add_argument("--limit", type=int)
+    q.add_argument("--wait", action="store_true", help="with --follow: images in the list that are only in iCloud are on their way, so wait until they arrive or are taken out of the list")
     q.add_argument("--remote", metavar="IDS_FILE", help="only for these images, close-ups may go to the rented GPU; the pod's key comes on standard input")
     add("remote", help="rent, delete or check a GPU on Runpod; keys come on standard input").add_argument("action", choices=("run", "resume", "stop", "check"))
     q = add("plan")

@@ -651,7 +651,7 @@ final class AppModel {
                     }
                     if let id, arguments.first == "analyze" {
                         changed.append(id)
-                        if job?.usesCloud != true { Task(priority: .utility) { await makePreview(id) } }  // those are waited for, see below
+                        if job?.usesCloud == true { cloudRun.graded.append(id) } else { Task(priority: .utility) { await makePreview(id) } }
                     }
                     if !changed.isEmpty, lastRefresh.duration(to: .now) > .seconds(2) {
                         let ids = changed
@@ -786,34 +786,62 @@ final class AppModel {
         for try await _ in try await startEngine(arguments) {}
     }
 
-    func stopJob() {
-        guard job != nil else { return }
+    /// Waiting for the person to say what happens to the rented GPU when the analysis stops.
+    var isAskingAboutPod = false
+
+    /// For the Stop button. Asks first when a rented GPU is in use.
+    func requestStop() {
+        guard let job, !job.isStopping else { return }
+        if job.isAnalysis, rented.isUsedByRun { isAskingAboutPod = true } else { stopJob() }
+    }
+
+    func stopJob(keepingPod: Bool? = nil) {
+        guard job != nil else {
+            if keepingPod == false { rented.stop() }  // the run ended by itself while the question was open
+            return
+        }
         job?.isStopping = true
-        rented.runWasStopped()
+        rented.runWasStopped(keepingPod: keepingPod)
         Task { await engine.cancel() }
     }
 
-    /// What to ask before quitting while something runs. Nil when nothing would be interrupted.
-    var quitWarning: (title: String, text: String)? {
+    struct QuitWarning {
+        var title: String
+        var text: String
+        /// Quitting leaves a rented GPU on, so deleting it is offered too.
+        var leavesPodOn = false
+    }
+
+    /// What to ask before quitting while something runs or a rented GPU would stay on. Nil when there is nothing to ask.
+    var quitWarning: QuitWarning? {
+        var warning = jobWarning
+        if rented.wouldOutliveApp {
+            let text = "The rented GPU is still on and costs \(RentedGPU.money(rented.status?.price ?? 0)) an hour. If you leave it on, it waits up to \(Self.count(rented.waitMinutes, "minute")) for the next run, then deletes itself."
+            if warning == nil { warning = QuitWarning(title: "Leave the rented GPU on?", text: text) } else { warning?.text += "\n\n\(text)" }
+            warning?.leavesPodOn = true
+        }
+        return warning
+    }
+
+    private var jobWarning: QuitWarning? {
         guard let job, !job.isStopping else { return nil }
-        if phase == .moving { return ("Quit before this finishes?", "“\(job.title)” is still running. If you quit now, your library stays as it was.") }
+        if phase == .moving { return QuitWarning(title: "Quit before this finishes?", text: "“\(job.title)” is still running. If you quit now, your library stays as it was.") }
         let progress = job.total.map { $0 > 0 ? " \(job.done.formatted()) of \($0.formatted()) are done." : "" } ?? ""
         guard job.isAnalysis else {
-            return ("Quit before this finishes?", "“\(job.title)” is still running.\(progress) Finished work is kept.")
+            return QuitWarning(title: "Quit before this finishes?", text: "“\(job.title)” is still running.\(progress) Finished work is kept.")
         }
         var text = "Images are still being analyzed.\(progress) Finished grades are saved. To grade the rest, choose Analyze again later."
         if !borrowed.isEmpty { text += " Copies downloaded from iCloud for this are removed the next time you open the app." }
-        if rented.isKept { text += " The rented GPU stays on for up to \(Self.count(rented.keepMinutes, "minute")), so you can go on with it." }
-        return ("Quit and stop analyzing?", text)
+        return QuitWarning(title: "Quit and stop analyzing?", text: text)
     }
 
     /// Saves pending reviews and asks a running job to stop cleanly before the app quits.
-    func prepareToQuit() async {
+    func prepareToQuit(deletingPod: Bool = false) async {
         if job != nil {
             job?.isStopping = true
             await engine.cancel()
         }
-        await rented.endBeforeQuitting()
+        await rented.endBeforeQuitting(deleting: deletingPod)
         await finishWrites()
         // Usually instant. The engine finishes on its own if it needs longer.
         let deadline = ContinuousClock.now + .seconds(3)
@@ -1026,8 +1054,8 @@ final class AppModel {
 
     // MARK: Analyzing from iCloud
 
-    /// Images downloaded, graded and removed together. Small, so little disk space is used and stopping loses little.
-    static let cloudBatch = 10
+    /// Images that are kept downloaded ahead of the one being graded. Enough to never wait for iCloud, and little disk space.
+    static let cloudAhead = 16
     /// Waiting for the user to confirm.
     var cloudAnalysisRequest: [Int64]?
 
@@ -1045,80 +1073,59 @@ final class AppModel {
 
     func startCloudAnalysis(_ ids: [Int64]) { rented.offer(for: ids) { [weak self] in await self?.analyzeFromCloud(ids) } }
 
-    /// Downloads a few images, grades them, removes those copies, and goes on to the next few.
+    /// One analysis of the whole list. Meanwhile the next images are downloaded, and the copies of graded ones removed.
     func analyzeFromCloud(_ ids: [Int64]) async {
         let files = cloudToAnalyze(ids).compactMap(item)
         guard !files.isEmpty, job == nil else { return }
         job = Job(title: "Analyzing from iCloud", isAnalysis: true, usesCloud: true, total: files.count)
         live = LiveAnalysis()
-        var touched: Set<Int64> = []
-        var readFolders: [String] {
-            ["index"] + roots.filter { touched.contains($0.id) }.map(\.path) + sourceDirs.flatMap { ["--source-dir", $0] }
-        }
         openQueue(files.map(\.id), again: false)
-        var analyzed = 0, notes: [String] = [], failure: String?, handled = 0, reachedAnImage = false
+        cloudRun = CloudRun()
+        var analyzed = 0, handled = 0, notes: [String] = [], failure: String?, reachedAnImage = false
 
-        while job?.isStopping == false, failure == nil {
-            let batch = queue.prefix(Self.cloudBatch).compactMap(item), away = batch.filter { $0.status == .cloudOnly }
-            guard !batch.isEmpty else { break }
-            let batchIDs = Set(batch.map(\.id))
-            queueBatch = batchIDs
-            takenOut = []
-            touched.formUnion(batch.map(\.rootID))
-            var canGrade = true
-
-            if !away.isEmpty {
-                if let problem = spaceProblem(for: away) { failure = problem; break }
-                let paths = away.map(\.path)
-                job?.step = "downloading \(away.count)"
-                await CloudPreviews.shared.willDownload(paths)
-                for path in paths where !cloudDownload.isLocal(path) { borrowed[path] = cloudDownload.stamp(path) }
-                let download = await cloudDownload.run(paths, isStopped: { job?.isStopping ?? true }, progress: { _ in })
-                notes += download.problems
-                if download.stalled { failure = "iCloud stopped responding. Check your connection, then try again." }
-                canGrade = (download.finished > 0 || away.count < batch.count) && job?.isStopping == false
-                if canGrade {
-                    job?.step = "reading workflows"
-                    if case .failed(let text) = await run("", readFolders, partFrom: handled) { failure = failure ?? text }
-                    await reload()
-                }
+        var tried: Set<Int64> = []  // what the engine left in the list, because it can't be graded
+        while job?.isStopping == false, failure == nil, !Set(queue).isSubset(of: tried) {
+            guard let file = try? writeIDs(queue) else {
+                failure = "A temporary file couldn’t be written. Check that the disk isn’t full."
+                break
             }
-
-            if canGrade {
-                let ready = queue.filter { batchIDs.contains($0) && item($0)?.status == .present }
-                if !ready.isEmpty, job?.isStopping == false {
-                    job?.step = "grading"
-                    switch await analyzePart(ready, from: handled) {
-                    case .finished(let result, let warnings):
-                        analyzed += result["analyzed"]?.int ?? 0
-                        notes += warnings
-                    case .cancelled(let done): analyzed += done ?? 0
-                    case .failed(let text): failure = failure ?? text
-                    }
-                    reachedAnImage = reachedAnImage || jobReachedAnImage
-                }
+            queueFile = file
+            let feeder = Task { await feedFromCloud() }
+            let arguments = ["analyze", "--ids-file", file.path, "--follow", "--wait"] + (quickAnalysis ? ["--quick"] : []) + rented.analyzeArguments
+            switch await run("", arguments, partFrom: handled) {
+            case .finished(let result, let warnings):
+                analyzed += result["analyzed"]?.int ?? 0
+                notes += warnings
+            case .cancelled(let done): analyzed += done ?? 0
+            case .failed(let text): failure = text
             }
-            // Now, while the originals are here.
-            await withTaskGroup { group in for id in batchIDs { group.addTask { await self.makePreview(id) } } }
-            job?.step = "removing local copies"
-            returnBorrowed()
-            handled += batchIDs.subtracting(takenOut).count
-            job?.done = handled
-            queue.removeAll(where: batchIDs.contains)
-            queueBatch = nil
+            queueFile = nil
+            try? FileManager.default.removeItem(at: file)
+            feeder.cancel()
+            await feeder.value
+            handled = job?.done ?? handled
+            reachedAnImage = reachedAnImage || jobReachedAnImage
+            tried = Set(queue)  // anything that was added at the very end gets another turn
         }
         closeQueue()
 
         let wasStopped = job?.isStopping == true
         job?.step = "finishing"
+        await refresh(Array(cloudRun.touched))
+        await savePreviews(cloudRun.touched.filter { item($0).map { borrowed[$0.path] != nil } ?? false })  // now, while the originals are here
         returnBorrowed()
-        _ = await run("", readFolders, partFrom: handled)  // records which files are only in iCloud again
+        let rootIDs = Set(cloudRun.touched.compactMap { item($0)?.rootID }).union(files.map(\.rootID))
+        // Groups the new images, and records which files are only in iCloud again.
+        _ = await run("", ["index"] + roots.filter { rootIDs.contains($0.id) }.map(\.path) + sourceDirs.flatMap { ["--source-dir", $0] }, partFrom: handled)
         job = nil
         await reload()
         scheduleBackgroundWork()
         let kept = borrowed.keys.filter { cloudDownload.isLocal($0) }.count
         if !borrowed.isEmpty { Task { await returnLeftovers(quietly: true) } }
 
+        notes = cloudRun.problems + notes
+        failure = failure ?? cloudRun.failure
+        cloudRun = CloudRun()
         var text = "Analyzed \(Self.count(analyzed, "image")) from iCloud."
         if wasStopped { text += " Stopped." }
         if !notes.isEmpty { text += " \(Self.count(notes.count, "problem"))." }
@@ -1127,20 +1134,108 @@ final class AppModel {
         if let failure { alert = AlertMessage(title: "The analysis couldn’t finish", text: failure, offersHealthCheck: !reachedAnImage) }
     }
 
-    private func analyzePart(_ ids: [Int64], from offset: Int) async -> JobOutcome {
-        guard let file = try? writeIDs(ids) else { return .failed("A temporary file couldn’t be written. Check that the disk isn’t full.") }
-        queueFile = file
-        defer {
-            queueFile = nil
-            try? FileManager.default.removeItem(at: file)
+    /// What the downloads beside an analysis have to remember.
+    private struct CloudRun {
+        /// Asked for and not here yet.
+        var arriving: [Int64: String] = [:]
+        /// Everything that was downloaded for this run.
+        var touched: Set<Int64> = []
+        /// Done with, so their copies can go.
+        var graded: [Int64] = []
+        var problems: [String] = []
+        var failure: String?
+        var lastArrival = ContinuousClock.now
+    }
+
+    @ObservationIgnored private var cloudRun = CloudRun()
+
+    /// Runs beside the analysis until that ends.
+    private func feedFromCloud() async {
+        while !Task.isCancelled {
+            await giveBackGraded()
+            if job?.isStopping == false, cloudRun.failure == nil { await downloadAhead() }
+            try? await Task.sleep(for: cloudDownload.pause)
         }
-        return await run("", ["analyze", "--ids-file", file.path, "--follow"] + (quickAnalysis ? ["--quick"] : []) + rented.analyzeArguments, partFrom: offset)
+    }
+
+    private func downloadAhead() async {
+        var lost: Set<Int64> = []
+        func fail(_ id: Int64, _ path: String, _ text: String) {
+            cloudRun.problems.append("\((path as NSString).lastPathComponent): \(text)")
+            lost.insert(id)
+        }
+        for (id, path) in cloudRun.arriving {
+            if cloudDownload.isLocal(path) {
+                cloudRun.lastArrival = .now
+            } else if let text = cloudDownload.problem(path) {
+                fail(id, path, text)
+            } else {
+                continue
+            }
+            cloudRun.arriving[id] = nil
+        }
+        func forget() {  // or the engine would wait for them
+            if !lost.isEmpty { removeFromQueue(Array(lost)) }
+            lost = []
+        }
+        forget()
+        let wanted = queue.prefix(Self.cloudAhead).compactMap(item).filter {
+            cloudRun.arriving[$0.id] == nil && !cloudDownload.isLocal($0.path)
+        }
+        let next = Array(wanted.prefix(cloudDownload.window - cloudRun.arriving.count))
+        if !next.isEmpty {
+            if let problem = spaceProblem(for: next) { return giveUpDownloading(problem) }
+            if cloudRun.arriving.isEmpty { cloudRun.lastArrival = .now }
+            await CloudPreviews.shared.willDownload(next.map(\.path))
+            for file in next where job?.isStopping == false && queue.contains(file.id) {
+                cloudRun.touched.insert(file.id)
+                borrowed[file.path] = cloudDownload.stamp(file.path)
+                do {
+                    try cloudDownload.start(file.path)
+                    cloudRun.arriving[file.id] = file.path
+                } catch {
+                    fail(file.id, file.path, error.localizedDescription)
+                }
+            }
+        }
+        forget()
+        let count = cloudRun.arriving.count
+        job?.step = count == 0 ? "grading" : live?.imageID == nil ? "downloading \(count)" : "grading, downloading \(count)"
+        if count > 0, cloudRun.lastArrival.duration(to: .now) > cloudDownload.patience {
+            giveUpDownloading("iCloud stopped responding. Check your connection, then try again.")
+        }
+    }
+
+    /// The images that are here are still graded.
+    private func giveUpDownloading(_ why: String) {
+        cloudRun.failure = why
+        cloudRun.arriving = [:]
+        removeFromQueue(queue.filter { id in item(id).map { !cloudDownload.isLocal($0.path) } ?? true })
+    }
+
+    /// Removes the copies of images that were graded or taken out of the queue. Their previews are saved first.
+    private func giveBackGraded() async {
+        let graded = cloudRun.graded
+        cloudRun.graded = []
+        let waiting = Set(queue), done = Set(graded)
+        let ids = cloudRun.touched.filter { id in
+            guard let path = item(id)?.path, borrowed[path] != nil, cloudDownload.isLocal(path) else { return false }
+            return done.contains(id) || !waiting.contains(id) && id != live?.imageID && cloudRun.arriving[id] == nil && takenOut.contains(id)
+        }
+        guard !ids.isEmpty else { return }
+        await refresh(Array(ids))
+        await savePreviews(ids)
+        returnBorrowed(ids.compactMap { item($0)?.path })
+    }
+
+    private func savePreviews(_ ids: Set<Int64>) async {
+        await withTaskGroup { group in for id in ids { group.addTask { await self.makePreview(id) } } }
     }
 
     /// Removes the borrowed copies that have arrived. Edited files are kept, and ones still downloading wait for the next try.
-    private func returnBorrowed() {
+    private func returnBorrowed(_ paths: [String]? = nil) {
         var left = borrowed
-        for (path, stamp) in left {
+        for (path, stamp) in left where paths?.contains(path) ?? true {
             guard let now = cloudDownload.stamp(path), now == stamp else { left[path] = nil; continue }  // gone, moved or edited
             guard cloudDownload.isLocal(path) else { continue }
             if (try? cloudDownload.removeLocalCopy(path)) != nil { left[path] = nil }
@@ -1173,8 +1268,6 @@ final class AppModel {
     private(set) var queueIsOpen = false
     /// The list the engine reads again before each image.
     @ObservationIgnored private var queueFile: URL?
-    /// The images downloaded together. They always come before the rest.
-    @ObservationIgnored private var queueBatch: Set<Int64>?
     @ObservationIgnored private var queueAgain = false
     @ObservationIgnored private var unfinishedQueue: [Int64] = []
     @ObservationIgnored private var takenOut: Set<Int64> = []
@@ -1182,7 +1275,6 @@ final class AppModel {
     private func openQueue(_ ids: [Int64], again: Bool) {
         queue = ids
         queueAgain = again
-        queueBatch = nil
         takenOut = []
         queueIsOpen = true
     }
@@ -1190,7 +1282,6 @@ final class AppModel {
     private func closeQueue() {
         queueIsOpen = false
         queue = []
-        queueBatch = nil
     }
 
     /// Those that can join the running analysis.
@@ -1230,15 +1321,14 @@ final class AppModel {
         guard queueIsOpen, job?.isStopping == false else { return }
         var new = queue
         change(&new)
-        if let queueBatch { new = new.filter(queueBatch.contains) + new.filter { !queueBatch.contains($0) } }
         guard new != queue else { return }
         takenOut.formUnion(Set(queue).subtracting(new))
         takenOut.subtract(new)
         if let total = job?.total { job?.total = total + new.count - queue.count }
         queue = new
-        guard let queueFile else { return }  // still downloading, so the list is written afterwards
+        guard let queueFile else { return }
         do {
-            try Self.write(new.filter { queueBatch?.contains($0) ?? true }, to: queueFile)
+            try Self.write(new, to: queueFile)
         } catch {
             alert = AlertMessage(title: "The queue couldn’t be changed", text: "The list couldn’t be saved, so the analysis continues in the earlier order. Check that the disk isn’t full.")
         }
@@ -1412,7 +1502,7 @@ final class AppModel {
         "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
         "app_keep_previews": "1",
-        "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_keep_minutes": "0", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
+        "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_keep_minutes": "15", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
         "remote_max_minutes": "60", "remote_min_images": "20",
         "remote_model": "Qwen/Qwen3.8-27B-FP8", "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
         "remote_gpus": "NVIDIA L40,NVIDIA L40S,NVIDIA RTX 6000 Ada Generation,NVIDIA RTX A6000,NVIDIA A40",
