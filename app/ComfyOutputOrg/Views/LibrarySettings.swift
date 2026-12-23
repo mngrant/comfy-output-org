@@ -6,6 +6,8 @@ struct LibrarySettings: View {
     @State private var move: MoveRequest?
     @State private var isCleaning = false
     @State private var isLeaving = false
+    @State private var isEncrypting = false
+    @State private var recoveryKey: ShownKey?
     @State private var problem: LibraryProblem?
     @State private var sidecars: Int?
     @State private var previews = PreviewStore.Status()
@@ -15,6 +17,8 @@ struct LibrarySettings: View {
         let isHome: Bool
         var id: Bool { isHome }
     }
+
+    private struct ShownKey: Identifiable { let id: String; let text: String }
 
     /// Counts again when a job ends, because it may have written or removed some.
     private struct CountKey: Equatable { let isReady: Bool; let isBusy: Bool; let place: String }
@@ -31,12 +35,23 @@ struct LibrarySettings: View {
                 }
                 if !isAway {
                     LabeledContent("Encryption") {
-                        Label(model.isLibraryEncrypted ? "Encrypted" : "Not encrypted", systemImage: model.isLibraryEncrypted ? "lock.fill" : "lock.open")
+                        HStack {
+                            Label(model.seal != nil ? "Encrypted" : model.isOnEncryptedDrive ? "Drive only" : "Not encrypted",
+                                  systemImage: model.seal != nil ? "lock.fill" : "lock.open")
+                                .fixedSize()
+                            if let seal = model.seal {
+                                Button("Show Recovery Key…") {
+                                    Task { if await model.confirmOwner() { recoveryKey = ShownKey(id: seal.key.id, text: seal.key.recoveryText) } }
+                                }
+                            } else {
+                                Button("Encrypt Library…") { isEncrypting = true }.disabled(isBlocked)
+                            }
+                        }
                     }
                 }
                 HStack {
                     Spacer()
-                    if model.store.isMoved { Button("Move Back to This Mac…") { move = MoveRequest(isHome: true) } }
+                    if !model.store.isAtHome { Button("Move Back to This Mac…") { move = MoveRequest(isHome: true) } }
                     Button("Move Library…") { move = MoveRequest(isHome: false) }.buttonStyle(.borderedProminent)
                 }
                 .disabled(isBlocked)
@@ -50,7 +65,7 @@ struct LibrarySettings: View {
                         Spacer()
                         Button("Open…") { if let url = LibraryAwayView.chooseLibrary(model) { open(url) } }
                     }
-                    if model.store.isMoved {
+                    if !model.store.isAtHome {
                         HStack {
                             Text("Use the app’s own folder on this Mac instead.")
                             Spacer()
@@ -70,7 +85,7 @@ struct LibrarySettings: View {
                     }
                     if previews.isPaused { Text("No new previews are saved, because the library’s drive is nearly full or can’t be saved to.") }
                 } footer: {
-                    Text("Small copies, up to 1024 pixels, saved as you browse and analyze. Images then show faster, and iCloud images also show when you’re offline. \(model.isLibraryEncrypted ? "They are locked together with the library." : "Anyone who can open your files can see them.") A preview is deleted when its image goes to the Trash. Clear doesn’t touch your images, and new previews are saved while this is on.")
+                    Text("Small copies, up to 1024 pixels, saved as you browse and analyze. Images then show faster, and iCloud images also show when you’re offline. \(model.seal != nil ? "They are encrypted like the rest of the library." : "Anyone who can open your files can see them.") A preview is deleted when its image goes to the Trash. Clear doesn’t touch your images, and new previews are saved while this is on.")
                         .foregroundStyle(.secondary)
                 }
                 .task(id: model.phase) {
@@ -97,7 +112,7 @@ struct LibrarySettings: View {
                     }
                 } footer: {
                     Text(model.isLibraryEncrypted
-                         ? "Off, because the library is encrypted and sidecars are plain text. Prompts, grades and reviews are saved only in the library."
+                         ? "Off, because the library or its drive is encrypted and sidecars are plain text. Prompts, grades and reviews are saved only in the library."
                          : "Prompts, grades and reviews are always saved in the library. Sidecars are extra copies of them as plain text files that travel with your images. Anyone who can open the folder can read them.")
                         .foregroundStyle(.secondary)
                 }
@@ -112,6 +127,8 @@ struct LibrarySettings: View {
         }
         .sheet(item: $move) { LibraryMoveSheet(isHome: $0.isHome) }
         .sheet(isPresented: $isCleaning) { CleanUpSheet() }
+        .sheet(isPresented: $isEncrypting) { EncryptLibrarySheet() }
+        .sheet(item: $recoveryKey) { RecoveryKeySheet(text: $0.text) }
         .leavingLibrary($isLeaving) { open(nil) }
         .alert(problem.map { LibraryAwayView.explain($0).title } ?? "", isPresented: Binding { problem != nil } set: { if !$0 { problem = nil } }) {
             Button("OK") {}
@@ -126,9 +143,12 @@ struct LibrarySettings: View {
         if model.location.isFixed { return "The library’s place is set by IMAGEORG_DB, so it can’t be moved here." }
         if isAway { return "The library can’t be reached. The main window shows why." }
         let holds = "The library holds prompts, descriptions, notes, grades, copies of source photos and small previews of your images. "
-        return holds + (model.isLibraryEncrypted
-            ? "It is locked when you eject its drive or disk image, and readable while that is open. The original images aren’t part of it."
-            : "Anyone who can open your files can read it. To lock it with a password, move it to an encrypted drive, or to an encrypted disk image you made in Disk Utility. The original images stay where they are.")
+        if model.seal != nil {
+            return holds + "All of that is encrypted, also while its drive is open. Only this app can open it, with the key in this Mac’s Keychain. Your images and source photos in their own folders aren’t encrypted."
+        }
+        return holds + (model.isOnEncryptedDrive
+            ? "The drive locks it when you eject it. While the drive is open, anyone who can open your files can browse all of it. Encrypt the library to prevent that."
+            : "Anyone who can open your files can browse all of it. Encrypt the library to prevent that.")
     }
 }
 
@@ -167,6 +187,7 @@ struct LibraryMoveSheet: View {
     @State private var isRunning = false
     @State private var needed: Int64 = 0
 
+    private var isPrivate: Bool { isEncrypted || model.seal != nil }
     private var problem: String? { folder == nil && !isHome ? nil : model.moveProblem(folder, needing: needed) }
 
     var body: some View {
@@ -220,21 +241,11 @@ struct LibraryMoveSheet: View {
                 Text("After the copy is checked").font(.headline)
                 Toggle("Move the old copy to the Trash", isOn: $trashesOld)
                 if let sidecars, sidecars > 0 {
-                    Toggle("Move \(AppModel.count(sidecars, "sidecar file")) to the Trash\(isEncrypted ? "" : " and stop saving them")", isOn: $trashesSidecars)
-                    Text("Sidecars are plain text files beside your images, with the prompt, notes and grade. \(isEncrypted ? "New ones aren’t saved while the library is encrypted. The ones you keep can still be read." : "The library has the same information.")").foregroundStyle(.secondary)
+                    Toggle("Move \(AppModel.count(sidecars, "sidecar file")) to the Trash\(isPrivate ? "" : " and stop saving them")", isOn: $trashesSidecars)
+                    Text("Sidecars are plain text files beside your images, with the prompt, notes and grade. \(isPrivate ? "New ones aren’t saved while the library is encrypted. The ones you keep can still be read." : "The library has the same information.")").foregroundStyle(.secondary)
                 }
             }
-            if let job = model.job {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("“\(job.title)” is still running.", systemImage: "hourglass")
-                    Picker("When to start", selection: $stopsJob) {
-                        Text("Wait until it finishes").tag(false)
-                        Text("Stop it first. Finished work is kept.").tag(true)
-                    }
-                    .pickerStyle(.radioGroup)
-                    .labelsHidden()
-                }
-            }
+            RunningJobChoice(stopsJob: $stopsJob)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -256,8 +267,12 @@ struct LibraryMoveSheet: View {
             if let problem {
                 warning(problem)
             } else if let folder {
-                Label(isEncrypted ? "This place is encrypted." : "This place isn’t encrypted.", systemImage: isEncrypted ? "lock.fill" : "lock.open")
-                Text("A folder named “\(LibraryStore.folderName)” is made there.").foregroundStyle(.secondary)
+                if model.seal != nil {
+                    Label("The library stays encrypted.", systemImage: "lock.fill")
+                } else {
+                    Label(isEncrypted ? "This drive is encrypted." : "This drive isn’t encrypted.", systemImage: isEncrypted ? "lock.fill" : "lock.open")
+                }
+                Text("A folder named “\(model.seal == nil ? LibraryStore.folderName : LibraryStore.sealedFolderName)” is made there.").foregroundStyle(.secondary)
                 if folder.path.hasPrefix("/Volumes/") {
                     Text("Connect this drive or open this disk image before you open the app, and quit the app before you eject it.").foregroundStyle(.secondary)
                 }
@@ -266,6 +281,138 @@ struct LibraryMoveSheet: View {
     }
 
     private func warning(_ text: String) -> some View { Label(text, systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true) }
+}
+
+/// Shown while something else is running.
+private struct RunningJobChoice: View {
+    @Environment(AppModel.self) private var model
+    @Binding var stopsJob: Bool
+
+    var body: some View {
+        if let job = model.job {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("“\(job.title)” is still running.", systemImage: "hourglass")
+                Picker("When to start", selection: $stopsJob) {
+                    Text("Wait until it finishes").tag(false)
+                    Text("Stop it first. Finished work is kept.").tag(true)
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+            }
+        }
+    }
+}
+
+/// Encrypts the library where it is. The recovery key comes first, because later may be too late.
+struct EncryptLibrarySheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var key = LibraryKey.random()
+    @State private var isSaved = false
+    @State private var trashesOld = true
+    @State private var trashesSidecars = true
+    @State private var stopsJob = false
+    @State private var sidecars: Int?
+    @State private var isRunning = false
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Encrypt the library").font(.title2.weight(.semibold))
+            if isRunning, let summary = model.librarySummary {
+                ScrollView { SummaryText(summary: summary).frame(maxWidth: .infinity, alignment: .leading) }
+                HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+            } else if isRunning {
+                MoveProgress()
+                Spacer()
+                HStack { Spacer(); Button("Stop") { model.stopJob() }.disabled(model.job?.isStopping != false) }
+            } else {
+                ScrollView { choices.frame(maxWidth: .infinity, alignment: .leading) }
+                HStack {
+                    Spacer()
+                    Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Encrypt Library", action: begin).buttonStyle(.borderedProminent)
+                        .disabled(!isSaved || problem != nil || model.phase != .ready)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 560, height: 560)
+        .interactiveDismissDisabled(isRunning && model.librarySummary == nil)
+        .task {
+            problem = model.encryptProblem
+            sidecars = await model.countSidecars()
+        }
+    }
+
+    private func begin() {
+        model.librarySummary = nil
+        isRunning = true
+        let move = LibraryMove(trashesOld: trashesOld, trashesSidecars: trashesSidecars && (sidecars ?? 0) > 0, stopsJob: stopsJob, newKey: key)
+        Task { await model.moveLibrary(move) }
+    }
+
+    private var choices: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("The library file, the copies of source photos and the previews are encrypted, so nobody can browse them, even while the drive is open. This app opens them with a key in your Mac’s Keychain. There is no password to type.")
+            if let problem { Label(problem, systemImage: "exclamationmark.triangle") }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Save the recovery key").font(.headline)
+                Text("You need it when the Keychain loses the key, or to open the library on another Mac. If both are gone, nobody can open the library again. Your images aren’t affected by that.")
+                RecoveryKeyText(text: key.recoveryText)
+                Toggle("I saved the recovery key in a safe place, such as a password manager", isOn: $isSaved)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("After the encrypted copy is checked").font(.headline)
+                Toggle("Move the old, readable library to the Trash", isOn: $trashesOld)
+                if let sidecars, sidecars > 0 {
+                    Toggle("Move \(AppModel.count(sidecars, "sidecar file")) to the Trash", isOn: $trashesSidecars)
+                    Text("Sidecars are plain text files beside your images, with the prompt, notes and grade. New ones aren’t saved while the library is encrypted.").foregroundStyle(.secondary)
+                }
+            }
+            RunningJobChoice(stopsJob: $stopsJob)
+            Text("Your images and source photos in their own folders stay as they are and aren’t encrypted. If anything goes wrong, the library you have now stays in use.").foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The recovery key with a Copy button.
+private struct RecoveryKeyText: View {
+    let text: String
+    @State private var isCopied = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(text).font(.body.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(isCopied ? "Copied" : "Copy") {
+                let board = NSPasteboard.general
+                board.prepareForNewContents(with: .currentHostOnly)  // not to the user's other devices
+                board.setString(text, forType: .string)
+                board.setString("", forType: .init("org.nspasteboard.ConcealedType"))  // clipboard managers leave it out of their history
+                isCopied = true
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+    }
+}
+
+private struct RecoveryKeySheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Recovery key").font(.title2.weight(.semibold))
+            Text("Anyone who has this key and the library’s folder can read the library.").fixedSize(horizontal: false, vertical: true)
+            RecoveryKeyText(text: text)
+            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
 }
 
 /// The steps of a move, as they happen.
@@ -376,6 +523,9 @@ struct LibraryAwayView: View {
     let problem: LibraryProblem
     @State private var isLeaving = false
     @State private var failure: LibraryProblem?
+    @State private var recoveryKey = ""
+    @State private var unlockProblem: String?
+    @State private var isUnlocking = false
 
     var body: some View {
         let words = Self.explain(failure ?? problem)
@@ -384,13 +534,26 @@ struct LibraryAwayView: View {
         } description: {
             Text(words.text)
         } actions: {
-            HStack {
-                Button("Try Again") { Task { await model.start() } }.buttonStyle(.borderedProminent)
-                Button("Locate Library…") { if let url = Self.chooseLibrary(model) { open(url) } }
-                Button("Use This Mac’s Folder…") { isLeaving = true }
-                Button("Quit") { NSApp.terminate(nil) }
+            VStack(spacing: 14) {
+                if problem == .locked, failure == nil {
+                    HStack {
+                        TextField("Recovery key", text: $recoveryKey).font(.body.monospaced()).frame(width: 280).onSubmit(unlock)
+                        Button("Unlock", action: unlock).buttonStyle(.borderedProminent).fixedSize().disabled(recoveryKey.isEmpty || isUnlocking)
+                    }
+                    if let unlockProblem { Text(unlockProblem).frame(maxWidth: 560).fixedSize(horizontal: false, vertical: true) }
+                }
+                HStack {
+                    if problem == .locked {
+                        Button("Try Again") { Task { await model.start() } }
+                    } else {
+                        Button("Try Again") { Task { await model.start() } }.buttonStyle(.borderedProminent)
+                    }
+                    Button("Locate Library…") { if let url = Self.chooseLibrary(model) { open(url) } }
+                    Button("Use This Mac’s Folder…") { isLeaving = true }
+                    Button("Quit") { NSApp.terminate(nil) }
+                }
+                .fixedSize()  // or the labels are cut off
             }
-            .fixedSize()  // or the labels are cut off
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .leavingLibrary($isLeaving) { open(nil) }
@@ -404,8 +567,17 @@ struct LibraryAwayView: View {
 
     private func open(_ folder: URL?) { Task { failure = await model.openLibrary(folder) } }
 
+    private func unlock() {
+        guard !isUnlocking else { return }
+        isUnlocking = true
+        Task {
+            unlockProblem = await model.unlock(recoveryKey)
+            isUnlocking = false
+        }
+    }
+
     static func chooseLibrary(_ model: AppModel) -> URL? {
-        model.chooseFolders(prompt: "Open", message: "Choose the folder “\(LibraryStore.folderName)”.", multiple: false).first
+        model.chooseFolders(prompt: "Open", message: "Choose the library’s folder. Its name starts with “\(LibraryStore.folderName)”.", multiple: false).first
     }
 
     static func explain(_ problem: LibraryProblem) -> (title: String, text: String, symbol: String) {
@@ -418,6 +590,8 @@ struct LibraryAwayView: View {
             ("There is no library in this folder", "Choose the folder that holds the file library.sqlite.", "questionmark.folder")
         case .oldImage(let path):
             ("The app no longer opens encrypted libraries itself", "Open \(path) in Finder with your recovery password. Then choose Locate Library and choose the opened volume.", "lock")
+        case .locked:
+            ("This library needs its recovery key", "It is encrypted, and this Mac’s Keychain doesn’t have its key. Paste the recovery key you saved. This Mac then remembers it.", "lock")
         case .damaged:
             ("The app doesn’t know where the library is", "The file that remembers its place is damaged. Your library itself isn’t affected. Choose Locate Library.", "exclamationmark.triangle")
         case .failed(let text):

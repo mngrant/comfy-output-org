@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import os
-import sqlite3
 from pathlib import Path
 
+from sqlcipher3 import dbapi2 as sqlite3
+
+from . import sealed
 from .common import DEFAULTS, EngineError, library, moved_to
 
 SCHEMA_VERSION = 1
+CIPHER = 4  # SQLCipher's file format, so a later version keeps reading it
 
 
 def default_path() -> Path:
@@ -21,12 +24,27 @@ def _never_replace_an_absent_library(p: Path) -> None:
         library()
 
 
+def open_file(p: Path, box: sealed.Box | None) -> sqlite3.Connection:
+    conn = sqlite3.connect(p, timeout=5.0, isolation_level=None)  # explicit transactions only
+    conn.row_factory = sqlite3.Row
+    if box:  # before anything else, or SQLCipher takes the file for a damaged one
+        conn.execute(f'PRAGMA key="{box.database}"')
+        conn.execute(f"PRAGMA cipher_compatibility={CIPHER}")
+    try:
+        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except sqlite3.DatabaseError as e:
+        conn.close()
+        if "not a database" in str(e):
+            raise EngineError("The library file can't be read. It is damaged or was encrypted with another key.") from e
+        raise
+    return conn
+
+
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
     p = Path(path) if path else default_path()
     _never_replace_an_absent_library(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(p, timeout=5.0, isolation_level=None)  # explicit transactions only
-    conn.row_factory = sqlite3.Row
+    conn = open_file(p, sealed.box(p.parent))
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")

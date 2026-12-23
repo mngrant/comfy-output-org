@@ -90,10 +90,6 @@ final class RentedGPU {
         connection = .untested
     }
 
-    private func line(_ values: [String: String]) -> Data {
-        (try? JSONEncoder().encode(values)).map { $0 + Data("\n".utf8) } ?? Data()
-    }
-
     private func accountKey() throws -> String {
         guard let key = try keys.read(), !key.isEmpty else { throw EngineFailure.reported("There is no Runpod key yet. Add it in Settings > Rented GPU.") }
         return key
@@ -165,7 +161,7 @@ final class RentedGPU {
     private func check() async throws -> Offer {
         guard let model else { throw CancellationError() }
         await model.finishWrites()
-        let events = try await model.launch(["remote", "check"], on: tools, input: line(["api_key": accountKey()]))
+        let events = try await model.launch(["remote", "check"], on: tools, keys: ["api_key": accountKey()])
         var offer: Offer?
         for try await event in events {
             if case .result(let r) = event, let name = r["name"]?.string, let price = r["price"]?.double { offer = Offer(gpu: name, price: price) }
@@ -189,30 +185,30 @@ final class RentedGPU {
     }
 
     /// The analysis gets the pod's own key, never the Runpod key.
-    var analyzeInput: Data? { podKey.map { line(["pod_key": $0]) } }
+    var analyzeKeys: [String: String] { podKey.map { ["pod_key": $0] } ?? [:] }
 
     private func begin(_ question: Question) {
         guard let model else { return }
         ending = nil
         do {
             let new = SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
-            let input = line(["api_key": try accountKey(), "pod_key": new])
+            let keys = ["api_key": try accountKey(), "pod_key": new]
             agreedFile = try model.writeIDs(question.images)
             podKey = new
             agreed = Set(question.images)
             status = Status(gpu: question.offer.gpu, price: question.offer.price, limit: Double(model.setting("remote_spend_limit")) ?? 0)
-            watching = Task { await watch(input) }
+            watching = Task { await watch(keys) }
         } catch {
             explanation = "No GPU was rented. \(AppModel.plain(error))"
             model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) The images are analyzed on this Mac instead.")
         }
     }
 
-    private func watch(_ input: Data) async {
+    private func watch(_ keys: [String: String]) async {
         guard let model else { return }
         do {
             await model.finishWrites()
-            for try await event in try await model.launch(["remote", "run"], on: pod, input: input) {
+            for try await event in try await model.launch(["remote", "run"], on: pod, keys: keys) {
                 switch event {
                 case .remote(let e): apply(e)
                 case .result(let r): ending = (r["ended"]?.string ?? "stopped", r["cost"]?.double ?? 0)
@@ -279,7 +275,7 @@ final class RentedGPU {
         guard let model, FileManager.default.fileExists(atPath: model.location.home.appending(path: "rented-pod.json").path) else { return }
         do {
             var deleted = 0
-            for try await event in try await model.launch(["remote", "stop"], on: tools, input: line(["api_key": accountKey()])) {
+            for try await event in try await model.launch(["remote", "stop"], on: tools, keys: ["api_key": accountKey()]) {
                 if case .result(let r) = event { deleted = r["deleted"]?.int ?? 0 }
             }
             if deleted > 0 { model.notice = Notice(text: "A rented GPU was left over. It is deleted now.") }

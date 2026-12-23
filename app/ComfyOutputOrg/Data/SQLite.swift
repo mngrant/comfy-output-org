@@ -1,5 +1,5 @@
 import Foundation
-import SQLite3
+import SQLCipher
 
 struct DatabaseError: Error, LocalizedError {
     let code: Int32
@@ -50,7 +50,8 @@ final class SQLiteConnection {
     private var isClosed = false
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(path: String, create: Bool = false) throws {
+    /// `key` opens an encrypted library, see `LibrarySeal.database`.
+    init(path: String, create: Bool = false, key: String? = nil) throws {
         var pointer: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX | (create ? SQLITE_OPEN_CREATE : 0)
         let code = sqlite3_open_v2(path, &pointer, flags, nil)
@@ -61,6 +62,10 @@ final class SQLiteConnection {
         }
         handle = pointer
         sqlite3_busy_timeout(handle, 5000)
+        if let key {  // before anything else, or SQLCipher takes the file for a damaged one
+            try execute("PRAGMA key = \"\(key)\"")
+            try execute("PRAGMA cipher_compatibility = 4")
+        }
         try execute("PRAGMA journal_mode = WAL")
         try execute("PRAGMA foreign_keys = ON")
         try execute("PRAGMA temp_store = MEMORY")  // sorting must not spill prompts into a temporary file

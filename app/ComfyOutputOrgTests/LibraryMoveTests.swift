@@ -58,8 +58,9 @@ struct LibraryPlaceTests {
             return host.fittingSize
         }
         #expect(show(LibrarySettings()).width >= 0 && show(LibraryMovingView()).height > 0)
+        #expect(show(EncryptLibrarySheet()) == CGSize(width: 560, height: 560))
         for isHome in [true, false] { #expect(show(LibraryMoveSheet(isHome: isHome)) == CGSize(width: 540, height: 440)) }
-        for problem in [LibraryProblem.driveMissing("Backup"), .notFound("/x"), .notALibrary, .oldImage("/x.sparsebundle"), .damaged, .failed("x")] {
+        for problem in [LibraryProblem.locked, .driveMissing("Backup"), .notFound("/x"), .notALibrary, .oldImage("/x.sparsebundle"), .damaged, .failed("x")] {
             #expect(show(LibraryAwayView(problem: problem)).height > 0 && !LibraryAwayView.explain(problem).text.isEmpty)
         }
     }
@@ -71,6 +72,7 @@ final class Scene {
     let library: TestLibrary
     let base: URL
     let defaults = MemoryDefaults()
+    let ring = MemoryKeyRing()
     var models: [AppModel] = []
     var home: URL { base.appending(path: "home") }
     /// Stands in for a drive: pulling it out renames it.
@@ -89,7 +91,7 @@ final class Scene {
     func connectDrive() throws { try FileManager.default.moveItem(at: base.appending(path: "Pulled"), to: drive) }
 
     func model() -> AppModel {
-        let model = AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": home.path]), defaults: defaults, keys: MemoryKeyStore())
+        let model = AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": home.path]), defaults: defaults, keys: MemoryKeyStore(), libraryKeys: ring.store)
         model.backgroundDelay = .seconds(600)  // so nothing rewrites a sidecar in the middle of a test
         model.store.moveToTrash = { [bin] in try FileManager.default.moveItem(at: $0, to: bin.appending(path: "\($0.lastPathComponent) \(UUID().uuidString)")) }
         models.append(model)
@@ -133,10 +135,17 @@ final class Scene {
         #expect(model.location.library.path == folder.path && model.store.isMoved == (folder.path != home.path), comment)
         #expect(model.items.count == 3, comment)
         #expect(model.item(try id(model, 1))?.review == Review(decision: .keep, rating: 4, notes: "Private note"), comment)
-        let connection = try SQLiteConnection(path: model.location.database.path)
+        let connection = try SQLiteConnection(path: model.location.database.path, key: model.seal?.database)
         defer { connection.close() }
         let photos = try connection.query("SELECT resolved_path FROM image_sources") { $0.text(0) ?? "" }
-        #expect(photos == [folder.appending(path: "sources/abc.png").path] && photos.allSatisfy(FileManager.default.fileExists(atPath:)), comment)
+        #expect(photos.count == 1 && photos.allSatisfy(FileManager.default.fileExists(atPath:)), comment)
+        let photo = URL(fileURLWithPath: try #require(photos.first))
+        #expect(photo.deletingLastPathComponent().path == folder.appending(path: "sources").path, comment)
+        if let seal = model.seal {
+            #expect(try seal.open(Data(contentsOf: photo), name: photo.lastPathComponent).starts(with: Data([0x89, 0x50, 0x4E, 0x47])), comment)
+        } else {
+            #expect(photo.lastPathComponent == "abc.png", comment)
+        }
         #expect(try !names(folder).contains { $0.hasPrefix("comfy-setup") } && !exists(home.appending(path: "library-setup.json")), comment)
     }
 
@@ -158,7 +167,7 @@ final class Scene {
 }
 
 /// Like a crash: the app stops here for good, and nothing is tidied up.
-@MainActor private func crash(_ model: AppModel) async throws {
+@MainActor func crash(_ model: AppModel) async throws {
     model.store.lock = nil
     model.database = nil
     model.libraryHold?.close()  // macOS does this when a program ends

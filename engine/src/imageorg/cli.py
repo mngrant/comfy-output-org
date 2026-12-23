@@ -5,14 +5,15 @@ import argparse
 import json
 import os
 import signal
-import sqlite3
 import sys
 import time
 import traceback
 from pathlib import Path
 
-from . import __version__, calibrate, db, indexer, organize, relocate, sidecar, tidy
-from .common import AWAY, EngineError, emit, is_away
+from sqlcipher3 import dbapi2 as sqlite3
+
+from . import __version__, calibrate, db, indexer, organize, relocate, sealed, sidecar, tidy
+from .common import AWAY, EngineError, emit, is_away, keys
 
 _stop = False
 
@@ -128,7 +129,7 @@ def _close_ups(conn, a, settings: dict):
     if not a.remote or a.quick or settings["remote_enabled"] != "1":
         return None, frozenset()
     from .analysis import remote
-    pod_key = remote.read_keys().get("pod_key")
+    pod_key = keys().get("pod_key")
     return (remote.CloseUps(pod_key, settings, lambda iid, crops: _record_sent(conn, iid, crops)), frozenset(db.read_ids(conn, a.remote))) if pod_key else (None, frozenset())
 
 
@@ -136,7 +137,7 @@ def cmd_remote(conn, a) -> dict:
     """The pod itself. `run` keeps going until it is stopped, its standard input closes, or a limit is reached."""
     from .analysis import remote, rental
 
-    key = remote.read_keys()
+    key = keys()
     if not key.get("api_key"):
         raise EngineError("There is no Runpod key yet. Add it in Settings.")
     if a.action == "stop":  # needs no library, so a locked or damaged one can't keep a pod running
@@ -364,6 +365,7 @@ def run(a) -> dict | None:
 def main(argv: list[str] | None = None) -> int:
     global _stop
     _stop = False
+    sealed.forget()
     a = parser().parse_args(argv)
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)

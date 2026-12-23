@@ -10,6 +10,7 @@ struct LibraryRecord: Codable, Equatable, Sendable {
         var size: Int64?
         var modified: Double?
     }
+    /// 3 for an encrypted library, so that versions of the app that can't open one say so.
     var version = 2
     /// Also in the folder's `library-id`, so another library in that place is never taken for this one.
     var id: String
@@ -24,6 +25,8 @@ enum LibraryProblem: Error, Equatable, Sendable {
     case notALibrary
     /// Version 1 kept the library in a disk image that the app made itself.
     case oldImage(String)
+    /// Encrypted, and the Keychain doesn't have its key.
+    case locked
     case damaged
     case failed(String)
 }
@@ -58,11 +61,14 @@ final class LibraryStore {
     init(home: URL) { self.home = home }
 
     static let folderName = "Comfy Output Org Library"
+    static let sealedFolderName = "Comfy Output Org Library (Encrypted)"
     static let oldFolderName = "Old Comfy Output Org Library"
 
     private var recordFile: URL { home.appending(path: "library.json") }
     private var setupFile: URL { home.appending(path: "library-setup.json") }
     var isMoved: Bool { record != nil }
+    /// Also true for an encrypted library, which has a folder of its own there.
+    var isAtHome: Bool { !isMoved || folder.deletingLastPathComponent().path == Self.real(home).path }
     var folder: URL { record.map { URL(fileURLWithPath: $0.folder) } ?? home }
 
     // MARK: Finding the library
@@ -80,7 +86,7 @@ final class LibraryStore {
         }
         struct Version: Decodable { var version: Int; var container: String? }
         guard let found = try? JSONDecoder().decode(Version.self, from: data) else { throw .damaged }
-        if found.version > 2 { throw .failed("This library was moved by a newer version of Comfy Output Org. Update the app, then open it again.") }
+        if found.version > 3 { throw .failed("This library was moved by a newer version of Comfy Output Org. Update the app, then open it again.") }
         if found.version == 1, let image = found.container { throw .oldImage(image) }
         guard let new = try? JSONDecoder().decode(LibraryRecord.self, from: data) else { throw .damaged }
         record = new
@@ -115,9 +121,11 @@ final class LibraryStore {
     func use(_ chosen: URL) throws(LibraryProblem) {
         let chosen = Self.real(chosen)
         if let problem = LibraryPlace.problem(with: chosen) { throw .failed(problem) }
-        guard let folder = [chosen, chosen.appending(path: Self.folderName)].first(where: { FileManager.default.fileExists(atPath: $0.appending(path: "library.sqlite").path) }) else { throw .notALibrary }
+        guard let folder = [chosen, chosen.appending(path: Self.sealedFolderName), chosen.appending(path: Self.folderName)].first(where: { FileManager.default.fileExists(atPath: $0.appending(path: "library.sqlite").path) }) else { throw .notALibrary }
         if folder.path == Self.real(home).path { return try useHome() }
-        do { _ = try LibraryDatabase(path: folder.appending(path: "library.sqlite").path) } catch { throw .notALibrary }
+        if !Self.isSealed(folder) {  // or its key is needed first
+            do { _ = try LibraryDatabase(path: folder.appending(path: "library.sqlite").path) } catch { throw .notALibrary }
+        }
         do {
             var id = Self.id(in: folder)
             if id == nil {  // copied here by hand
@@ -150,7 +158,11 @@ final class LibraryStore {
         return text?.isEmpty == false ? text : nil
     }
 
+    static func isSealed(_ folder: URL) -> Bool { FileManager.default.fileExists(atPath: folder.appending(path: LibrarySeal.infoName).path) }
+
     private func save(_ new: LibraryRecord) throws {
+        var new = new
+        new.version = Self.isSealed(URL(fileURLWithPath: new.folder)) ? 3 : 2
         try Self.write(new, to: recordFile)
         record = new
     }
@@ -195,14 +207,16 @@ final class LibraryStore {
     struct MoveFailure: Error { let text: String }
 
     /// Makes an empty folder for the copy inside `parent`, or inside the support folder when that is nil.
-    func draft(in parent: URL?) async throws -> Draft {
+    /// `seal` makes it an encrypted copy. That always gets a folder of its own, also in the support folder.
+    func draft(in parent: URL?, seal: LibrarySeal.Info? = nil) async throws -> Draft {
         guard takeLock() else { throw MoveFailure(text: "Another copy of Comfy Output Org is open. Quit it, then try again.") }
         clearInterruptedMove()
-        let files = FileManager.default, id = UUID().uuidString, parent = parent.map(Self.real)
+        let files = FileManager.default, id = UUID().uuidString, parent = (parent ?? (seal == nil ? nil : home)).map(Self.real)
+        let name = seal == nil ? Self.folderName : Self.sealedFolderName
         var final: URL?
         if let parent {
-            var place = parent.appending(path: Self.folderName), n = 1
-            while files.fileExists(atPath: place.path) { n += 1; place = parent.appending(path: "\(Self.folderName) \(n)") }
+            var place = parent.appending(path: name), n = 1
+            while files.fileExists(atPath: place.path) { n += 1; place = parent.appending(path: "\(name) \(n)") }
             final = place
         }
         let incoming = (parent ?? home).appending(path: "\(Self.folderName) \(id.prefix(8)) (incomplete)")
@@ -212,6 +226,7 @@ final class LibraryStore {
         if final != nil {
             try Data(id.utf8).write(to: incoming.appending(path: "library-id"))
         }
+        if let seal { try Self.write(seal, to: incoming.appending(path: LibrarySeal.infoName)) }
         try await reached(.created)
         return Draft(id: id, incoming: incoming, final: final)
     }
@@ -309,7 +324,7 @@ final class LibraryStore {
             }
             var found = Self.files(in: place)
             if place.path != home.path {  // the small files that only a moved library has
-                found += ["library-id", "borrowed.json", "work"].map { place.appending(path: $0) }.filter { files.fileExists(atPath: $0.path) }
+                found += ["library-id", LibrarySeal.infoName, "borrowed.json", "borrowed\(LibrarySeal.ending)", "work"].map { place.appending(path: $0) }.filter { files.fileExists(atPath: $0.path) }
             }
             if !found.isEmpty || files.fileExists(atPath: bundle.path) {
                 // One folder, so it is one item in the Trash. If this stops halfway, the next try carries on.

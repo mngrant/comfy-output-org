@@ -4,12 +4,13 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import db, grouping, workflow
+from sqlcipher3 import dbapi2 as sqlite3
+
+from . import db, grouping, sealed, workflow
 from .common import EngineError, emit, is_dataless, library
 
 IMAGE_EXTS = {"png", "jpg", "jpeg", "webp"}
@@ -205,9 +206,13 @@ def index(conn, paths: list[str], source_dirs: list[str], include_cloud: bool, s
 # ---------- source photos ----------
 
 def _vault(path: str, sha: str) -> str:
-    dst = library() / "sources" / f"{sha}{Path(path).suffix.lower()}"
+    box = sealed.box()
+    dst = library() / "sources" / (box.source_name(sha) if box else f"{sha}{Path(path).suffix.lower()}")
     if not dst.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
+        if box:
+            box.write(dst, Path(path).read_bytes())
+            return str(dst)
         tmp = dst.with_suffix(dst.suffix + ".part")
         shutil.copyfile(path, tmp)
         os.replace(tmp, dst)

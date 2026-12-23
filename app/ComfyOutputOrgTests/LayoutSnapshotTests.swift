@@ -148,10 +148,15 @@ struct LayoutSnapshotTests {
         model.organizeChoice.destination = "/Pictures/Sorted"
         try await draw(OrganizeSheet(ids: [1, 2, 3], previewsAtOnce: true).environment(model), "organize-preview", dark: false, size: CGSize(width: 760, height: 640))
         try await draw(LibrarySettings().environment(model), "library-settings", dark: false, size: CGSize(width: 700, height: 900))
-        model.isLibraryEncrypted = true
+        model.isOnEncryptedDrive = true
+        try await draw(LibrarySettings().environment(model), "library-settings-drive", dark: false, size: CGSize(width: 700, height: 560))
+        model.seal = LibrarySeal(LibraryKey(id: "x", bytes: Data(0..<32)))
         model.setSetting("sidecar_location", "off")
         try await draw(LibrarySettings().environment(model), "library-settings-encrypted", dark: false, size: CGSize(width: 700, height: 560))
-        model.isLibraryEncrypted = false
+        model.seal = nil
+        model.isOnEncryptedDrive = false
+        try await draw(EncryptLibrarySheet().environment(model), "encrypt-library", dark: false, size: CGSize(width: 560, height: 560))
+        try await draw(LibraryAwayView(problem: .locked).environment(model), "library-locked", dark: false)
         try await draw(LibraryMoveSheet(isHome: false).environment(model), "move-library", dark: false, size: CGSize(width: 540, height: 440))
         try await draw(LibraryAwayView(problem: .driveMissing("Private")).environment(model), "library-away", dark: false)
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))

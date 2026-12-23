@@ -88,16 +88,16 @@ final class ImageStore: @unchecked Sendable {
     }
 
     /// With `saved`, a preview in the library is used when there is one, and otherwise saved for next time.
-    func thumbnail(path: String, status: FileStatus, version: Double, pixels: Int, saved: SavedPreview? = nil) async throws -> DecodedImage {
+    func thumbnail(path: String, status: FileStatus, version: Double, pixels: Int, saved: SavedPreview? = nil, seal: LibrarySeal? = nil) async throws -> DecodedImage {
         try await orPreview(path: path, status: status, version: version, pixels: pixels, saved: saved) { status in
-            try await load(path: path, status: status, version: version, pixels: pixels, cache: thumbnails, gate: thumbnailGate, saved: saved)
+            try await load(path: path, status: status, version: version, pixels: pixels, cache: thumbnails, gate: thumbnailGate, saved: saved, seal: seal)
         }
     }
 
     /// For the viewer. Capped at 6000 pixels on the long side to keep memory in check.
-    func full(path: String, status: FileStatus, version: Double, saved: SavedPreview? = nil) async throws -> DecodedImage {
+    func full(path: String, status: FileStatus, version: Double, saved: SavedPreview? = nil, seal: LibrarySeal? = nil) async throws -> DecodedImage {
         try await orPreview(path: path, status: status, version: version, pixels: CloudPreviews.maxPixels, saved: saved) { status in
-            try await load(path: path, status: status, version: version, pixels: 6000, cache: large, gate: largeGate, saved: saved)
+            try await load(path: path, status: status, version: version, pixels: 6000, cache: large, gate: largeGate, saved: saved, seal: seal)
         }
     }
 
@@ -141,7 +141,7 @@ final class ImageStore: @unchecked Sendable {
     }
 
     private func load(path: String, status: FileStatus, version: Double, pixels: Int,
-                      cache: NSCache<NSString, Box>, gate: TaskGate, saved: SavedPreview?) async throws -> DecodedImage {
+                      cache: NSCache<NSString, Box>, gate: TaskGate, saved: SavedPreview?, seal: LibrarySeal?) async throws -> DecodedImage {
         let key = Self.key(path, version, pixels)
         if let hit = cache.object(forKey: key) { return hit.image }
         guard await gate.enter() else { throw CancellationError() }
@@ -152,7 +152,7 @@ final class ImageStore: @unchecked Sendable {
             if pixels <= PreviewStore.pixels, let image = await Self.decode(saved, version: version, pixels: pixels, acceptsCloud: false) {
                 result = .success(image)
             } else {
-                result = .success(try await Self.decode(path: path, status: status, pixels: pixels))
+                result = .success(try await Self.decode(path: path, status: status, pixels: pixels, seal: seal))
                 if let saved {
                     Task(priority: .utility) { await saved.store.make(saved.id, path: path, status: status, version: version) }
                 }
@@ -166,9 +166,14 @@ final class ImageStore: @unchecked Sendable {
         return image
     }
 
+    /// `seal` opens the copies of source photos in an encrypted library.
     @concurrent
-    static func decode(path: String, status: FileStatus, pixels: Int) async throws -> DecodedImage {
-        let data = try LocalFile.read(path: path, status: status)
+    static func decode(path: String, status: FileStatus, pixels: Int, seal: LibrarySeal? = nil) async throws -> DecodedImage {
+        var data = try LocalFile.read(path: path, status: status)
+        if path.hasSuffix(LibrarySeal.ending) {
+            guard let opened = try? seal?.open(data, name: (path as NSString).lastPathComponent) else { throw LocalFile.Failure.unreadable }
+            data = opened
+        }
         try Task.checkCancellation()
         guard let image = await decode(data, pixels: pixels) else { throw LocalFile.Failure.unreadable }
         return image
@@ -178,7 +183,7 @@ final class ImageStore: @unchecked Sendable {
     @concurrent
     private static func decode(_ saved: SavedPreview?, version: Double, pixels: Int, acceptsCloud: Bool) async -> DecodedImage? {
         guard let saved, let file = await saved.store.file(saved.id, version: version, acceptsCloud: acceptsCloud) else { return nil }
-        if let data = try? Data(contentsOf: file), let image = await decode(data, pixels: pixels) { return image }
+        if let data = file.read(), let image = await decode(data, pixels: pixels) { return image }
         await saved.store.remove(saved.id)
         return nil
     }

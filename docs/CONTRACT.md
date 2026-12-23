@@ -19,15 +19,27 @@ Moved library: see below. Then `library.sqlite` and `sources/` are in the chosen
 Schema: `engine/src/imageorg/schema.sql`. `PRAGMA user_version = 1`.
 
 ## Moving the library
-The library can live in any local folder, such as one on an external drive or in an encrypted disk image. Opening and encrypting that place is up to the user.
+The library can live in any local folder, such as one on an external drive or in an encrypted disk image. Opening that place is up to the user.
 
-- `library.json` in the support folder means the library was moved: `{"version":2,"id":"…","folder":"/…/Comfy Output Org Library","leftovers":[…]}`. Only the app writes it. Replacing or removing it is the moment of the switch. A damaged one is an error, never a library in the usual place. Version 1 meant a disk image made by the app; it is only recognized, to say how to open it.
+- `library.json` in the support folder means the library was moved: `{"version":2,"id":"…","folder":"/…/Comfy Output Org Library","leftovers":[…]}`. Only the app writes it. Replacing or removing it is the moment of the switch. A damaged one is an error, never a library in the usual place. `"version":3` is the same for an encrypted library, so that older versions refuse it. Version 1 meant a disk image made by the app; it is only recognized, to say how to open it.
 - `id` is also in `library-id` in the folder. Unless both match and `library.sqlite` exists, the library counts as absent: commands fail with a message, and nothing is created there or in the usual place.
 - Moving: checkpoint, hold a write lock on the old library, `copy-library` into `Comfy Output Org Library <id> (incomplete)`, `check-library`, rename, write `library.json`. `library-setup.json` lists what an unfinished move made; the next launch removes only that. A new folder holds a file `comfy-setup-<id>` until it is in use, and only a folder with that file is ever deleted.
 - `image_sources.resolved_path` holds full paths. `copy-library --opens-at` writes the new ones, and `init` corrects them when a library is opened from another path.
 - An old copy goes to the Trash only if its size and date are still those of the moment it was copied. Other files in its folder stay.
 - `library.lock` is held (flock) while the app is open.
 - The app's id lists and plans (`work/`) and its record of borrowed iCloud files (`borrowed.json`) are in a moved library's folder too.
+
+## Encrypted library
+`engine/src/imageorg/sealed.py` and `Data/LibrarySeal.swift` must agree to the byte. Both test suites hold the same fixed values.
+
+- `encryption.json` beside `library.sqlite` means encrypted: `{"version":1,"key_id":"…","check":"…"}`. Nothing in it is secret. Without the right key every command fails with a message and changes nothing.
+- One random 32-byte library key. HKDF-SHA256 (no salt) makes one key per use, with these `info` texts: `database`, `files`, `source names`, `preview names`, `check`. `check` is HMAC-SHA256 of `key_id`, to tell a wrong key.
+- The Keychain holds the library key as the recovery key: base32, 13 groups of 4 (service `<bundle id>.library`, account `key_id`). A moved library keeps its key.
+- The engine gets keys as one JSON line on standard input: `{"library_key":"<hex>","new_library_key":"<hex>","api_key":…,"pod_key":…}`. Never as arguments, variables or files, and never in a log.
+- Database: SQLCipher 4 file format with the raw key (`PRAGMA key="x'…'"`, then `cipher_compatibility=4`), before any other statement.
+- Other files end in `.sealed`: `COOSEAL1`, 12-byte nonce, AES-256-GCM ciphertext and tag, with the file's name as associated data. So a file that was changed, swapped or renamed doesn't open.
+- `sources/<first 40 hex digits of HMAC-SHA256(SHA-256 of the photo as hex)>.sealed`. `previews.noindex/<hex of nonce + AES-256-GCM("{image id}-{mtime ms}[c]")>.sealed`. `borrowed.sealed` instead of `borrowed.json`. No `work/`: lists and plans are in the user's temporary folder.
+- Encrypting is a move to `Comfy Output Org Library (Encrypted)` beside the library, or in the support folder. The app writes `encryption.json` into the new folder first, and that makes `copy-library` encrypt. An encrypted library is never copied to a folder without it.
 
 ## CLI
 `engine/.venv/bin/imageorg [--db PATH] COMMAND`. Stdout is JSON Lines only. Logs go to stderr. Exit 0 on success, 1 on failure.

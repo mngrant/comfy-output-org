@@ -189,8 +189,8 @@ private struct GroupSources: View {
                 if let path = source.resolvedPath {
                     Button { source.showInFinder() } label: { SourceThumbnail(path: path, size: 40) }
                         .buttonStyle(.plain)
-                        .help("Show “\(source.name)” in Finder")
-                        .accessibilityLabel("Show source image \(source.name) in Finder")
+                        .help(source.finderPath == nil ? source.problem : "Show “\(source.name)” in Finder")
+                        .accessibilityLabel(source.finderPath == nil ? "Source image \(source.name)" : "Show source image \(source.name) in Finder")
                 }
             }
         }
@@ -210,6 +210,7 @@ extension ImageSource {
 
 /// A source photo on this Mac.
 struct SourceThumbnail: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.displayScale) private var displayScale
     let path: String
     let size: Double
@@ -228,7 +229,7 @@ struct SourceThumbnail: View {
         .clipShape(.rect(cornerRadius: 5))
         .task(id: path) {
             image = nil
-            image = try? await ImageStore.shared.thumbnail(path: path, status: .present, version: 0, pixels: ImageStore.bucket(size * displayScale))
+            image = try? await ImageStore.shared.thumbnail(path: path, status: .present, version: 0, pixels: ImageStore.bucket(size * displayScale), seal: model.seal)
         }
     }
 }

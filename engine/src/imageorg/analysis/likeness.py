@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .. import sealed
 from ..common import EngineError
 from .facemodels import DETECTOR, EMBEDDER, models_dir, ready, verify
 from .images import Box, ImageProblem, clamp_box, covered, iou, load_rgb
@@ -170,10 +171,13 @@ def _source_embedding(row: sqlite3.Row) -> tuple[np.ndarray, int] | None:
     im_stat = path.stat()
     key = (str(path), im_stat.st_mtime_ns, im_stat.st_size)
     if key not in _sources:
-        im = load_rgb(path)  # refuses iCloud-only files, so it comes before hashing
+        data = None
+        if path.suffix == sealed.ENDING:
+            data = sealed.box(path.parent.parent).read(path)
+        im = load_rgb(path, data)  # refuses iCloud-only files, so it comes before hashing
         if row["sha256"]:
             with path.open("rb") as f:
-                if hashlib.file_digest(f, "sha256").hexdigest() != row["sha256"]:
+                if (sealed.digest(data) if data is not None else hashlib.file_digest(f, "sha256").hexdigest()) != row["sha256"]:
                     raise ImageProblem("it has changed since it was indexed")
         faces = [f for f in models().faces(im) if f.side_px >= _MIN_FACE_PX]
         _sources[key] = (models().embed(im, faces[0]), len(faces)) if faces else None

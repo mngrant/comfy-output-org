@@ -30,8 +30,8 @@ class ImageProblem(Exception):
     """This one image can't be used; the message is shown to the person."""
 
 
-def load_rgb(path: str | Path) -> Image.Image:
-    """Open an image upright (EXIF applied) as RGB. Never triggers an iCloud download."""
+def load_rgb(path: str | Path, data: bytes | None = None) -> Image.Image:
+    """Open an image upright (EXIF applied) as RGB. Never triggers an iCloud download. `data` is what an encrypted file holds."""
     try:
         st = os.stat(path)
     except FileNotFoundError:
@@ -41,7 +41,7 @@ def load_rgb(path: str | Path) -> Image.Image:
     if is_dataless(st):
         raise ImageProblem("The file is only in iCloud. Download it in Finder first.")
     try:
-        with Image.open(path, formats=IMAGE_FORMATS) as im:
+        with Image.open(path if data is None else io.BytesIO(data), formats=IMAGE_FORMATS) as im:
             im = ImageOps.exif_transpose(im)
             if im.has_transparency_data:
                 im = im.convert("RGBA")

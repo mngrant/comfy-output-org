@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import sys
+import time
 from pathlib import Path
 
 SF_DATALESS = 0x40000000  # macOS: contents live only in iCloud; reading would download them
@@ -54,9 +56,9 @@ def _record() -> dict | None:
     except (OSError, ValueError) as e:
         raise EngineError("The file that says where the library is can't be read. Open Comfy Output Org to choose the library again.") from e
     if isinstance(d, dict) and isinstance(d.get("version"), int):
-        if d["version"] > 2:
+        if d["version"] > 3:
             raise EngineError("This library was moved by a newer version of Comfy Output Org. Update the app to open it.")
-        if d["version"] == 2 and all(isinstance(d.get(k), str) and d[k] for k in ("id", "folder")):
+        if d["version"] in (2, 3) and all(isinstance(d.get(k), str) and d[k] for k in ("id", "folder")):
             return d
     raise EngineError("The file that says where the library is is damaged or from an older version. Open Comfy Output Org to choose the library again.")
 
@@ -82,6 +84,38 @@ def library() -> Path:
     if is_away():
         raise EngineError(AWAY)
     return moved_to() or home()
+
+
+_keys: dict[str, str] | None = None
+
+
+def keys(wait: float = 10) -> dict[str, str]:
+    """One JSON line on standard input, read once: {"library_key": …, "api_key": …, "pod_key": …}. Keys never travel as arguments, files or variables."""
+    global _keys
+    if _keys is None:
+        _keys = {} if sys.stdin is None or sys.stdin.isatty() else _read_keys(wait)
+    return _keys
+
+
+def forget_keys() -> None:
+    global _keys
+    _keys = None
+
+
+def _read_keys(wait: float) -> dict[str, str]:
+    line, end, source = b"", time.monotonic() + wait, sys.stdin.fileno()
+    while not line.endswith(b"\n") and len(line) < 10_000:
+        if not select.select([source], [], [], max(0.0, end - time.monotonic()))[0]:
+            break
+        byte = os.read(source, 1)
+        if not byte:
+            break
+        line += byte
+    try:
+        found = json.loads(line)
+        return {k: v for k, v in found.items() if isinstance(v, str) and v}
+    except (ValueError, AttributeError):
+        return {}
 
 
 def emit(event: str, **fields) -> None:

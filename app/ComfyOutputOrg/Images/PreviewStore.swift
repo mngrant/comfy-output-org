@@ -5,6 +5,7 @@ import ImageIO
 ///
 /// One file per image, named after the image's id and the moment the image was last changed. Everything here can be made
 /// again, so a preview that is missing, old or damaged is never an error: the image is read instead.
+/// In an encrypted library both the files and their names are encrypted.
 actor PreviewStore {
     struct Status: Equatable, Sendable {
         var count = 0
@@ -26,17 +27,18 @@ actor PreviewStore {
         /// Made from iCloud's own thumbnail. Replaced once the original is on this Mac.
         var isFromCloud: Bool
         var bytes: Int64 = 0
+        var name = ""
 
-        func name(_ id: Int64) -> String { "\(id)-\(version)\(isFromCloud ? "c" : "").heic" }
+        func stem(_ id: Int64) -> String { "\(id)-\(version)\(isFromCloud ? "c" : "")" }
 
-        static func parse(_ name: String) -> (id: Int64, entry: Entry)? {
-            guard name.hasSuffix(".heic") else { return nil }
-            var parts = name.dropLast(5).split(separator: "-", maxSplits: 1).map(String.init)
+        static func parse(_ name: String, _ seal: LibrarySeal?) -> (id: Int64, entry: Entry)? {
+            guard let stem = seal.map({ $0.previewStem(name) }) ?? (name.hasSuffix(".heic") ? String(name.dropLast(5)) : nil) else { return nil }
+            var parts = stem.split(separator: "-", maxSplits: 1).map(String.init)
             guard parts.count == 2 else { return nil }
             let isFromCloud = parts[1].hasSuffix("c")
             if isFromCloud { parts[1].removeLast() }
             guard let id = Int64(parts[0]), let version = Int64(parts[1]) else { return nil }
-            return (id, Entry(version: version, isFromCloud: isFromCloud))
+            return (id, Entry(version: version, isFromCloud: isFromCloud, name: name))
         }
     }
 
@@ -44,6 +46,7 @@ actor PreviewStore {
     private let gate = TaskGate(limit: 2)
     /// Nil while no library is open. Then nothing is read or saved.
     private var folder: URL?
+    private var seal: LibrarySeal?
     private var isOn = false
     private var entries: [Int64: Entry] = [:]
     /// The images in the library. A preview of anything else is never saved, and is removed.
@@ -62,19 +65,20 @@ actor PreviewStore {
 
     // MARK: Opening and closing
 
-    func open(_ library: URL) {
+    func open(_ library: URL, seal: LibrarySeal? = nil) {
         close()
+        self.seal = seal
         let folder = library.appending(path: Self.folderName)
         self.folder = folder
         for file in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? [] {
             let name = file.lastPathComponent
             if name.hasSuffix(".tmp") { try? FileManager.default.removeItem(at: file) }  // a crash while saving
-            guard let (id, parsed) = Entry.parse(name) else { continue }
+            guard let (id, parsed) = Entry.parse(name, seal) else { continue }
             var entry = parsed
             entry.bytes = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             if let other = entries[id] {
                 let isBetter = (entry.version, entry.isFromCloud ? 0 : 1) > (other.version, other.isFromCloud ? 0 : 1)
-                try? FileManager.default.removeItem(at: isBetter ? folder.appending(path: other.name(id)) : file)
+                try? FileManager.default.removeItem(at: isBetter ? folder.appending(path: other.name) : file)
                 if !isBetter { continue }
             }
             entries[id] = entry
@@ -84,6 +88,7 @@ actor PreviewStore {
     /// Once this returns, nothing more is saved, so the drive can be ejected or the library moved.
     func close() {
         folder = nil
+        seal = nil
         entries = [:]
         versions = [:]
         hasFailed = false
@@ -110,7 +115,7 @@ actor PreviewStore {
 
     func remove(_ id: Int64) {
         guard let folder, let entry = entries.removeValue(forKey: id) else { return }
-        try? FileManager.default.removeItem(at: folder.appending(path: entry.name(id)))
+        try? FileManager.default.removeItem(at: folder.appending(path: entry.name))
     }
 
     var status: Status {
@@ -124,9 +129,20 @@ actor PreviewStore {
 
     // MARK: Using and saving
 
-    func file(_ id: Int64, version: Double, acceptsCloud: Bool) -> URL? {
+    /// Read outside the store, so several can be read at once.
+    struct File: Sendable {
+        let url: URL
+        let seal: LibrarySeal?
+
+        func read() -> Data? {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return seal.map { try? $0.open(data, name: url.lastPathComponent) } ?? data
+        }
+    }
+
+    func file(_ id: Int64, version: Double, acceptsCloud: Bool) -> File? {
         guard let folder, let entry = entries[id], entry.version == Self.stamp(version), acceptsCloud || !entry.isFromCloud else { return nil }
-        return folder.appending(path: entry.name(id))
+        return File(url: folder.appending(path: entry.name), seal: seal)
     }
 
     /// Whether saving a preview of this image would be new and allowed.
@@ -139,16 +155,19 @@ actor PreviewStore {
 
     func save(_ data: Data, for id: Int64, version: Double, isFromCloud: Bool) {
         guard wants(id, version: version, isFromCloud: isFromCloud), let folder else { return }
-        let entry = Entry(version: Self.stamp(version), isFromCloud: isFromCloud, bytes: Int64(data.count))
+        var entry = Entry(version: Self.stamp(version), isFromCloud: isFromCloud)
         let temporary = folder.appending(path: "\(UUID().uuidString).tmp")
         do {
             if !FileManager.default.fileExists(atPath: folder.path) {
                 // Not the folders above it: if those are gone, so is the drive.
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             }
-            try data.write(to: temporary)
-            guard rename(temporary.path, folder.appending(path: entry.name(id)).path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-            if let old = entries[id], old.name(id) != entry.name(id) { remove(id) }
+            entry.name = try seal?.previewName(entry.stem(id)) ?? "\(entry.stem(id)).heic"
+            let contents = try seal?.seal(data, name: entry.name) ?? data
+            entry.bytes = Int64(contents.count)
+            try contents.write(to: temporary)
+            guard rename(temporary.path, folder.appending(path: entry.name).path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            if let old = entries[id], old.name != entry.name { remove(id) }
             entries[id] = entry
         } catch {
             try? FileManager.default.removeItem(at: temporary)

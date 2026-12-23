@@ -13,9 +13,7 @@ import io
 import json
 import os
 import re
-import select
 import ssl
-import sys
 import threading
 import time
 import urllib.error
@@ -113,23 +111,6 @@ def _plain(status: int) -> str:
 
 
 # ---- keys and the note about the current pod ----
-
-def read_keys(wait: float = 10) -> dict[str, str]:
-    """One JSON line on standard input: {"api_key": …, "pod_key": …}. Keys never travel as arguments, files or variables."""
-    line, end, source = b"", time.monotonic() + wait, sys.stdin.fileno()
-    while not line.endswith(b"\n") and len(line) < 10_000:
-        if not select.select([source], [], [], max(0.0, end - time.monotonic()))[0]:
-            break
-        byte = os.read(source, 1)
-        if not byte:
-            break
-        line += byte
-    try:
-        keys = json.loads(line)
-        return {k: v for k, v in keys.items() if isinstance(v, str) and v}
-    except (ValueError, AttributeError):
-        return {}
-
 
 def pod_name(pod_key: str) -> str:
     """Ties the pod to its key without giving the key away."""

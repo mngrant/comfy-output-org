@@ -163,11 +163,14 @@ struct ImageSource: Identifiable, Sendable, Equatable {
     /// Where the photo itself is.
     var originalPath: String?
 
-    var finderPath: String? { originalPath ?? resolvedPath }
+    /// The library's own copy is of no use in Finder when it is encrypted.
+    var finderPath: String? { originalPath ?? (isSealed ? nil : resolvedPath) }
+    private var isSealed: Bool { resolvedPath?.hasSuffix(LibrarySeal.ending) == true }
     var name: String { originalPath.map { ($0 as NSString).lastPathComponent } ?? filename }
 
     /// Why there is no photo to show.
     var problem: String {
+        if isSealed { return "The original wasn’t found on this Mac. This is the library’s own encrypted copy." }
         switch match {
         case .cloudOnly: return "“\(filename)” is in iCloud only. Download it in Finder, then choose Refresh."
         case .ambiguous: return "More than one file is named “\(filename)”, so Comfy Output Org can’t tell which was used."

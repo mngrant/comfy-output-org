@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// Where the Runpod key is kept. Tests use one in memory.
+/// Where one key is kept: the Runpod key, or the key of an encrypted library. Tests use one in memory.
 protocol KeyStore: Sendable {
     /// Doesn't read the key itself, so macOS never asks for permission.
     var hasKey: Bool { get }
@@ -16,9 +16,15 @@ struct KeychainKeyStore: KeyStore {
         var errorDescription: String? { "The Keychain didn’t allow it (\(status)). Unlock your Mac’s login keychain, then try again." }
     }
 
+    var service = "runpod"
+    var account = "Runpod API key"
+    var label = "Runpod API key"
+
+    /// Every encrypted library has its own key.
+    static func library(_ id: String) -> KeychainKeyStore { KeychainKeyStore(service: "library", account: id, label: "Library key") }
+
     private var item: [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: "\(Bundle.main.bundleIdentifier ?? "comfy-output-org").runpod",
-         kSecAttrAccount: "Runpod API key"]
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: "\(Bundle.main.bundleIdentifier ?? "comfy-output-org").\(service)", kSecAttrAccount: account]
     }
 
     /// Tests run inside the app and must never reach the real Keychain.
@@ -42,7 +48,7 @@ struct KeychainKeyStore: KeyStore {
         let data = Data(key.utf8)
         var status = SecItemUpdate(item as CFDictionary, [kSecValueData: data] as CFDictionary)
         if status == errSecItemNotFound {
-            let new: [CFString: Any] = [kSecValueData: data, kSecAttrLabel: "Comfy Output Org: Runpod API key", kSecAttrSynchronizable: false]
+            let new: [CFString: Any] = [kSecValueData: data, kSecAttrLabel: "Comfy Output Org: \(label)", kSecAttrSynchronizable: false]
             status = SecItemAdd(item.merging(new) { $1 } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw Failure(status: status) }

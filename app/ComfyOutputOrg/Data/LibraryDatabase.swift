@@ -17,8 +17,8 @@ actor LibraryDatabase {
         }
     }
 
-    init(path: String) throws {
-        connection = try SQLiteConnection(path: path)
+    init(path: String, key: String? = nil) throws {
+        connection = try SQLiteConnection(path: path, key: key)
         let version = try connection.query("PRAGMA user_version") { $0.int(0) }.first ?? 0
         let hasTables = try connection.query(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('images', 'reviews', 'settings')"

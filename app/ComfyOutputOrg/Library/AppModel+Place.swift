@@ -1,4 +1,5 @@
 import AppKit
+import LocalAuthentication
 import SwiftUI
 
 /// What a move of the library did, for the end of the sheet and the status bar.
@@ -22,6 +23,8 @@ struct LibraryMove: Sendable {
     var trashesSidecars = false
     /// Stop a running job first, instead of waiting for it.
     var stopsJob = false
+    /// Set to encrypt the library, next to where it is now. Then `folder` doesn't count.
+    var newKey: LibraryKey?
 }
 
 extension AppModel {
@@ -29,26 +32,69 @@ extension AppModel {
 
     /// Finds the library file. False when it can't be used, and then the screen says why.
     func findLibraryFile() -> Bool {
-        guard !location.isFixed else {
-            isLibraryEncrypted = LibraryPlace.isEncrypted(location.library)
-            loadBorrowed()
-            return true
-        }
         do throws(LibraryProblem) {
+            guard !location.isFixed else {
+                isOnEncryptedDrive = LibraryPlace.isEncrypted(location.library)
+                seal = try findSeal(in: location.library)
+                loadBorrowed()
+                return true
+            }
             try store.readRecord()
             // The library can be open twice. Then the other copy may be in the middle of a move.
             if store.takeLock() { store.clearInterruptedMove() }
             try store.find()
+            seal = try findSeal(in: store.folder)
         } catch {
             phase = .away(error)
             return false
         }
         location = location.with(library: store.folder)
-        isLibraryEncrypted = LibraryPlace.isEncrypted(location.library)
+        isOnEncryptedDrive = LibraryPlace.isEncrypted(location.library)
         clearWorkFiles()
         loadBorrowed()
         watchLibrary()
         return true
+    }
+
+    /// What opens the library in a folder. Nil when it isn't encrypted.
+    private func findSeal(in folder: URL) throws(LibraryProblem) -> LibrarySeal? {
+        let info: LibrarySeal.Info?, text: String?
+        do { info = try LibrarySeal.info(in: folder) } catch {
+            throw .failed("The file \(LibrarySeal.infoName) in the library’s folder can’t be read. Restore it from a backup.")
+        }
+        guard let info else {
+            if store.record?.version == 3 { throw .failed("The file \(LibrarySeal.infoName) is missing from the library’s folder at \(folder.path). Restore it from a backup.") }
+            return nil
+        }
+        do { text = try libraryKeys(info.keyID).read() } catch { throw .failed(Self.plain(error)) }
+        guard let key = text.flatMap({ LibraryKey(id: info.keyID, recoveryText: $0) }) else { throw .locked }
+        let seal = LibrarySeal(key)
+        guard seal.info == info else { throw .locked }
+        return seal
+    }
+
+    /// Opens an encrypted library whose key isn't in the Keychain, such as on another Mac. Returns what went wrong.
+    func unlock(_ recoveryText: String) async -> String? {
+        guard phase == .away(.locked), let info = try? LibrarySeal.info(in: store.folder) else { return "The library isn’t there any more. Choose Try Again." }
+        guard let key = LibraryKey(id: info.keyID, recoveryText: recoveryText), LibrarySeal(key).info == info else {
+            return "This isn’t the recovery key of this library. It has 52 letters and numbers. If you saved more than one, try the others."
+        }
+        do { try keep(key) } catch { return Self.plain(error) }
+        // Like opening it for the first time: on another Mac its folder has another path.
+        if let problem = await openLibrary(store.folder) { return LibraryAwayView.explain(problem).text }
+        return nil
+    }
+
+    /// Saves a key in the Keychain and makes sure that it can be read again.
+    private func keep(_ key: LibraryKey) throws {
+        let place = libraryKeys(key.id)
+        try place.save(key.recoveryText)
+        guard try place.read() == key.recoveryText else { throw LibraryStore.MoveFailure(text: "The Keychain didn’t keep the key. Unlock your Mac’s login keychain, then try again.") }
+    }
+
+    static func askOwner() async -> Bool {
+        guard !ComfyOutputOrgApp.isTesting else { return false }
+        return (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "show the library’s recovery key")) ?? false
     }
 
     /// Uses a library that is already in a folder, or with nil the one in the app's own folder. Nothing is moved.
@@ -135,13 +181,14 @@ extension AppModel {
     /// The whole flow: copy, check, switch, then the cleanup the user agreed to. Until the switch, the library in use isn't changed.
     func moveLibrary(_ move: LibraryMove) async {
         librarySummary = nil
+        let done = move.newKey == nil ? "moved" : "encrypted"
         if job != nil, move.stopsJob { stopJob() }
         while job != nil { try? await Task.sleep(for: .milliseconds(100)) }
         guard phase == .ready, !location.isFixed else {
-            librarySummary = LibrarySummary(title: "The library wasn’t moved", lines: ["It isn’t open right now. The main window shows why."], isProblem: true)
+            librarySummary = LibrarySummary(title: "The library wasn’t \(done)", lines: ["It isn’t open right now. The main window shows why."], isProblem: true)
             return
         }
-        job = Job(title: "Moving the library", step: "getting ready")
+        job = Job(title: move.newKey == nil ? "Moving the library" : "Encrypting the library", step: "getting ready")
         phase = .moving
         libraryWatch?.cancel()
         await quiet()
@@ -150,18 +197,25 @@ extension AppModel {
 
         var summary: LibrarySummary
         do {
+            if let key = move.newKey { try keep(key) }  // before there is anything that needs it
+            newKey = move.newKey
             summary = try await switchLibrary(move)
         } catch {
+            newKey = nil
+            if let key = move.newKey { try? libraryKeys(key.id).remove() }
             let wasStopped = error is Stopped || job?.isStopping == true
             store.clearInterruptedMove()
             await start()
             job = nil
-            librarySummary = LibrarySummary(title: wasStopped ? "Stopped" : "The library wasn’t moved",
-                                            lines: [wasStopped ? "Your library is as it was." : (error as? LibraryStore.MoveFailure)?.text ?? Self.plain(error)], isProblem: true)
+            librarySummary = LibrarySummary(title: wasStopped ? "Stopped" : "The library wasn’t \(done)",
+                                            lines: [wasStopped ? "Your library is as it was." : (error as? LibraryStore.MoveFailure)?.text ?? Self.plain(error)]
+                                                + (move.newKey == nil ? [] : ["The recovery key you saved opens nothing. The next try makes a new one."]), isProblem: true)
             return announce()
         }
 
         // The new library is in use from here on. Nothing below can undo that.
+        if let key = move.newKey { seal = LibrarySeal(key) }
+        newKey = nil
         location = location.with(library: store.folder)
         saveBorrowed()
         await start()
@@ -178,7 +232,7 @@ extension AppModel {
         if let old = summary.replaced {
             if move.trashesOld { trashOldLibrary(old, into: &summary) } else { summary.lines.append("The old copy is still at \(old.folder).") }
         }
-        if isLibraryEncrypted { summary.lines.append("It is encrypted, so sidecar files are no longer saved.") }
+        if isLibraryEncrypted { summary.lines.append("Sidecar files are no longer saved, because they are plain text.") }
         if move.trashesSidecars { await trashSidecars(into: &summary) }
         job = nil
         finish(&summary)
@@ -200,14 +254,14 @@ extension AppModel {
         }
         func checkStop() throws { if job?.isStopping == true { throw Stopped() } }
 
-        if let problem = moveProblem(move.folder, needing: neededSpace) { throw LibraryStore.MoveFailure(text: problem) }
+        if let problem = move.newKey == nil ? moveProblem(move.folder, needing: neededSpace) : encryptProblem { throw LibraryStore.MoveFailure(text: problem) }
         // Until the switch, nothing else can save to the library, such as the engine in Terminal. Reading still works.
-        let hold = try SQLiteConnection(path: location.database.path)
+        let hold = try SQLiteConnection(path: location.database.path, key: seal?.database)
         try hold.execute("BEGIN IMMEDIATE")
         libraryHold = hold
         defer { hold.close(); libraryHold = nil }
 
-        let draft = try await store.draft(in: move.folder)
+        let draft = try await store.draft(in: move.newKey == nil ? move.folder : encryptParent, seal: move.newKey.map { LibrarySeal($0).info } ?? seal?.info)
         try checkStop()
         let paths = ["--to", draft.incoming.path, "--opens-at", (draft.final ?? store.home).path]
         _ = try await part("copying", ["copy-library"] + paths)
@@ -219,7 +273,7 @@ extension AppModel {
         let old = store.leftover()
         let setAside = try await store.adopt(draft, replacing: old)
         try? await store.reached(.switched)
-        var summary = LibrarySummary(title: "Your library was moved", lines: [
+        var summary = LibrarySummary(title: move.newKey == nil ? "Your library was moved" : "Your library is encrypted", lines: [
             "It is at \(store.folder.path).",
             "Copied and checked: \(Self.count(copied["images"]?.int ?? 0, "image")), \(Self.count(copied["reviews"]?.int ?? 0, "review")) and \(Self.count(copied["source_photos"]?.int ?? 0, "source photo")).",
         ])
@@ -228,9 +282,18 @@ extension AppModel {
         return summary
     }
 
+    /// The encrypted copy is made beside the library, on the same drive.
+    private var encryptParent: URL? { store.isMoved ? location.library.deletingLastPathComponent() : nil }
+
+    /// Why the library can't be encrypted, or nil when it can.
+    var encryptProblem: String? {
+        if seal != nil { return "The library is already encrypted." }
+        return LibraryPlace.problem(with: encryptParent ?? store.home, needing: neededSpace)
+    }
+
     /// Why the library can't be moved to a folder, or nil when it can.
     func moveProblem(_ folder: URL?, needing bytes: Int64) -> String? {
-        guard let folder else { return store.isMoved ? LibraryPlace.problem(with: store.home, needing: bytes) : "The library is already there." }
+        guard let folder else { return !store.isAtHome ? LibraryPlace.problem(with: store.home, needing: bytes) : "The library is already there." }
         let place = LibraryStore.real(folder).path
         for own in [store.home, location.library] {
             let own = LibraryStore.real(own).path
@@ -297,10 +360,7 @@ extension AppModel {
 
     /// How many sidecars there are. Has its own engine, so it works while images are analyzed. It only looks at names.
     func countSidecars() async -> Int? {
-        var environment = ProcessInfo.processInfo.environment
-        environment["IMAGEORG_HOME"] = location.home.path
-        guard let events = try? await EngineClient().run(["--db", location.database.path, "trash-sidecars", "--count"],
-                                                         executable: EngineLocation.executable(in: engineDirectory), environment: environment) else { return nil }
+        guard let events = try? await launch(["trash-sidecars", "--count"], on: EngineClient()) else { return nil }
         var found: Int?
         do { for try await case .result(let value) in events { found = value["found"]?.int } } catch { return nil }
         return found
@@ -320,8 +380,9 @@ extension AppModel {
     // MARK: Small files and settings that name images
 
     /// Lists and plans for the engine. With a moved library, or in this user's private temporary folder.
+    /// They are plain text for as long as they exist, so never in the folder of an encrypted library.
     var workFolder: URL {
-        guard store.isMoved else { return URL.temporaryDirectory }
+        guard store.isMoved, seal == nil else { return URL.temporaryDirectory }
         let folder = location.library.appending(path: "work")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         return folder
@@ -340,10 +401,14 @@ extension AppModel {
         }
     }
 
-    private var borrowedFile: URL { location.library.appending(path: "borrowed.json") }
+    private var borrowedFile: URL { location.library.appending(path: seal == nil ? "borrowed.json" : "borrowed\(LibrarySeal.ending)") }
 
     private func loadBorrowed() {
-        borrowed = store.isMoved ? (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: borrowedFile))) ?? [:]
+        func read() throws -> [String: String] {
+            let data = try Data(contentsOf: borrowedFile)
+            return try JSONDecoder().decode([String: String].self, from: seal?.open(data, name: borrowedFile.lastPathComponent) ?? data)
+        }
+        borrowed = store.isMoved ? (try? read()) ?? [:]
             : defaults.object(forKey: "borrowedFromCloud") as? [String: String] ?? [:]
     }
 
@@ -351,7 +416,8 @@ extension AppModel {
     func saveBorrowed() {
         guard store.isMoved else { return defaults.set(borrowed, forKey: "borrowedFromCloud") }
         defaults.removeObject(forKey: "borrowedFromCloud")
-        try? JSONEncoder().encode(borrowed).write(to: borrowedFile, options: .atomic)
+        guard let data = try? JSONEncoder().encode(borrowed) else { return }
+        try? (seal?.seal(data, name: borrowedFile.lastPathComponent) ?? data).write(to: borrowedFile, options: .atomic)
     }
 
     struct OrganizeChoice: Equatable, Sendable {

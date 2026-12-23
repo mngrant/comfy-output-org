@@ -54,18 +54,23 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 ## Moving the library
 The library holds your prompts, descriptions, grades, reviews, copies of your source photos and small previews of your images. To keep it somewhere else, open **Settings > Library**, choose **Move Library…** and pick a folder, a connected drive, or a disk image you have opened. The app copies the library into a folder named `Comfy Output Org Library`, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. The old copy then goes to the Trash, unless you untick that.
 
-**To protect it with a password,** move it to an encrypted drive or an encrypted disk image:
-
-1. In Disk Utility, choose File > New Image > Blank Image. Choose an encryption and a size with room to grow, and keep the password safe. Without it, nobody can open the library.
-2. Open the image, then move the library there.
-3. Empty the Trash. Backups such as Time Machine may still hold older copies.
-
 Good to know:
 - Open the drive or image before the app, and quit the app before you eject it. If it isn't there, the app says so, waits, and continues when it appears. It never starts an empty library instead.
-- While the drive or image is open, the library can be read like any other file.
-- Your original images stay where they are and aren't encrypted. ComfyUI also saves the prompt inside most images. Sidecar files are plain text beside your images. They are turned off while the library is on an encrypted drive or image, and the same sheet can move existing ones to the Trash.
+- Your original images stay where they are and aren't encrypted. ComfyUI also saves the prompt inside most images. Sidecar files are plain text beside your images. They are turned off while the library, its drive or its disk image is encrypted, and the same sheet can move existing ones to the Trash.
 - iCloud Drive, other synced folders and network drives are refused, because they can damage the library.
 - To use the library on another Mac, or after you renamed its folder, choose **Open…** in Settings > Library.
+
+## Encrypting the library
+A new library is made of ordinary files: anyone who can open your files can browse the source photo copies and previews, and read the prompts. An encrypted drive only helps while it is ejected. To close the library itself, open **Settings > Library** and choose **Encrypt Library…**
+
+- **What is encrypted:** the library file with all prompts, notes and grades, the source photo copies, the previews, and their names. In Finder the folder shows only files that nothing can open, also while its drive is connected.
+- **What isn't:** your images and source photos in their own folders, and sidecar files you keep. Outside the library folder, the app's settings remember where the library is. While you use Organize, a temporary list of file names is in your user account's private temporary folder.
+- **The key** is random and stays in this Mac's Keychain, so there is no password to type. Save the **recovery key** that the sheet shows, for example in a password manager. You need it if the Keychain loses the key, or to open the library on another Mac. If both are lost, nobody can open the library again.
+- The app makes an encrypted copy, compares it with your library, and only then switches to it. The old, readable library goes to the Trash. **Empty the Trash to finish.** Backups such as Time Machine may still hold older copies.
+- An encrypted library can be moved like any other and stays encrypted. There is no button to turn encryption off.
+- Engine commands in Terminal don't work on an encrypted library, because only the app has the key.
+
+The database uses [SQLCipher](https://www.zetetic.net/sqlcipher/) (BSD license, © Zetetic LLC), and the other files AES-256-GCM from Apple's CryptoKit and Python's [cryptography](https://cryptography.io). Xcode downloads SQLCipher the first time you open the project.
 
 ## Improving likeness coverage
 ComfyUI saves only the *filename* of each source photo. Add the folders holding your source photos under **Source Photos** in the sidebar; images are matched right away. Images analyzed before that need Analyze > Analyze Selection Again to get a likeness grade. Comfy Cloud renames source photos to a fingerprint of their contents (64 letters and numbers). The app recognizes those photos by their contents, whatever they are called on your Mac, so the first Refresh after adding a folder reads every photo in it once. Photos that are only in iCloud, or that were edited since, can't be matched this way.
@@ -74,7 +79,7 @@ ComfyUI saves only the *filename* of each source photo. Add the folders holding 
 
 To see a source photo, select an image, or group by Source Image. **Show in Finder** opens the original.
 
-Matched photos are copied to the `sources` folder next to the library file, so later cleanups do not break the match.
+Matched photos are copied to the `sources` folder next to the library file, so later cleanups do not break the match. In an encrypted library those copies are encrypted, so **Show in Finder** needs the original.
 
 ## Saved previews
 The app saves a small copy of each image, up to 1024 pixels, as you browse and analyze. The grid then shows it faster, and images that are only in iCloud show without fetching anything. The viewer still opens the original when it is on this Mac.

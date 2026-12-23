@@ -109,7 +109,7 @@ struct ViewerView: View {
                 ImagePane(path: path, status: .present, version: 0, name: "\(source.role.label), \(source.name)",
                           issues: [], zoom: .constant(ZoomState()))
                     .overlay(alignment: .bottomLeading) { PaneCaption(text: "\(source.role.label): \(source.name)") }
-                    .contextMenu { Button("Show in Finder") { source.showInFinder() } }
+                    .contextMenu { if source.finderPath != nil { Button("Show in Finder") { source.showInFinder() } } }
             } else {
                 ContentUnavailableView("No source photo to show", systemImage: "person.crop.square.badge.questionmark",
                                        description: Text(sourceProblem(detail)))
@@ -281,7 +281,7 @@ struct ImagePane: View {
         }
         .task(id: Request(path: path, status: status, version: version)) {
             do {
-                let loaded = try await ImageStore.shared.full(path: path, status: status, version: version, saved: id.map(model.savedPreview))
+                let loaded = try await ImageStore.shared.full(path: path, status: status, version: version, saved: id.map(model.savedPreview), seal: model.seal)
                 try Task.checkCancellation()
                 image = loaded
                 failure = nil

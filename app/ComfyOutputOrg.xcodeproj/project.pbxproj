@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		A10000000000000000000B01 /* schema.sql in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000F03 /* schema.sql */; };
+		A10000000000000000000B02 /* SQLCipher in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000802 /* SQLCipher */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -46,6 +47,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000B02 /* SQLCipher in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -115,6 +117,9 @@
 				A10000000000000000000201 /* ComfyOutputOrg */,
 			);
 			name = ComfyOutputOrg;
+			packageProductDependencies = (
+				A10000000000000000000802 /* SQLCipher */,
+			);
 			productName = ComfyOutputOrg;
 			productReference = A10000000000000000000F01 /* ComfyOutputOrg.app */;
 			productType = "com.apple.product-type.application";
@@ -168,6 +173,9 @@
 			);
 			mainGroup = A10000000000000000000401;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A10000000000000000000801 /* XCRemoteSwiftPackageReference "SQLCipher.swift" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A10000000000000000000402 /* Products */;
 			projectDirPath = "";
@@ -359,6 +367,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		A10000000000000000000801 /* XCRemoteSwiftPackageReference "SQLCipher.swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sqlcipher/SQLCipher.swift";
+			requirement = {
+				kind = exactVersion;
+				version = 4.22.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A10000000000000000000802 /* SQLCipher */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000801 /* XCRemoteSwiftPackageReference "SQLCipher.swift" */;
+			productName = SQLCipher;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A10000000000000000000001 /* Project object */;
 }

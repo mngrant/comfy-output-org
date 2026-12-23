@@ -176,8 +176,17 @@ final class AppModel {
     var location: LibraryLocation
     let store: LibraryStore
     @ObservationIgnored let previews = PreviewStore()
-    /// The library is on an encrypted drive or disk image. Then no sidecars are saved, because they are plain text.
-    var isLibraryEncrypted = false
+    /// Opens the library when the app encrypted it. Nil for a plain one.
+    var seal: LibrarySeal?
+    /// The key of the encrypted copy that is being made.
+    @ObservationIgnored var newKey: LibraryKey?
+    let libraryKeys: @Sendable (_ id: String) -> any KeyStore
+    /// Asks for Touch ID or the Mac's password before the recovery key is shown.
+    @ObservationIgnored var confirmOwner: () async -> Bool = AppModel.askOwner
+    /// Only the drive or disk image is encrypted, so anything can read the library while that is open.
+    var isOnEncryptedDrive = false
+    /// Then no sidecars are saved, because they are plain text.
+    var isLibraryEncrypted: Bool { seal != nil || isOnEncryptedDrive }
     /// Keeps everything else from saving to the library while it is copied and replaced.
     @ObservationIgnored var libraryHold: SQLiteConnection?
     /// What the last move of the library did.
@@ -193,8 +202,10 @@ final class AppModel {
     /// Reviews changed while a reload was running. They win over what the reload read.
     @ObservationIgnored private var freshReviews: [Int64: Review] = [:]
 
-    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard, keys: any KeyStore = KeychainKeyStore()) {
+    init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard, keys: any KeyStore = KeychainKeyStore(),
+         libraryKeys: @escaping @Sendable (String) -> any KeyStore = { KeychainKeyStore.library($0) }) {
         rented = RentedGPU(keys: keys)
+        self.libraryKeys = libraryKeys
         self.location = location
         store = LibraryStore(home: location.home)
         self.defaults = defaults
@@ -224,17 +235,17 @@ final class AppModel {
         }
         do {
             do {
-                database = try LibraryDatabase(path: location.database.path)
+                database = try LibraryDatabase(path: location.database.path, key: seal?.database)
             } catch LibraryDatabase.OpenFailure.notInitialized {
                 guard await createLibrary() else { return }
-                database = try LibraryDatabase(path: location.database.path)
+                database = try LibraryDatabase(path: location.database.path, key: seal?.database)
             }
             await CloudPreviews.shared.whenPaused { [weak self] in
                 self?.notice = Notice(text: "iCloud previews are paused until you reopen the app, because macOS was downloading full images to make them.",
                                       isProblem: true)
             }
             // `IMAGEORG_DB` can name one of several libraries in a folder, and those would mix up their previews.
-            if !location.isFixed { await previews.open(location.library) }
+            if !location.isFixed { await previews.open(location.library, seal: seal) }
             await reload()
             if isLibraryEncrypted {
                 setSetting("sidecar_location", "off")  // in the library, so the engine follows it in Terminal too
@@ -674,13 +685,18 @@ final class AppModel {
     @ObservationIgnored private var jobReachedAnImage = false
 
     private func startEngine(_ arguments: [String]) async throws -> AsyncThrowingStream<EngineEvent, any Error> {
-        try await launch(arguments, on: engine, input: arguments.contains("--remote") ? rented.analyzeInput : nil)
+        try await launch(arguments, on: engine, keys: arguments.contains("--remote") ? rented.analyzeKeys : [:])
     }
 
-    func launch(_ arguments: [String], on engine: EngineClient, input: Data?) async throws -> AsyncThrowingStream<EngineEvent, any Error> {
+    /// Keys go to the engine as one line on its standard input, never as arguments or variables, which other programs can see.
+    func launch(_ arguments: [String], on engine: EngineClient, keys: [String: String] = [:]) async throws -> AsyncThrowingStream<EngineEvent, any Error> {
         // The engine keeps models and source copies in its home folder, so it must use the same one as the app.
         var environment = ProcessInfo.processInfo.environment
         environment["IMAGEORG_HOME"] = location.home.path
+        var keys = keys
+        keys["library_key"] = seal?.key.hex
+        keys["new_library_key"] = newKey?.hex
+        let input = keys.isEmpty ? nil : try JSONEncoder().encode(keys) + Data("\n".utf8)
         return try await engine.run(["--db", location.database.path] + arguments,
                                     executable: EngineLocation.executable(in: engineDirectory), environment: environment, input: input)
     }
@@ -1317,7 +1333,8 @@ final class AppModel {
 
     struct PlanFailure: Error { let text: String }
 
-    private var planFile: URL { workFolder.appending(path: "imageorg-plan-\(ProcessInfo.processInfo.processIdentifier).json") }
+    @ObservationIgnored private let planName = "imageorg-plan-\(UUID().uuidString).json"
+    private var planFile: URL { workFolder.appending(path: planName) }
 
     func applyPlan() async {
         if let plan = try? OrganizePlan.load(planFile) {

@@ -50,10 +50,10 @@ struct TestLibrary {
     func text(_ name: String) -> String { (try? String(contentsOf: folder.appending(path: name), encoding: .utf8)) ?? "" }
 
     @MainActor
-    func model(keys: any KeyStore = MemoryKeyStore()) -> AppModel {
+    func model(keys: any KeyStore = MemoryKeyStore(), ring: MemoryKeyRing = MemoryKeyRing()) -> AppModel {
         let defaults = MemoryDefaults()
         defaults.set(engine.path, forKey: EngineLocation.defaultsKey)
-        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys)
+        return AppModel(location: LibraryLocation(environment: ["IMAGEORG_HOME": folder.path]), defaults: defaults, keys: keys, libraryKeys: ring.store)
     }
 }
 
@@ -68,6 +68,32 @@ final class MemoryKeyStore: KeyStore, @unchecked Sendable {
     func read() -> String? { lock.withLock { key } }
     func save(_ key: String) { lock.withLock { self.key = key } }
     func remove() { lock.withLock { key = nil } }
+}
+
+/// Stands in for the Keychain where it holds the keys of encrypted libraries.
+final class MemoryKeyRing: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stores: [String: MemoryKeyStore] = [:]
+    var refuses = false
+
+    struct Refusing: KeyStore {
+        struct Refused: Error, LocalizedError { var errorDescription: String? { "The Keychain said no." } }
+        var hasKey: Bool { false }
+        func read() throws -> String? { throw Refused() }
+        func save(_ key: String) throws { throw Refused() }
+        func remove() throws { throw Refused() }
+    }
+
+    func store(_ id: String) -> any KeyStore {
+        lock.withLock {
+            if refuses { return Refusing() }
+            if stores[id] == nil { stores[id] = MemoryKeyStore() }
+            return stores[id]!
+        }
+    }
+
+    var ids: [String] { lock.withLock { stores.filter { $0.value.hasKey }.map(\.key) } }
+    func empty() { lock.withLock { stores = [:] } }
 }
 
 /// Preferences that are never written to disk, so tests leave nothing in ~/Library/Preferences.

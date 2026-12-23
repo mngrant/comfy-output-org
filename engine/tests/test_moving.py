@@ -118,7 +118,7 @@ def test_a_drive_pulled_out_during_work_is_explained(tmp_path, plain, events, mo
 
     def pulled(*_):
         shutil.move(to, tmp_path / "gone")
-        raise sqlite3.OperationalError("disk I/O error")
+        raise relocate.sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(cli.relocate, "settle", pulled)
     assert cli.main(["init"]) == 1 and "was closed" in events()[-1]["message"]
