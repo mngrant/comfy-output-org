@@ -7,6 +7,7 @@ struct LibrarySettings: View {
     @State private var isCleaning = false
     @State private var isLeaving = false
     @State private var problem: LibraryProblem?
+    @State private var sidecars: Int?
 
     struct MoveRequest: Identifiable {
         /// Back to the app's own folder on this Mac.
@@ -14,6 +15,10 @@ struct LibrarySettings: View {
         var id: Bool { isHome }
     }
 
+    /// Counts again when a job ends, because it may have written or removed some.
+    private struct CountKey: Equatable { let isReady: Bool; let isBusy: Bool; let place: String }
+
+    private var isAway: Bool { if case .away = model.phase { true } else { false } }
     private var isBlocked: Bool { model.phase != .ready || model.location.isFixed }
 
     var body: some View {
@@ -22,6 +27,11 @@ struct LibrarySettings: View {
                 LabeledContent("Location") {
                     let path = model.store.record?.folder ?? model.location.library.path
                     Text(path).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(path)
+                }
+                if !isAway {
+                    LabeledContent("Encryption") {
+                        Label(model.isLibraryEncrypted ? "Encrypted" : "Not encrypted", systemImage: model.isLibraryEncrypted ? "lock.fill" : "lock.open")
+                    }
                 }
                 HStack {
                     Spacer()
@@ -51,6 +61,15 @@ struct LibrarySettings: View {
                 }
                 .disabled(model.job != nil)
                 Section {
+                    Picker("Save sidecar files", selection: settingBinding(model, "sidecar_location")) {
+                        Text("Beside each image").tag("beside")
+                        Text("In a hidden folder").tag("hidden")
+                        Text("Don’t save").tag("off")
+                    }
+                    .disabled(model.isLibraryEncrypted)
+                    if let sidecars, sidecars > 0 {
+                        LabeledContent("On disk now", value: "\(AppModel.count(sidecars, "sidecar file")), in plain text")
+                    }
                     if !model.store.leftovers.isEmpty { Text("An earlier copy of your library is still on disk.") }
                     HStack {
                         Text("Move sidecar files\(model.store.leftovers.isEmpty ? "" : " or the earlier copy") to the Trash.")
@@ -58,7 +77,9 @@ struct LibrarySettings: View {
                         Button("Clean Up…") { isCleaning = true }.disabled(model.job != nil)
                     }
                 } footer: {
-                    Text("Sidecars are plain text files with the prompt, notes and grade. A file goes only if the library holds the same content.")
+                    Text(model.isLibraryEncrypted
+                         ? "Off, because the library is encrypted and sidecars are plain text. Prompts, grades and reviews are saved only in the library."
+                         : "Prompts, grades and reviews are always saved in the library. Sidecars are extra copies of them as plain text files that travel with your images. Anyone who can open the folder can read them.")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -67,6 +88,9 @@ struct LibrarySettings: View {
             }
         }
         .formStyle(.grouped)
+        .task(id: CountKey(isReady: !isBlocked, isBusy: model.job != nil, place: model.setting("sidecar_location"))) {
+            if !isBlocked, model.job == nil { sidecars = await model.countSidecars() }
+        }
         .sheet(item: $move) { LibraryMoveSheet(isHome: $0.isHome) }
         .sheet(isPresented: $isCleaning) { CleanUpSheet() }
         .leavingLibrary($isLeaving) { open(nil) }
@@ -81,8 +105,11 @@ struct LibrarySettings: View {
 
     private var explanation: String {
         if model.location.isFixed { return "The library’s place is set by IMAGEORG_DB, so it can’t be moved here." }
-        if case .away = model.phase { return "The library can’t be reached. The main window shows why." }
-        return "The library holds prompts, descriptions, notes, grades and copies of source photos. Your images stay where they are. To protect the library with a password, move it to an encrypted drive, or to an encrypted disk image you made in Disk Utility. While that drive or image is open, the library can be read like any other file."
+        if isAway { return "The library can’t be reached. The main window shows why." }
+        let holds = "The library holds prompts, descriptions, notes, grades and copies of source photos. "
+        return holds + (model.isLibraryEncrypted
+            ? "It is locked when you eject its drive or disk image, and readable while that is open. Your images themselves aren’t part of it."
+            : "Anyone who can open your files can read it. To lock it with a password, move it to an encrypted drive, or to an encrypted disk image you made in Disk Utility. Your images stay where they are.")
     }
 }
 
@@ -115,6 +142,7 @@ struct LibraryMoveSheet: View {
     @State private var folder: URL?
     @State private var trashesOld = true
     @State private var trashesSidecars = false
+    @State private var isEncrypted = false
     @State private var stopsJob = false
     @State private var sidecars: Int?
     @State private var isRunning = false
@@ -173,8 +201,8 @@ struct LibraryMoveSheet: View {
                 Text("After the copy is checked").font(.headline)
                 Toggle("Move the old copy to the Trash", isOn: $trashesOld)
                 if let sidecars, sidecars > 0 {
-                    Toggle("Move \(AppModel.count(sidecars, "sidecar file")) to the Trash and stop saving them", isOn: $trashesSidecars)
-                    Text("Sidecars are plain text files beside your images, with the prompt, notes and grade. An encrypted place for the library doesn’t protect them.").foregroundStyle(.secondary)
+                    Toggle("Move \(AppModel.count(sidecars, "sidecar file")) to the Trash\(isEncrypted ? "" : " and stop saving them")", isOn: $trashesSidecars)
+                    Text("Sidecars are plain text files beside your images, with the prompt, notes and grade. \(isEncrypted ? "New ones aren’t saved while the library is encrypted. The ones you keep can still be read." : "The library has the same information.")").foregroundStyle(.secondary)
                 }
             }
             if let job = model.job {
@@ -199,12 +227,17 @@ struct LibraryMoveSheet: View {
                 Text(folder?.path ?? "No folder chosen").foregroundStyle(folder == nil ? .secondary : .primary).lineLimit(1).truncationMode(.middle).help(folder?.path ?? "")
                 Spacer()
                 Button("Choose…") {
-                    if let url = model.chooseFolders(prompt: "Choose", message: "Choose a folder, a connected drive, or a disk image you have opened.", multiple: false).first { folder = url }
+                    if let url = model.chooseFolders(prompt: "Choose", message: "Choose a folder, a connected drive, or a disk image you have opened.", multiple: false).first {
+                        folder = url
+                        isEncrypted = LibraryPlace.isEncrypted(url)
+                        trashesSidecars = isEncrypted  // still only a suggestion: the box can be unticked
+                    }
                 }
             }
             if let problem {
                 warning(problem)
             } else if let folder {
+                Label(isEncrypted ? "This place is encrypted." : "This place isn’t encrypted.", systemImage: isEncrypted ? "lock.fill" : "lock.open")
                 Text("A folder named “\(LibraryStore.folderName)” is made there.").foregroundStyle(.secondary)
                 if folder.path.hasPrefix("/Volumes/") {
                     Text("Connect this drive or open this disk image before you open the app, and quit the app before you eject it.").foregroundStyle(.secondary)

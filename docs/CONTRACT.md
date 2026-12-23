@@ -75,7 +75,7 @@ PLAN.json: `{"version":1,"template":"…","dest":"/…","moves":[{"image_id":1,"
 Template tokens: `{subject} {model} {family} {date} {month} {source} {prompt} {lora} {grade} {verdict} {decision} {workflow}`, nested with `/`, e.g. `{subject}/{model}/{date}`. Missing values become `Unknown …`. Unsafe filename characters are replaced. Name collisions get ` (2)`; nothing is ever overwritten.
 
 ## Sidecar
-`IMAGE.png.imageorg.json` beside the image. Setting `sidecar_location` = `off` (written into every new library) | `beside` (what an older library without this setting means) | `hidden` (`.imageorg/` in the same folder). Written after analyze/apply/sidecars; travels with the image on move and trash.
+`IMAGE.png.imageorg.json` beside the image. Setting `sidecar_location` = `off` (written into every new library) | `beside` (what an older library without this setting means) | `hidden` (`.imageorg/` in the same folder). Written after analyze/apply/sidecars; travels with the image on move and trash. While the library is on an encrypted volume (`volumeIsEncryptedKey`), the app sets it to `off` and doesn't let it be changed.
 Fields: `schema:1, image{filename,sha256,width,height}, generation{model,family,loras[],seed,steps,cfg,sampler,scheduler,positive_prompt,negative_prompt}, sources[{filename,role,match_status}], grouping{subject,source,prompt_group,prompt_label,workflow_sig}, analysis{…analyses columns except raw_json…,issues[]}, review{decision,rating,notes}`.
 
 ## Settings (`settings` table; engine applies defaults)

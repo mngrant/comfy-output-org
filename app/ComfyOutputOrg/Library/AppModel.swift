@@ -156,6 +156,8 @@ final class AppModel {
     /// Changes when the library is moved or another is opened.
     var location: LibraryLocation
     let store: LibraryStore
+    /// The library is on an encrypted drive or disk image. Then no sidecars are saved, because they are plain text.
+    var isLibraryEncrypted = false
     /// Keeps everything else from saving to the library while it is copied and replaced.
     @ObservationIgnored var libraryHold: SQLiteConnection?
     /// What the last move of the library did.
@@ -211,6 +213,10 @@ final class AppModel {
                                       isProblem: true)
             }
             await reload()
+            if isLibraryEncrypted {
+                setSetting("sidecar_location", "off")  // in the library, so the engine follows it in Terminal too
+                await finishWrites()
+            }
             phase = .ready  // only now: until the settings are read, the defaults would apply, and those save sidecars
             if needsRegrade { scheduleBackgroundWork() }  // levels changed just before the last quit
             if !borrowed.isEmpty { Task { await returnLeftovers() } }  // the app quit during an iCloud analysis
@@ -1321,7 +1327,9 @@ final class AppModel {
 
     func writeSidecars(_ ids: [Int64]?) {
         guard setting("sidecar_location") != "off" else {
-            alert = AlertMessage(title: "Sidecar files are turned off", text: "To write them, first choose where to save them in Settings > General. Anyone who can open that folder can read them.")
+            alert = AlertMessage(title: "Sidecar files are turned off", text: isLibraryEncrypted
+                ? "The library is encrypted, and sidecars are plain text that anyone who can open the folder can read. Everything in them is saved in the library."
+                : "To write them, first choose where to save them in Settings > Library. Anyone who can open that folder can read them.")
             return
         }
         Task {

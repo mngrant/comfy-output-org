@@ -63,7 +63,7 @@ The library holds your prompts, descriptions, grades, reviews and copies of your
 Good to know:
 - Open the drive or image before the app, and quit the app before you eject it. If it isn't there, the app says so, waits, and continues when it appears. It never starts an empty library instead.
 - While the drive or image is open, the library can be read like any other file.
-- Your images stay where they are and aren't encrypted. ComfyUI also saves the prompt inside most images. Sidecar files are plain text beside your images; the same sheet can move them to the Trash.
+- Your images stay where they are and aren't encrypted. ComfyUI also saves the prompt inside most images. Sidecar files are plain text beside your images. They are turned off while the library is on an encrypted drive or image, and the same sheet can move existing ones to the Trash.
 - iCloud Drive, other synced folders and network drives are refused, because they can damage the library.
 - To use the library on another Mac, or after you renamed its folder, choose **Open…** in Settings > Library.
 

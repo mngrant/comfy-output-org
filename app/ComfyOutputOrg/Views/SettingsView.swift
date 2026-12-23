@@ -36,21 +36,11 @@ private struct GeneralSettings: View {
                 }
             }
             Section {
-                Picker("Save sidecar files", selection: settingBinding(model, "sidecar_location")) {
-                    Text("Beside each image").tag("beside")
-                    Text("In a hidden folder").tag("hidden")
-                    Text("Don’t save").tag("off")
-                }
-            } footer: {
-                Text("A sidecar is a small text file with the prompt, grade, issues and your review. It moves with its image, and anyone who can open the folder can read it.")
-                    .foregroundStyle(.secondary)
-            }
-            Section {
                 Toggle("Keep copies of source photos", isOn: Binding(
                     get: { model.setting("keep_source_copies") == "1" },
                     set: { model.setSetting("keep_source_copies", $0 ? "1" : "0") }))
             } footer: {
-                Text("Copies are kept in the library on this Mac, so likeness can still be graded if the original is moved.")
+                Text("Copies are kept with the library, so likeness can still be graded if the original is moved.")
                     .foregroundStyle(.secondary)
             }
         }
@@ -60,7 +50,7 @@ private struct GeneralSettings: View {
 }
 
 @MainActor
-private func settingBinding(_ model: AppModel, _ key: String) -> Binding<String> {
+func settingBinding(_ model: AppModel, _ key: String) -> Binding<String> {
     Binding(get: { model.setting(key) }, set: { model.setSetting(key, $0) })
 }
 

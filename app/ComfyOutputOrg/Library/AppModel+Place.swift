@@ -29,7 +29,11 @@ extension AppModel {
 
     /// Finds the library file. False when it can't be used, and then the screen says why.
     func findLibraryFile() -> Bool {
-        guard !location.isFixed else { loadBorrowed(); return true }
+        guard !location.isFixed else {
+            isLibraryEncrypted = LibraryPlace.isEncrypted(location.library)
+            loadBorrowed()
+            return true
+        }
         do throws(LibraryProblem) {
             try store.readRecord()
             // The library can be open twice. Then the other copy may be in the middle of a move.
@@ -40,6 +44,7 @@ extension AppModel {
             return false
         }
         location = location.with(library: store.folder)
+        isLibraryEncrypted = LibraryPlace.isEncrypted(location.library)
         clearWorkFiles()
         loadBorrowed()
         watchLibrary()
@@ -171,6 +176,7 @@ extension AppModel {
         if let old = summary.replaced {
             if move.trashesOld { trashOldLibrary(old, into: &summary) } else { summary.lines.append("The old copy is still at \(old.folder).") }
         }
+        if isLibraryEncrypted { summary.lines.append("It is encrypted, so sidecar files are no longer saved.") }
         if move.trashesSidecars { await trashSidecars(into: &summary) }
         job = nil
         finish(&summary)

@@ -39,6 +39,12 @@ enum LibraryPlace {
         return nil
     }
 
+    /// True when macOS says the drive or disk image is encrypted. The Mac's own disk says no, even with FileVault,
+    /// which is what matters here: that disk is unlocked for as long as someone is logged in.
+    static func isEncrypted(_ folder: URL) -> Bool {
+        (try? folder.resourceValues(forKeys: [.volumeIsEncryptedKey]).volumeIsEncrypted) ?? false
+    }
+
     static func facts(_ folder: URL) -> Facts? {
         let keys: Set<URLResourceKey> = [.volumeIsLocalKey, .volumeIsReadOnlyKey, .isUbiquitousItemKey, .isDirectoryKey, .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
         guard let values = try? folder.resourceValues(forKeys: keys), values.isDirectory == true else { return nil }

@@ -462,8 +462,8 @@ struct LibraryMoveTests {
         }
     }
 
-    /// The case this is for: an encrypted disk image that the user made and opened. Also a drive formatted for other systems.
-    @Test(.timeLimit(.minutes(2)), arguments: ["APFS", "ExFAT"]) func worksOnARealDiskImage(format: String) async throws {
+    /// The case this is for: an encrypted disk image that the user made and opened. Also plain ones, and drives formatted for other systems.
+    @Test(.timeLimit(.minutes(2)), arguments: ["APFS", "ExFAT"], [true, false]) func worksOnARealDiskImage(format: String, encrypted: Bool) async throws {
         try await scene { s in
             let image = s.base.appending(path: "user.dmg"), volume = s.drive
             func hdiutil(_ arguments: [String]) async throws -> Int32 {
@@ -481,14 +481,21 @@ struct LibraryMoveTests {
                     return process.terminationStatus
                 }.value
             }
-            let attach = ["attach", image.path, "-stdinpass", "-nobrowse", "-mountpoint", volume.path]
-            try #require(try await hdiutil(["create", image.path, "-size", "300m", "-fs", format, "-volname", "Private", "-encryption", "AES-256", "-stdinpass"]) == 0)
+            let attach = ["attach", image.path, "-nobrowse", "-mountpoint", volume.path] + (encrypted ? ["-stdinpass"] : [])
+            try #require(try await hdiutil(["create", image.path, "-size", "300m", "-fs", format, "-volname", "Private"] + (encrypted ? ["-encryption", "AES-256", "-stdinpass"] : [])) == 0)
             try #require(try await hdiutil(attach) == 0)
             do {
                 let model = s.model(), place = volume.appending(path: Self.name)
-                try await s.fill(model)
+                try await s.fill(model, sidecars: true)
+                #expect(!model.isLibraryEncrypted && s.exists(s.sidecar(2)))
                 await model.moveLibrary(LibraryMove(folder: volume, trashesOld: true))
                 try s.expectComplete(model, in: place, "\(String(describing: model.librarySummary))")
+                // Plain text isn't written beside an encrypted library, by the app or the engine. What is there stays until asked.
+                #expect(model.isLibraryEncrypted == encrypted && model.setting("sidecar_location") == (encrypted ? "off" : "beside"))
+                #expect(s.exists(s.sidecar(1)) && s.exists(s.sidecar(2)))
+                try FileManager.default.removeItem(at: s.sidecar(2))
+                #expect(await s.engineAlone(["sidecars", "--all"]) == "ok")
+                #expect(s.exists(s.sidecar(2)) == !encrypted)
                 model.review(ReviewChange(rating: 1), for: [try s.id(model, 3)], named: "Rating")
                 #expect(await s.engineAlone(["regrade"]) == "ok")
                 // After quitting it can be ejected at once, without force.
@@ -503,6 +510,7 @@ struct LibraryMoveTests {
                 #expect(model.item(try s.id(model, 3))?.review.rating == 1)
                 await model.moveLibrary(LibraryMove(trashesOld: false))
                 try s.expectComplete(model, in: s.home, "\(String(describing: model.librarySummary))")
+                #expect(!model.isLibraryEncrypted && model.setting("sidecar_location") == (encrypted ? "off" : "beside"))  // never turned on again by itself
             } catch {
                 _ = try? await hdiutil(["detach", volume.path, "-force"])
                 throw error
