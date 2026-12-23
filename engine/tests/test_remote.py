@@ -563,6 +563,14 @@ def test_a_crash_leaves_a_note_and_the_next_start_deletes_the_pod(runpod, conn, 
     assert rental.clean_up(API_KEY) == {"deleted": 0}
 
 
+def test_deleting_a_pod_needs_no_library(runpod, tmp_path, events):
+    pod_is(runpod)
+    (tmp_path / "broken.sqlite").write_bytes(b"not a library")
+    with standard_input({"api_key": API_KEY}):
+        assert cli.main(["--db", str(tmp_path / "broken.sqlite"), "remote", "stop"]) == 0
+    assert events()[-1]["deleted"] == 1 and deleted(runpod)
+
+
 def test_a_crash_before_the_id_was_known(runpod):
     pod_is(runpod)
     rental._write_note({**remote.read_note(), "id": None})

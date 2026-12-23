@@ -182,6 +182,7 @@ final class AppModel {
 
     func start() async {
         phase = .starting
+        Task { await rented.deleteLeftover() }  // doesn't need the library, and costs money until it is done
         if !FileManager.default.fileExists(atPath: location.database.path) {
             guard await createLibrary() else { return }
         }
@@ -197,7 +198,6 @@ final class AppModel {
                 self?.notice = Notice(text: "iCloud previews are paused until you reopen the app, because macOS was downloading full images to make them.",
                                       isProblem: true)
             }
-            Task { await rented.deleteLeftover() }
             await reload()
             if needsRegrade { scheduleBackgroundWork() }  // levels changed just before the last quit
             if !borrowed.isEmpty { Task { await returnLeftovers() } }  // the app quit during an iCloud analysis

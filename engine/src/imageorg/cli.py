@@ -120,11 +120,13 @@ def cmd_remote(conn, a) -> dict:
     """The pod itself. `run` keeps going until it is stopped, its standard input closes, or a limit is reached."""
     from .analysis import remote, rental
 
-    key, settings = remote.read_keys(), db.settings(conn)
+    key = remote.read_keys()
     if not key.get("api_key"):
         raise EngineError("There is no Runpod key yet. Add it in Settings.")
-    if a.action == "stop":  # works even when the feature has been turned off since
+    if a.action == "stop":  # needs no library, so a locked or damaged one can't keep a pod running
         return rental.clean_up(key["api_key"])
+    settings = db.settings(conn)
+    conn.close()  # a pod can take an hour, and the library's disk may have to be ejected
     if a.action == "check":
         return rental.check(key["api_key"], settings)
     if settings["remote_enabled"] != "1":
@@ -286,6 +288,8 @@ def run(a) -> dict | None:
     if a.command == "models":
         from . import analysis
         return {"models": analysis.list_vision_models()}
+    if a.command == "remote" and a.action == "stop":
+        return cmd_remote(None, a)
     conn = db.connect(a.db)
     try:
         match a.command:
