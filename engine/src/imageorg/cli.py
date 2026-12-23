@@ -5,13 +5,14 @@ import argparse
 import json
 import os
 import signal
+import sqlite3
 import sys
 import time
 import traceback
 from pathlib import Path
 
-from . import __version__, calibrate, db, indexer, organize, sidecar
-from .common import EngineError, emit
+from . import __version__, calibrate, db, indexer, organize, relocate, sidecar, tidy
+from .common import LOCKED, EngineError, emit, encrypted, mount_point
 
 _stop = False
 
@@ -203,7 +204,9 @@ def cmd_sidecars(conn, a) -> dict:
 
 def cmd_plan(conn, a) -> dict:
     p = organize.plan(conn, a.template, a.dest, db.read_ids(conn, a.ids_file), a.dedupe)
-    Path(a.out).write_text(json.dumps({k: p[k] for k in ("version", "template", "dest", "moves", "duplicates")}, ensure_ascii=False))
+    # It lists file names and subjects, so only this user can read it.
+    with open(a.out, "w", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
+        json.dump({k: p[k] for k in ("version", "template", "dest", "moves", "duplicates")}, f, ensure_ascii=False)
     return {"moves": len(p["moves"]), "duplicates": len(p["duplicates"]), "unchanged": p["unchanged"], "conflicts": p["conflicts"], "plan": os.path.abspath(a.out)}
 
 
@@ -247,6 +250,11 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("path")
     q.add_argument("--source", action="store_true", help="remove a source photo folder instead of a library folder")
     scope(add("sidecars"), required=False)
+    for name, text in (("copy-library", "copy the library to another folder and compare the two"), ("check-library", "compare a copy with the library again")):
+        q = add(name, help=text)
+        q.add_argument("--to", required=True)
+        q.add_argument("--opens-at", required=True, help="the folder the copy will be used from")
+    add("trash-sidecars", help="move sidecars to the Trash when the library holds the same content").add_argument("--count", action="store_true", help="only count them")
     add("probe-cloud", help="read the start of one iCloud-only image and report whether the whole file was downloaded").add_argument("path", nargs="?")
     return p
 
@@ -262,7 +270,14 @@ def run(a) -> dict | None:
     try:
         match a.command:
             case "init":
+                relocate.settle(conn)
                 return {"db": os.path.abspath(a.db or db.default_path())}
+            case "copy-library":
+                return relocate.copy(conn, Path(a.to), Path(a.opens_at), stopped)
+            case "check-library":
+                return relocate.check(conn, Path(a.to), Path(a.opens_at), stopped)
+            case "trash-sidecars":
+                return (tidy.count if a.count else tidy.trash_sidecars)(conn, stopped)
             case "doctor":
                 from . import analysis
                 checks = analysis.doctor_checks(db.settings(conn))
@@ -313,6 +328,9 @@ def main(argv: list[str] | None = None) -> int:
     except BrokenPipeError:
         os._exit(1)
     except Exception as e:
+        if isinstance(e, (sqlite3.Error, OSError)) and encrypted() and not os.path.ismount(mount_point()):
+            emit("error", message=f"The encrypted library was closed or its drive was disconnected. Finished work is kept. {LOCKED}")
+            return 1
         traceback.print_exc(file=sys.stderr)
         emit("error", message=f"Something unexpected went wrong ({type(e).__name__}). Details are in the log.")
     return 1
