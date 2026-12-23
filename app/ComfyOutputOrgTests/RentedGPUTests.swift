@@ -20,7 +20,8 @@ struct RentedGPUTests {
              echo '{"event":"result","gpu":"NVIDIA L40","name":"L40","price":0.82,"pods":0}';;
       stop) rm -f "$D/rented-pod.json"; echo '{"event":"result","deleted":1}';;
       run)
-        finish() { echo "$1" > "$D/ended.txt"; rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"stopped","cost":0.21}'; exit 0; }
+        # The app may ask twice, and macOS also signals the commands this script starts. The real engine starts none.
+        finish() { trap '' TERM; echo "$1" > "$D/ended.txt"; rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"stopped","cost":0.21}'; exit 0; }
         trap 'finish term' TERM
         touch "$D/rented-pod.json"
         echo '{"event":"remote","state":"ready","gpu":"L40","price":0.82,"limit":1.0,"cost":0.01,"seconds":60}'

@@ -1,8 +1,10 @@
 """The rented GPU, against a pretend Runpod and a pretend pod on 127.0.0.1. Nothing here can reach the internet."""
 import base64
+import contextlib
 import io
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -817,16 +819,27 @@ def test_as_a_real_process_that_loses_its_app_or_is_told_to_stop(runpod, tmp_pat
     conn.execute("INSERT INTO settings VALUES ('remote_enabled', '1')")
     code = (f"import sys; from imageorg import cli; from imageorg.analysis import remote, rental; rental.POLL = .05; "
             f"remote.API = {remote.API!r}; remote.POD = {remote.POD!r}; sys.exit(cli.main())")
-    for how in ("close", "terminate"):
+    for how in ("close", "terminate", "terminate again and again"):
         p = subprocess.Popen([sys.executable, "-c", code, "--db", conn.execute("PRAGMA database_list").fetchone()["file"], "remote", "run"],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
         p.stdin.write(json.dumps({"api_key": API_KEY, "pod_key": POD_KEY}) + "\n")
         p.stdin.flush()
         while '"ready"' not in p.stdout.readline():
             assert p.poll() is None
         assert runpod.pods
-        p.stdin.close() if how == "close" else p.terminate()
-        assert p.wait(20) == 0 and '"ended": "stopped"' in p.stdout.read() and deleted(runpod)
+        if how == "close":
+            p.stdin.close()
+        elif how == "terminate":
+            p.terminate()
+        else:  # as the app does while it waits, to the engine and anything it started
+            while p.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(p.pid, signal.SIGTERM)
+                time.sleep(0.005)
+        status, said = p.wait(20), p.stdout.read()
+        assert '"ended": "stopped"' in said and deleted(runpod) and remote.read_note() is None
+        # Python lets go of its signal handlers as it exits. By then the pod is gone and the result is out.
+        assert status == 0 or how == "terminate again and again" and status == -signal.SIGTERM
         p.stdout.close()
         runpod.keys.clear()
 
