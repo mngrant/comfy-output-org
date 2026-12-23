@@ -250,6 +250,26 @@ struct RentedGPUTests {
         #expect(RentedGPU.estimate(images: 5000, withFaces: false, price: 0.8, limit: 1) == 1...1)
     }
 
+    @Test func aFailedImageStillShowsWhatWasSent() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let sent = #"[{"kind":"hand","box":[0,0,1,1],"checks":[{"view":"wide","on":null,"sent":true},{"view":"closer","on":null,"sent":true}]}]"#
+        try library.create { db in
+            try db.addImage(1)
+            try db.addImage(2)
+            try db.run("INSERT INTO analyses (image_id, engine_version, error, raw_json, analyzed_at) VALUES (1, 't', 'Stopped.', ?, 0)", [.text(#"{"crops":\#(sent)}"#)])
+            try db.addAnalysis(2, grade: 90, letter: "A", verdict: "pass")
+            try db.run("UPDATE analyses SET raw_json = ? WHERE image_id = 2", [.text(#"{"crops":[{"kind":"hand"}],"interrupted":\#(sent)}"#)])
+        }
+        let model = library.model()
+        await model.start()
+        #expect(model.item(1)?.isGraded == false && model.item(1)?.analysisFailed == true && model.item(2)?.isGraded == true)
+        for id in [Int64(1), 2] {
+            let places = try #require(await model.detail(id)).closeUps
+            #expect(CloseUpPlace.summary(places) == "Close-ups were sent to a rented GPU, but the answers weren’t used: 2 views of hands.")
+        }
+    }
+
     @Test func detailsSayWhereCloseUpsWereChecked() throws {
         let raw = #"{"crops":[{"kind":"face","checks":[{"on":"mac","sent":false}]},{"kind":"hand","checks":[{"view":"wide","on":"runpod","sent":true},{"view":"closer","on":"mac","sent":true}]},{"kind":"hand","checks":[{"on":"runpod","sent":true},{"on":null,"sent":true}]},{"kind":"mouth"}]}"#
         let places = CloseUpPlace.read(raw)

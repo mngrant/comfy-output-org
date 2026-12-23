@@ -44,6 +44,21 @@ def _insert_issues(conn, image_id: int, issues: list[dict]) -> None:
                      (image_id, *(x.get(k) for k in ("category", "severity", "confidence", "description", "detector", "x", "y", "w", "h"))))
 
 
+def _record_sent(conn, image_id: int, crops: list[dict]) -> None:
+    """Called just before close-ups leave this Mac. The finished analysis replaces it. If there never is one, because the
+    engine was killed or Ollama stopped, the image counts as failed and is tried again next time. An earlier grade stays."""
+    old = conn.execute("SELECT grade, raw_json FROM analyses WHERE image_id=?", (image_id,)).fetchone()
+    if old and old["grade"] is not None:
+        try:
+            raw = json.loads(old["raw_json"] or "{}")
+        except ValueError:
+            raw = {}
+        conn.execute("UPDATE analyses SET raw_json=? WHERE image_id=?", (json.dumps({**raw, "interrupted": crops}, ensure_ascii=False), image_id))
+        return
+    save_analysis(conn, image_id, {"issues": [], "analysis": {
+        "error": "The analysis was stopped before it finished.", "likeness_reason": "The image could not be analyzed", "raw_json": json.dumps({"crops": crops})}})
+
+
 def _live(image_id: int, path: str):
     """Reports each part of one analysis. The grade matters more, so a closed app never stops it."""
     def tell(**fields) -> None:
@@ -113,7 +128,7 @@ def _close_ups(conn, a, settings: dict):
         return None, frozenset()
     from .analysis import remote
     pod_key = remote.read_keys().get("pod_key")
-    return (remote.CloseUps(pod_key, settings), frozenset(db.read_ids(conn, a.remote))) if pod_key else (None, frozenset())
+    return (remote.CloseUps(pod_key, settings, lambda iid, crops: _record_sent(conn, iid, crops)), frozenset(db.read_ids(conn, a.remote))) if pod_key else (None, frozenset())
 
 
 def cmd_remote(conn, a) -> dict:

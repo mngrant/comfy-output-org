@@ -110,9 +110,6 @@ private struct SingleImageDetails: View {
                 }
                 .accessibilityElement(children: .combine)
                 if let summary = detail?.summary, !summary.isEmpty { Text(summary).textSelection(.enabled) }
-                if let places = CloseUpPlace.summary(detail?.closeUps ?? []) {
-                    Label(places, systemImage: "network").font(.callout).foregroundStyle(.secondary)
-                }
             } else if item.analysisFailed {
                 Text(detail?.analysisError ?? "This image couldn’t be analyzed.")
                 Button("Try Again") { model.analyze([item.id], again: true) }.disabled(model.job != nil)
@@ -124,6 +121,9 @@ private struct SingleImageDetails: View {
                 Text("The file is no longer where it was. If you moved it into another added folder, choose Refresh.")
             } else {
                 Button("Analyze This Image") { model.analyze([item.id]) }.disabled(model.job != nil)
+            }
+            if let places = CloseUpPlace.summary(detail?.closeUps ?? []) {  // for failed images too
+                Label(places, systemImage: "network").font(.callout).foregroundStyle(.secondary)
             }
             if item.isComposite {
                 Label("This looks like a comparison sheet or several images joined together.", systemImage: "rectangle.split.3x1")

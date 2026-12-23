@@ -40,6 +40,8 @@ def analyze_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: di
         "error": None, "raw_json": None,
     }
     issues: list[dict] = []
+    if away:
+        away.begin(image_row["id"])
     try:
         issues = _analyze(conn, image_row, settings, quick, analysis, tell, away)
     except EngineError:
@@ -48,6 +50,8 @@ def analyze_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: di
         analysis["error"] = str(e)
     except Exception as e:  # noqa: BLE001 - one odd file must not stop a batch
         analysis["error"] = f"Unexpected problem while analyzing: {type(e).__name__}: {e}"
+    if away and analysis["error"] and (crops := away.sent()):
+        analysis["raw_json"] = json.dumps({"crops": crops})  # nothing else is kept of a failed image, but this has to be
     analysis["duration_s"] = round(time.time() - started, 3)
     analysis["analyzed_at"] = time.time()
     return {"analysis": analysis, "issues": issues}

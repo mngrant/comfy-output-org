@@ -13,6 +13,7 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 - A hand close-up in which more than a quarter of a face is visible stays on this Mac. Each of the two views is judged separately.
 - A cropped face still shows who someone is. A mouth is part of a face, and a hand close-up can show clothing, background, or a face the app did not notice.
 - The connection is encrypted, but it ends at Runpod's web proxy, which runs on Cloudflare. Both could technically see what passes through ([Runpod's description](https://docs.runpod.io/pods/configuration/expose-ports)). The computer belongs to Runpod's Secure Cloud, in data centers, not to a private person.
+- An image's details show what was sent for it in the latest analysis, even if that analysis failed or was cut off.
 - The app keeps no log of close-ups in the pod, and the pod's disk is deleted with it.
 
 ## Connect your account

@@ -206,7 +206,8 @@ struct CloseUpPlace: Sendable, Equatable {
 
     static func read(_ raw: String?) -> [CloseUpPlace] {
         guard let raw, let json = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8)) else { return [] }
-        return (json["crops"]?.array ?? []).flatMap { crop in
+        // `interrupted`: sent for a newer analysis that never finished. The grade is from before.
+        return ((json["crops"]?.array ?? []) + (json["interrupted"]?.array ?? [])).flatMap { crop in
             (crop["checks"]?.array ?? []).map { check in
                 let place: Place = switch check["on"]?.string { case "runpod": .rentedGPU; case "mac": .thisMac; default: .nowhere }
                 return CloseUpPlace(kind: crop["kind"]?.string ?? "", place: place, wasSent: check["sent"]?.bool == true)
@@ -225,6 +226,7 @@ struct CloseUpPlace: Sendable, Equatable {
         let away = places.filter { $0.place == .rentedGPU }, here = places.filter { $0.place == .thisMac }
         let unused = places.filter { $0.wasSent && $0.place != .rentedGPU }
         guard !places.isEmpty else { return nil }
+        if away.isEmpty, here.isEmpty { return "Close-ups were sent to a rented GPU, but the answers weren’t used: \(list(unused))." }
         var parts: [String] = []
         if !away.isEmpty { parts.append("checked on a rented GPU: \(list(away))") }
         if !here.isEmpty { parts.append("checked on this Mac: \(list(here))") }

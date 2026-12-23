@@ -29,6 +29,7 @@ FACE = {"issues": []}
 SECRET = "a secret prompt nobody else should read"
 FRAMES = [("face", (0.0, 0.0, 0.4, 0.4)), ("mouth", (0.1, 0.2, 0.2, 0.1)), ("hand", (0.6, 0.6, 0.3, 0.3)), ("hand", (0.1, 0.6, 0.3, 0.3))]
 REAL_API, REAL_POD = remote.API, remote.POD
+REAL_COMPARE = likeness.compare
 
 
 class FakeRunpod:
@@ -403,6 +404,128 @@ def test_any_trouble_falls_back_to_this_mac_with_a_note(trouble, conn, image, ru
     assert len(ollama.chats) == 7 and [len(c["checks"]) for c in crops] == [1, 1, 2, 2]
     assert all(k["on"] == "mac" for c in crops for k in c["checks"])
     assert crops[2]["checks"][1]["sent"] == crops[2]["checks"][0]["sent"] == (trouble in ("error", "junk", "wrong shape", "cut off", "slow"))
+
+
+# ---- what was sent stays on record, whatever happens to the image ----
+
+SENT = {"view": "wide", "on": None, "sent": True}, {"view": "closer", "on": None, "sent": True}
+
+
+def cli_ready(conn, image, tmp_path, monkeypatch, **settings):
+    for key, value in {**SETTINGS, **settings}.items():
+        conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+    monkeypatch.setattr("imageorg.analysis.preflight", lambda s: None)
+    (tmp_path / "yes.txt").write_text(str(image["id"]))
+    where = conn.execute("PRAGMA database_list").fetchone()["file"]
+
+    def run(*more):
+        with standard_input({"pod_key": POD_KEY}):
+            return cli.main(["--db", where, "analyze", "--all", "--remote", str(tmp_path / "yes.txt"), *more])
+    run.arguments = ["--db", where, "analyze", "--all", "--remote", str(tmp_path / "yes.txt")]
+    return run
+
+
+def stored(conn):
+    row = conn.execute("SELECT * FROM analyses").fetchone()
+    return row, row and row["raw_json"] and json.loads(row["raw_json"])
+
+
+@pytest.mark.parametrize("trouble", ["whole image", "after the close-ups"])
+def test_a_failed_image_keeps_the_record_and_nothing_else(trouble, conn, image, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    run = cli_ready(conn, image, tmp_path, monkeypatch)
+    answers = ollama.replies
+    if trouble == "whole image":
+        ollama.replies = ["junk"]
+    else:
+        monkeypatch.setattr(likeness, "compare", lambda *a: 1 / 0)
+    assert run() == 0 and events()[-1]["failed"] == 1
+    row, raw = stored(conn)
+    assert row["error"] and row["grade"] is None and row["verdict"] is None and conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0] == 0
+    assert set(raw) == {"crops"} and [c["kind"] for c in raw["crops"]] == ["mouth", "hand", "hand"]
+    assert all(set(c) == {"kind", "box", "checks"} for c in raw["crops"])
+    checks = [k for c in raw["crops"] for k in c["checks"]]
+    assert len(checks) == 5 and all(k["sent"] for k in checks)
+    assert {k["on"] for k in checks} == ({None} if trouble == "whole image" else {"runpod"})
+    # The rules leave it alone, and the next run tries it again.
+    conn.execute("DELETE FROM settings WHERE key='grading_rules'")
+    assert cli.apply_rules(conn) == 0 and stored(conn)[1] == raw and stored(conn)[0]["grade"] is None
+    ollama.replies = answers
+    monkeypatch.setattr(likeness, "compare", REAL_COMPARE)
+    assert run() == 0 and stored(conn)[0]["error"] is None and stored(conn)[0]["grade"] is not None
+
+
+@pytest.mark.parametrize("graded_before", [False, True])
+def test_ollama_stopping_halfway_keeps_the_record(graded_before, conn, image, runpod, ollama, tmp_path, monkeypatch, events):
+    run = cli_ready(conn, image, tmp_path, monkeypatch)
+    if graded_before:
+        assert run() == 0  # without a pod
+        before, before_raw = stored(conn)
+    pod_is(runpod)
+    ollama.replies = [(500, {"error": "out of memory"})]
+    assert run("--force") == 1 and len(runpod.asked) == 5
+    row, raw = stored(conn)
+    if graded_before:
+        assert {k: row[k] for k in row.keys() if k != "raw_json"} == {k: before[k] for k in before.keys() if k != "raw_json"}
+        assert {k: v for k, v in raw.items() if k != "interrupted"} == before_raw
+        raw = {"crops": raw["interrupted"]}
+        conn.execute("DELETE FROM settings WHERE key='grading_rules'")
+        cli.apply_rules(conn)
+        assert stored(conn)[0]["grade"] == before["grade"] and "interrupted" in stored(conn)[1]
+    else:
+        assert row["error"] == "The analysis was stopped before it finished." and row["grade"] is None
+    assert [c["checks"] for c in raw["crops"]] == [[SENT[0]], list(SENT), list(SENT)]
+
+
+def test_a_killed_engine_leaves_the_record(conn, image, runpod, ollama, tmp_path, monkeypatch):
+    pod_is(runpod)
+    run = cli_ready(conn, image, tmp_path, monkeypatch)
+    runpod.pause = 30
+    code = (f"import sys; from imageorg import analysis, cli; from imageorg.analysis import pipeline, remote; analysis.preflight = lambda s: None; "
+            f"pipeline.choose_crops = lambda seen, im: {FRAMES!r}; remote.API = {remote.API!r}; remote.POD = {remote.POD!r}; sys.exit(cli.main())")
+    p = subprocess.Popen([sys.executable, "-c", code, *run.arguments], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    p.stdin.write(json.dumps({"pod_key": POD_KEY}).encode() + b"\n")
+    p.stdin.flush()
+    end = time.monotonic() + 30
+    while len(runpod.asked) < 5 and time.monotonic() < end:
+        time.sleep(0.02)
+    p.kill()
+    p.wait(10)
+    p.stdin.close()
+    row, raw = stored(conn)
+    assert len(runpod.asked) == 5 and row["error"] and row["grade"] is None and sum(len(c["checks"]) for c in raw["crops"]) == 5
+
+
+def test_nothing_is_sent_when_it_cannot_be_recorded(conn, image, runpod, ollama):
+    pod_is(runpod)
+    seen = []
+
+    def full_disk(image_id, crops):
+        raise OSError("disk full")
+
+    result = analyze_image(conn, image, SETTINGS, False, lambda **e: seen.append(e), remote.CloseUps(POD_KEY, SETTINGS, full_disk))
+    assert runpod.asked == [] and result["analysis"]["grade"] and any("could not be recorded" in e.get("text", "") for e in seen)
+
+
+def test_images_of_which_nothing_was_sent_have_no_record(conn, image, runpod, ollama, tmp_path, monkeypatch, events):
+    """Not after an image that did send something, not when the pod isn't ready, and not when the feature is off."""
+    pod_is(runpod)
+    away = remote.CloseUps(POD_KEY, SETTINGS)
+    analyze_image(conn, image, SETTINGS, False, None, away)
+    gone = {**dict(image), "path": str(tmp_path / "gone.png")}
+    assert analyze_image(conn, gone, SETTINGS, False, None, away)["analysis"]["raw_json"] is None
+    ollama.replies = ["junk"]
+    remote.note_path().unlink()
+    assert analyze_image(conn, image, SETTINGS, False, None, away)["analysis"]["raw_json"] is None
+    pod_is(runpod)
+    run = cli_ready(conn, image, tmp_path, monkeypatch, remote_enabled="0")
+    assert run() == 0 and stored(conn)[0]["error"] and stored(conn)[1] is None
+    # Skipped because it is only in iCloud: never looked at, so nothing is stored at all.
+    conn.execute("DELETE FROM analyses")
+    conn.execute("UPDATE images SET status='cloud_only'")
+    conn.execute("UPDATE settings SET value='1' WHERE key='remote_enabled'")
+    runpod.asked.clear()
+    assert run() == 0 and events()[-1]["skipped"] == 1 and stored(conn)[0] is None and runpod.asked == []
 
 
 def test_a_broken_pod_is_not_asked_forever(conn, image, runpod, ollama):

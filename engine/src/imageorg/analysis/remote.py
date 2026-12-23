@@ -243,9 +243,15 @@ class _Question:
 
 
 class CloseUps:
-    """Asks the rented GPU, and falls back to this Mac for anything it can't answer."""
+    """Asks the rented GPU, and falls back to this Mac for anything it can't answer.
 
-    def __init__(self, pod_key: str, settings: dict):
+    `save(image_id, crops)` puts on record what is about to leave, before it does. Then the record exists even if the
+    engine is killed a moment later. What can't be recorded isn't sent.
+    """
+
+    def __init__(self, pod_key: str, settings: dict, save: Callable[[int, list[dict]], None] | None = None):
+        self._save, self._image = save, 0
+        self._sent: dict[tuple, tuple[_Question | None, dict]] = {}  # by close-up and view, everything handed over for this image
         self._key, self._name = pod_key, pod_name(pod_key)
         self._kinds = {"hand", "mouth"} | ({"face"} if settings.get("remote_faces") == "1" else set())
         self._gate = threading.Semaphore(AT_ONCE)
@@ -254,24 +260,35 @@ class CloseUps:
         self._told: set[str] = set()
         self._failures = 0
 
+    def begin(self, image_id: int) -> None:
+        """A new image, of which nothing has been sent."""
+        self._image, self._ahead, self._sent, self._faces, self._told = image_id, {}, {}, [], set()
+
     def start(self, views: list[View], faces: list[Box]) -> None:
-        """A new image: send its close-ups now, all at once, while the model on this Mac looks at the whole picture."""
-        self._ahead, self._faces, self._told = {}, faces, set()
+        """Send the image's close-ups now, all at once, while the model on this Mac looks at the whole picture."""
+        self._faces = faces
         pod, _ = self._pod()
-        for view in views:
-            if pod and self._may_go(view):
-                self._ahead[_place(view.kind, view.frame, view.name)] = self._send(pod, view)
+        if pod:
+            self._ahead = self._send(pod, [view for view in views if self._may_go(view)])
+
+    def sent(self) -> list[dict]:
+        """What left this Mac for this image, in the form of raw_json's crops, for an image that ends in an error.
+        Stops what is still waiting to be sent."""
+        gone = [(place, {**check, "sent": asked.cancel() if asked else True}) for place, (asked, check) in self._sent.items()]
+        return _as_crops([(place, check) for place, check in gone if check["sent"]])
 
     def ask(self, view: View, record: dict, heard, tell, here: Callable[[], dict]) -> dict:
         """`here` asks the model on this Mac. Notes in `record` where this view was checked."""
-        check = {"view": view.name, "on": "mac", "sent": False}
+        place, check = _place(view), {"view": view.name, "on": "mac", "sent": False}
         record.setdefault("checks", []).append(check)
         if not self._may_go(view):
             return here()
-        asked, (pod, why) = self._ahead.pop(_place(view.kind, view.frame, view.name), None), self._pod()
+        asked, (pod, why) = self._ahead.pop(place, None), self._pod()
         if asked is None and pod:
-            asked = self._send(pod, view)
+            asked = self._send(pod, [view]).get(place)
+            why = "What is sent could not be recorded, so nothing was sent."
         if asked:
+            self._sent[place] = asked, check
             asked.wait()
             check["sent"], why = asked.sent, asked.problem
             if asked.answer is not None:
@@ -290,7 +307,7 @@ class CloseUps:
     def skip(self, record: dict) -> None:
         """This close-up is given up. Views of it that are already on their way still have to be on record."""
         for name in ("wide", "closer"):
-            if asked := self._ahead.pop(_place(record["kind"], record["box"], name), None):
+            if asked := self._ahead.pop((record["kind"], tuple(record["box"]), name), None):
                 record["checks"].append({"view": name, "on": None, "sent": asked.cancel()})
 
     def _may_go(self, view: View) -> bool:
@@ -308,9 +325,30 @@ class CloseUps:
             return None, "The rented GPU is still starting."
         return note, ""
 
-    def _send(self, pod: dict, view: View) -> _Question:
-        return _Question(pod, self._key, clean_jpeg(view.part), view.kind, view.factor, self._gate)
+    def _send(self, pod: dict, views: list[View]) -> dict[tuple, _Question]:
+        planned = {_place(v): (None, {"view": v.name, "on": None, "sent": True}) for v in views}
+        if not planned:
+            return {}
+        if self._save:
+            everything = {**self._sent, **planned}
+            try:
+                self._save(self._image, _as_crops([(place, {**check, "sent": True}) for place, (_, check) in everything.items()]))
+            except Exception:  # noqa: BLE001 - whatever is wrong with the library, the picture stays here
+                return {}
+        questions = {}
+        for view in views:
+            place = _place(view)
+            questions[place] = _Question(pod, self._key, clean_jpeg(view.part), view.kind, view.factor, self._gate)
+            self._sent[place] = questions[place], planned[place][1]
+        return questions
 
 
-def _place(kind: str, frame, name: str) -> tuple:
-    return kind, tuple(round(v, 5) for v in frame), name
+def _place(view: View) -> tuple:
+    return view.kind, tuple(round(v, 5) for v in view.frame), view.name
+
+
+def _as_crops(checks: list[tuple[tuple, dict]]) -> list[dict]:
+    crops: dict[tuple, dict] = {}
+    for (kind, box, _), check in checks:
+        crops.setdefault((kind, box), {"kind": kind, "box": list(box), "checks": []})["checks"].append(check)
+    return list(crops.values())
