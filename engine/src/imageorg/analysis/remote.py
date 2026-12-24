@@ -333,7 +333,7 @@ class CloseUps:
     def __init__(self, pod_key: str, settings: dict, save: Callable[[int, list[dict]], None] | None = None):
         self.save, self.key, self._name = save, pod_key, pod_name(pod_key)
         self.whole = settings.get("remote_whole") == "1"
-        self.kinds = {"hand", "mouth"} | ({"face"} if self.whole or settings.get("remote_faces") == "1" else set()) | ({"full"} if self.whole else set())
+        self.kinds = {"hand", "mouth"} | ({"face"} if self.whole or settings.get("remote_faces") == "1" else set()) | ({"full", "scene"} if self.whole else set())
         self.failures = 0
         self.line = _Line(self)
 
@@ -418,7 +418,7 @@ class Sending:
             self._run.failures += asked.sent
         if tell and why not in self._told:
             self._told.add(why)
-            tell(kind="note", text=f"{why} This Mac checks the {'image' if view.kind == 'full' else 'close-up'} instead.")
+            tell(kind="note", text=f"{why} This Mac checks the {'image' if view.kind in ('full', 'scene') else 'close-up'} instead.")
         told()
         return here()
 

@@ -54,7 +54,7 @@ func settingBinding(_ model: AppModel, _ key: String) -> Binding<String> {
     Binding(get: { model.setting(key) }, set: { model.setSetting(key, $0) })
 }
 
-private struct GradingSettings: View {
+struct GradingSettings: View {
     @Environment(AppModel.self) private var model
     @State private var models: [AppModel.VisionModel]?
     @State private var modelProblem: String?
@@ -81,6 +81,13 @@ private struct GradingSettings: View {
                     set: { model.setSetting("hand_model", $0 ? AppModel.handChecker : "off") }))
             } footer: {
                 Text("A second model that only judges whether a hand looks right. It runs on this Mac and needs about 30 GB of memory while images are analyzed. If it isn’t installed, hands are checked by the vision model alone. Health Check shows whether it is there.").foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("Check the whole scene for an artificial look", isOn: Binding(
+                    get: { model.setting("scene_check") != "0" },
+                    set: { model.setSetting("scene_check", $0 ? "1" : "0") }))
+            } footer: {
+                Text("Looks at skin on the whole body, hair, clothing, objects, background and light for anything that looks like plastic or a computer rendering, unless the prompt asked for it. It is a question of its own for each image, so on this Mac an image takes about 10 seconds longer. On a rented GPU that gets whole images it costs little time.").foregroundStyle(.secondary)
             }
             Section {
                 threshold("Pass at or above", key: "pass_at", range: 1...100, step: 1, digits: 0)

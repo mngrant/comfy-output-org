@@ -17,7 +17,7 @@ from imageorg.analysis.images import ImageProblem, View, clamp_box, from_crop, l
 from imageorg.common import DEFAULTS, EngineError
 
 MODEL = "local-vision"
-SETTINGS = {**DEFAULTS, "vision_model": MODEL}
+SETTINGS = {**DEFAULTS, "vision_model": MODEL, "scene_check": "0"}  # that step has tests of its own
 CLEAN = {"subject": "Red box", "style": "graphic", "people": [], "issues": []}
 
 
@@ -770,3 +770,64 @@ def test_other_formats_are_refused_whatever_the_name_says(tmp_path, kind):
         load_rgb(path)
     with pytest.raises(OSError):
         workflow.read_embedded(path)
+
+
+# ---- does the whole scene look real? ----
+
+LOOKING = {**SETTINGS, "scene_check": "1"}
+WAXY = issue("skin", 3, 0.9, (600, 600, 700, 800), "Skin on both forearms looks waxy.")
+MOLDED = issue("other", 3, 0.9, (0, 700, 500, 1000), "The grass looks like molded plastic.")
+
+
+def scene(*issues):
+    return {"meant_as": "photo", "asked_for": "nothing", "surfaces": [{"what": "skin on the arms", "look": "artificial"}], "issues": list(issues)}
+
+
+def test_the_whole_scene_is_checked_for_an_artificial_look(conn, picture, fake, monkeypatch):
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [("face", (0, 0, 0.4, 0.4))])
+    photo = {**CLEAN, "style": "photo"}
+    fake.replies = [photo, scene(WAXY, MOLDED), {"issues": []}]
+    told = []
+    row = add(conn, picture, positive_prompt="A woman in a field")
+    result = analyze_image(conn, row, LOOKING, tell=lambda **e: told.append(e))
+    store(conn, row, result)  # the library knows these categories
+    assert {(i["category"], i["detector"], i["severity"]) for i in result["issues"]} == {("skin", "vlm:scene", 3), ("other", "vlm:scene", 3)}
+    assert result["analysis"]["grade"] < 90
+    plan = next(e for e in told if e["kind"] == "plan")
+    assert [c["part"] for c in plan["crops"]] == ["scene", "face"]
+    asked = fake.chats[1]["messages"][1]["content"]
+    assert asked.startswith(prompts._SCENE) and "A woman in a field" in asked  # so that it can tell what was wanted
+    # The same answers always give the same issues, also when they are read from the library again.
+    raw = json.loads(result["analysis"]["raw_json"])
+    assert findings.combine(raw["full"], raw["crops"], prompts.CATEGORIES)[0] == result["issues"]
+
+    for settings, quick in ((SETTINGS, False), (LOOKING, True)):
+        fake.chats.clear()
+        fake.replies = [photo]
+        analyze_image(conn, row, settings, quick)
+        assert not any(c["messages"][1]["content"].startswith(prompts._SCENE) for c in fake.chats)
+
+
+@pytest.mark.parametrize("style,asked", [("photo", 2), ("3d", 2), ("illustration", 1), ("graphic", 1)])
+def test_only_drawings_are_let_off_without_a_look(conn, picture, fake, monkeypatch, style, asked):
+    """A photo that looks computer-made is easily called 3d, so that one is still checked."""
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [])
+    fake.replies = [{**CLEAN, "style": style}, scene()]
+    assert analyze_image(conn, add(conn, picture), LOOKING)["analysis"]["error"] is None and len(fake.chats) == asked
+
+
+def test_one_flaw_seen_twice_counts_once_and_bystanders_count_little():
+    face = {"kind": "face", "box": [0.2, 0, 0.5, 0.5], "enlarged": 1, "answer": {"issues": [issue("skin", 3, 0.8, (0, 0, 1000, 1000), "Waxy skin on the face.")]}}
+    look = {"kind": "scene", "box": [0, 0, 1, 1], "answer": scene(issue("skin", 3, 0.9, (220, 20, 680, 480), "Skin on the face looks waxy."))}
+    found, _ = findings.combine(CLEAN, [look, face], prompts.CATEGORIES, [(0.3, 0.1, 0.3, 0.3)])
+    assert [i["category"] for i in found] == ["skin"]
+    look["answer"] = scene(issue("skin", 4, 0.9, (0, 0, 50, 50), "The people in the background have waxy skin."))
+    assert [i["severity"] for i in findings.combine(CLEAN, [look], prompts.CATEGORIES)[0]] == [2]
+    assert findings.combine(CLEAN, [{"kind": "scene", "box": [0, 0, 1, 1]}], prompts.CATEGORIES)[0] == []  # not asked, or no answer
+
+
+@pytest.mark.parametrize("prompt,maybe", [
+    ("a porcelain doll on a shelf", True), ("glossy 3D render of a robot", True), ("photo, no plastic skin", True), ("Anime girl", True), ("a bottle with a galaxy inside", True),
+    ("a woman walking her dog in the rain", False), ("man boiling water, dollar bills", False), ("", False), (None, False)])
+def test_prompts_that_may_want_an_unreal_look(prompt, maybe):
+    assert prompts.may_want_unreal(prompt) == maybe

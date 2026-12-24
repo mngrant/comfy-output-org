@@ -263,7 +263,7 @@ struct AppModelTests {
           echo "{\"event\":\"live\",\"kind\":\"open\",\"image_id\":$I,\"path\":\"/nowhere/$I.png\",\"model\":\"m\"}"
           while [ ! -e "$D/go-$I" ]; do sleep 0.02; done
           N=$((N+1))
-          sqlite3 "$DB" "INSERT INTO analyses (image_id, engine_version, grade, letter, verdict, likeness_verdict, summary, analyzed_at) VALUES ($I,'t',90,'A','pass','not_graded','',0)"
+          (trap '' TERM; exec sqlite3 -cmd ".timeout 5000" "$DB" "INSERT INTO analyses (image_id, engine_version, grade, letter, verdict, likeness_verdict, summary, analyzed_at) VALUES ($I,'t',90,'A','pass','not_graded','',0)")  # waits its turn, and a stop doesn’t cut it off
           echo "{\"event\":\"live\",\"kind\":\"graded\",\"image_id\":$I,\"grade\":90,\"letter\":\"A\",\"issues\":[]}"
         done
         echo "{\"event\":\"result\",\"analyzed\":$N,\"failed\":0,\"skipped\":0}"
@@ -302,6 +302,126 @@ struct AppModelTests {
         #expect(library.text("order.txt") == "1\n5\n4\n2\n")
         #expect(model.notice?.text == "Analyzed 4 images.")
         #expect(model.item(3)?.isGraded == false && model.item(6)?.isGraded == false)
+    }
+
+    /// Stops after the current image, as the real engine does.
+    private static let stoppingEngine = followingEngine.replacingOccurrences(of: "N=0; SEEN", with: "STOP=\"\"; trap 'STOP=1' TERM; N=0; SEEN")
+        .replacingOccurrences(of: "while :; do\n", with: "while :; do\n  [ -n \"$STOP\" ] && { echo \"{\\\"event\\\":\\\"cancelled\\\",\\\"done\\\":$N}\"; exit 130; }\n")
+
+    @Test(.timeLimit(.minutes(1))) func aStoppedQueueIsKeptAndContinues() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) { db in for id in 1...6 { try db.addImage(Int64(id)) } }
+        try library.writeEngine(Self.stoppingEngine)
+        func go(_ ids: Int...) throws { for id in ids { try Data().write(to: library.folder.appending(path: "go-\(id)")) } }
+        func until(_ condition: () -> Bool) async throws { while !condition() { try await Task.sleep(for: .milliseconds(5)) } }
+        model.analyze([1, 2, 3, 4])
+        try await until { model.live?.imageID == 1 }
+        model.moveInQueue(from: [2], to: 0)
+        #expect(model.stillWaiting.isEmpty && model.quitWarning?.text.contains("stays in the queue") == true)
+        await model.finishWrites()
+
+        // The app may end at any moment. The next launch has the whole list, with the image that was being looked at.
+        let crashed = library.model()
+        await crashed.start()
+        #expect(crashed.stillWaiting == [1, 4, 2, 3] && crashed.job == nil)
+
+        model.stopJob()
+        try go(1)
+        try await until { model.notice != nil }
+        #expect(model.stillWaiting == [4, 2, 3] && !model.queueIsOpen && model.notice?.text.contains("3 images stayed in the queue") == true)
+
+        // Another analysis leaves it alone, but it can join.
+        model.notice = nil
+        model.analyze([5])
+        try await until { model.live?.imageID == 5 }
+        #expect(model.queue.isEmpty && model.stillWaiting == [4, 2, 3])
+        model.stopJob()
+        try go(5)
+        try await until { model.notice != nil }
+        #expect(model.stillWaiting == [4, 2, 3])
+        model.notice = nil
+        model.analyze([6])
+        try await until { model.live?.imageID == 6 }
+        model.continueQueue()
+        #expect(model.queue == [4, 2, 3] && model.stillWaiting.isEmpty)
+        model.removeFromQueue([3])
+        model.stopJob()
+        try go(6)
+        try await until { model.notice != nil }  // by then the last grade is read
+        #expect(model.stillWaiting == [4, 2])
+
+        await model.settle()
+        let next = library.model()
+        await next.start()
+        #expect(next.stillWaiting == [4, 2])
+        try go(2, 4)
+        next.continueQueue()
+        try await until { next.notice != nil }
+        #expect(next.notice?.text == "Analyzed 2 images." && next.stillWaiting.isEmpty && next.setting("app_queue").isEmpty)
+        #expect(library.text("order.txt") == "1\n5\n6\n4\n2\n" && next.item(3)?.isGraded == false)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aKeptQueueRemembersToGradeAgainAndCanBeCleared() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) { db in
+            for id in 1...4 { try db.addImage(Int64(id)) }
+            for id in 1...3 { try db.addAnalysis(Int64(id), grade: 50, letter: "F", verdict: "fail") }
+            try db.run("INSERT INTO settings VALUES ('app_queue', 'again 2 3 99')")
+        }
+        #expect(model.stillWaiting == [2, 3])  // 99 isn't in the library any more
+        try library.writeEngine("echo '{\"event\":\"result\",\"analyzed\":2}'")
+        model.continueQueue()
+        while model.notice == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(library.text("calls.txt").contains("--force") && library.text("ids-analyze.txt") == "2\n3\n")
+
+        model.setSetting("app_queue", "1 4")
+        await model.finishWrites()
+        let next = library.model()
+        await next.start()
+        #expect(next.stillWaiting == [4])  // 1 has its grade
+        next.forgetQueue()
+        await next.finishWrites()
+        let last = library.model()
+        await last.start()
+        #expect(last.waiting.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFailedAnalysisKeepsItsQueue() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) { db in for id in 1...3 { try db.addImage(Int64(id)) } }
+        try library.writeEngine("echo '{\"event\":\"error\",\"message\":\"Ollama is not running.\"}'; exit 1")
+        model.analyze([1, 2, 3])
+        while model.alert == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(model.stillWaiting == [1, 2, 3] && model.job == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aKeptQueueWithICloudImagesContinues() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) { db in
+            for id in 1...12 { try db.addImage(Int64(id), path: "/cloud/\(id).png", status: "cloud_only") }
+            try db.addImage(13, path: "/cloud/13.png")
+        }
+        let cloud = FakeCloud(library)
+        cloud.local = ["/cloud/13.png"]
+        cloud.attach(to: model)
+        model.cloudDownload.patience = .milliseconds(300)
+        try library.writeEngine(FakeCloud.engine)
+        let start = model.cloudDownload.start
+        var isOnline = false
+        model.cloudDownload.start = { if isOnline || $0 == "/cloud/1.png" { try start($0) } }
+        model.cloudDownload.problem = { _ in nil }
+        await model.analyzeFromCloud(Array(1...12))
+        #expect(model.alert?.text.hasPrefix("iCloud stopped responding") == true && model.stillWaiting == Array(2...12))  // for when it is back
+        isOnline = true
+        model.alert = nil
+        model.notice = nil
+        await model.analyzeFromCloud(model.stillWaiting + [13], continuing: false)
+        #expect((1...13).allSatisfy { model.item(Int64($0))?.isGraded == true } && model.stillWaiting.isEmpty && model.alert == nil)
+        #expect(model.notice?.text == "Analyzed 12 images." && cloud.local == ["/cloud/13.png"])
     }
 
     @Test(.timeLimit(.minutes(1))) func analysesCanFollowEachOtherAtOnce() async throws {
@@ -532,7 +652,7 @@ struct AppModelTests {
         await model.analyzeFromCloud(Array(1...15))
         while !model.borrowed.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
         #expect(cloud.local.isEmpty && model.job == nil)
-        #expect(model.notice?.text.hasSuffix("from iCloud. Stopped.") == true && (1...15).contains { model.item($0)?.isGraded == false })
+        #expect(model.notice?.text.contains("from iCloud. Stopped.") == true && model.notice?.text.hasSuffix("\(model.stillWaiting.count) images stayed in the queue.") == true && (1...15).contains { model.item($0)?.isGraded == false })
     }
 
     @Test func nextToAnalyzeSkipsGradedAndCloudImages() async throws {
@@ -545,7 +665,7 @@ struct AppModelTests {
         #expect(model.notAnalyzedCount == 3)
         #expect(model.nextToAnalyze(2) == [3, 4])
         #expect(AppModel.analysisTime(5) == "about a minute")
-        #expect(AppModel.analysisTime(50) == "about 12 minutes")
+        #expect(AppModel.analysisTime(50) == "about 12 minutes" && AppModel.analysisTime(50, checksScene: true) == "about 20 minutes")
         #expect(AppModel.analysisTime(1800) == "about 7 hours")
     }
 
@@ -663,7 +783,7 @@ struct AppModelTests {
         model.review(ReviewChange(rating: 3), for: [3], named: "Rating")
         model.review(ReviewChange(rating: 4), for: [1], named: "Rating")
         #expect(model.job == nil)
-        try await wait("sidecars run") { calls(library, "sidecars") > 0 }
+        try await wait("sidecars run") { !library.text("ids-sidecars.txt").isEmpty }
         try await Task.sleep(for: .milliseconds(400))
         #expect(calls(library, "sidecars") == 1)
         #expect(library.text("ids-sidecars.txt") == "1\n3\n")

@@ -248,6 +248,7 @@ final class AppModel {
             // `IMAGEORG_DB` can name one of several libraries in a folder, and those would mix up their previews.
             if !location.isFixed { await previews.open(location.library, seal: seal) }
             await reload()
+            readQueue()
             if isLibraryEncrypted {
                 setSetting("sidecar_location", "off")  // in the library, so the engine follows it in Terminal too
                 await finishWrites()
@@ -615,13 +616,15 @@ final class AppModel {
             if isAnalysis { live = LiveAnalysis() }
         }
         jobReachedAnImage = false
+        doneBeforeSwitch = 0
+        var isFinished = false
         let showsParts = phase == .moving || arguments.first == "trash-sidecars"
         defer {
             if !isPart {
                 job = nil
                 if queueIsOpen {  // together with the job, so a new analysis can start right away
                     unfinishedQueue = queue
-                    closeQueue()
+                    closeQueue(isFinished: isFinished)
                 }
                 scheduleBackgroundWork()
             }
@@ -630,57 +633,100 @@ final class AppModel {
         while let task = backgroundTask { await task.value }
         if job?.isStopping == true, arguments.first != "index" || !isPart { return .cancelled(done: 0) }
 
-        var result: JSONValue?
-        var cancelled: JobOutcome?
+        var arguments = arguments
         var warnings: [String] = []
         var changed: [Int64] = []
         var lastRefresh = ContinuousClock.now
-        do {
-            let events = try await startEngine(arguments)
-            for try await event in events {
-                switch event {
-                case .start(_, let total):
-                    if !isPart || showsParts { job?.total = total }
-                case .progress(let done, let total, _, let id):
-                    jobReachedAnImage = true
-                    if let offset {
-                        if arguments.first == "analyze" { job?.done = offset + done } else if showsParts { job?.done = done }
-                    } else {
-                        job?.done = done
-                        if let total { job?.total = total }
-                    }
-                    if let id, arguments.first == "analyze" {
-                        changed.append(id)
-                        if job?.usesCloud == true { cloudRun.graded.append(id) } else { Task(priority: .utility) { await makePreview(id) } }
-                    }
-                    if !changed.isEmpty, lastRefresh.duration(to: .now) > .seconds(2) {
-                        let ids = changed
-                        changed = []
-                        lastRefresh = .now
-                        await refresh(ids)
-                    }
-                case .warning(let message, let path):
-                    if warnings.count < 200 {
-                        warnings.append(path.map { "\(($0 as NSString).lastPathComponent): \(message)" } ?? message)
-                    }
-                case .live(let moment):
-                    live?.apply(moment)
-                    rented.note(moment)
-                    if moment["kind"]?.string == "open", let id = moment["image_id"]?.int { queue.removeAll { $0 == Int64(id) } }
-                case .result(let value):
-                    result = value
-                case .cancelled(let done):
-                    cancelled = .cancelled(done: done)
-                case .remote, .error, .unrecognized:
-                    break
+        var earlier = 0, hasSwitched = false  // `earlier`: done before the analysis moved to a rented GPU
+        while true {  // more than once only when it moves
+            var result: JSONValue?
+            var cancelled: Int??
+            do {
+                if isSwitching {
+                    isSwitching = false
+                    hasSwitched = true
+                    arguments = Self.withoutGPU(arguments) + rented.analyzeArguments
+                    if let queueFile { try Self.write(queue, to: queueFile) }  // without the finished ones, or some would be graded again
+                    await finishWrites()
                 }
+                let events = try await startEngine(arguments)
+                for try await event in events {
+                    switch event {
+                    case .start(_, let total):
+                        if !isPart || showsParts { job?.total = total.map { earlier + $0 } }
+                    case .progress(let done, let total, _, let id):
+                        jobReachedAnImage = true
+                        if let offset {
+                            if arguments.first == "analyze" { job?.done = offset + earlier + done } else if showsParts { job?.done = done }
+                        } else {
+                            job?.done = earlier + done
+                            if let total { job?.total = earlier + total }
+                        }
+                        if let id, arguments.first == "analyze" {
+                            opened = nil
+                            changed.append(id)
+                            if job?.usesCloud == true { cloudRun.graded.append(id) } else { Task(priority: .utility) { await makePreview(id) } }
+                        }
+                        if !changed.isEmpty, lastRefresh.duration(to: .now) > .seconds(2) {
+                            let ids = changed
+                            changed = []
+                            lastRefresh = .now
+                            await refresh(ids)
+                        }
+                    case .warning(let message, let path):
+                        if warnings.count < 200 {
+                            warnings.append(path.map { "\(($0 as NSString).lastPathComponent): \(message)" } ?? message)
+                        }
+                    case .live(let moment):
+                        live?.apply(moment)
+                        rented.note(moment)
+                        if moment["kind"]?.string == "open", let id = moment["image_id"]?.int { open(Int64(id)) }
+                    case .result(let value):
+                        result = value
+                    case .cancelled(let done):
+                        cancelled = .some(done)
+                    case .remote, .error, .unrecognized:
+                        break
+                    }
+                }
+            } catch {
+                return .failed(Self.plain(error))
             }
-        } catch {
-            return .failed(Self.plain(error))
+            if let done = cancelled {
+                earlier += done ?? 0
+                if job?.isStopping == false, isSwitching || hasSwitched {  // a late request to stop can reach the new engine
+                    isSwitching = true
+                    continue
+                }
+                return .cancelled(done: done == nil && earlier == 0 ? nil : earlier)
+            }
+            guard let result else { return .failed(Self.plain(EngineFailure.stoppedUnexpectedly())) }
+            doneBeforeSwitch = earlier
+            isFinished = true
+            return .finished(result, warnings: warnings)
         }
-        if let cancelled { return cancelled }
-        guard let result else { return .failed(Self.plain(EngineFailure.stoppedUnexpectedly())) }
-        return .finished(result, warnings: warnings)
+    }
+
+    /// The engine learns only at its start that there is a rented GPU, so the analysis starts again after the current image.
+    @ObservationIgnored private var isSwitching = false
+    /// What the last engine run doesn't count, because it was done before the switch.
+    @ObservationIgnored private var doneBeforeSwitch = 0
+
+    /// Goes on with the rest of the queue on the GPU that was just rented.
+    func switchToRentedGPU() {
+        guard queueIsOpen, job?.isStopping == false, !isSwitching else { return }
+        isSwitching = true
+        Task {
+            while isSwitching, queueIsOpen, job?.isStopping == false {  // more than once, because the engine may not have started yet
+                await engine.cancel()
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    }
+
+    private static func withoutGPU(_ arguments: [String]) -> [String] {
+        guard let index = arguments.firstIndex(of: "--remote") else { return arguments }
+        return Array(arguments[..<index] + arguments[(index + 2)...])
     }
 
     @ObservationIgnored private var jobReachedAnImage = false
@@ -830,7 +876,7 @@ final class AppModel {
         guard job.isAnalysis else {
             return QuitWarning(title: "Quit before this finishes?", text: "“\(job.title)” is still running.\(progress) Finished work is kept.")
         }
-        var text = "Images are still being analyzed.\(progress) Finished grades are saved. To grade the rest, choose Analyze again later."
+        var text = "Images are still being analyzed.\(progress) Finished grades are saved, and the rest stays in the queue for next time."
         if !borrowed.isEmpty { text += " Copies downloaded from iCloud for this are removed the next time you open the app." }
         return QuitWarning(title: "Quit and stop analyzing?", text: text)
     }
@@ -877,7 +923,8 @@ final class AppModel {
             message.details = warnings
             notice = message
         case .cancelled(let done):
-            notice = Notice(text: "Stopped. \(done.map { "\(Self.count($0, "item")) finished" } ?? "Finished work") before stopping, and nothing was lost.",
+            let left = arguments.first == "analyze" ? stillWaiting.count : 0
+            notice = Notice(text: "Stopped. \(done.map { "\(Self.count($0, "item")) finished" } ?? "Finished work") before stopping, and nothing was lost.\(left > 0 ? " \(Self.count(left, "image")) stayed in the queue." : "")",
                             undoBatch: latestBatch?.id == previousBatch?.id ? nil : latestBatch?.id)
         case .failed(let message):
             // Failing before the first image means something on this Mac isn't ready, such as a missing model.
@@ -893,7 +940,7 @@ final class AppModel {
     }
 
     /// Replaces the file in one step, so the engine never reads half a list.
-    private static func write(_ ids: [Int64], to url: URL) throws {
+    static func write(_ ids: [Int64], to url: URL) throws {
         try Data((ids.map(String.init).joined(separator: "\n") + "\n").utf8).write(to: url, options: .atomic)
     }
 
@@ -1074,12 +1121,13 @@ final class AppModel {
     func startCloudAnalysis(_ ids: [Int64]) { rented.offer(for: ids) { [weak self] in await self?.analyzeFromCloud(ids) } }
 
     /// One analysis of the whole list. Meanwhile the next images are downloaded, and the copies of graded ones removed.
-    func analyzeFromCloud(_ ids: [Int64]) async {
-        let files = cloudToAnalyze(ids).compactMap(item)
+    /// `again` is set when a saved queue continues. That can hold images on this Mac too, and ones to grade again.
+    func analyzeFromCloud(_ ids: [Int64], continuing again: Bool? = nil) async {
+        let files = (again == nil ? cloudToAnalyze(ids) : ids).compactMap(item)
         guard !files.isEmpty, job == nil else { return }
         job = Job(title: "Analyzing from iCloud", isAnalysis: true, usesCloud: true, total: files.count)
         live = LiveAnalysis()
-        openQueue(files.map(\.id), again: false)
+        openQueue(files.map(\.id), again: again ?? false)
         cloudRun = CloudRun()
         var analyzed = 0, handled = 0, notes: [String] = [], failure: String?, reachedAnImage = false
 
@@ -1091,10 +1139,10 @@ final class AppModel {
             }
             queueFile = file
             let feeder = Task { await feedFromCloud() }
-            let arguments = ["analyze", "--ids-file", file.path, "--follow", "--wait"] + (quickAnalysis ? ["--quick"] : []) + rented.analyzeArguments
+            let arguments = ["analyze", "--ids-file", file.path, "--follow", "--wait"] + (again == true ? ["--force"] : []) + (quickAnalysis ? ["--quick"] : []) + rented.analyzeArguments
             switch await run("", arguments, partFrom: handled) {
             case .finished(let result, let warnings):
-                analyzed += result["analyzed"]?.int ?? 0
+                analyzed += (result["analyzed"]?.int ?? 0) + doneBeforeSwitch
                 notes += warnings
             case .cancelled(let done): analyzed += done ?? 0
             case .failed(let text): failure = text
@@ -1107,9 +1155,9 @@ final class AppModel {
             reachedAnImage = reachedAnImage || jobReachedAnImage
             tried = Set(queue)  // anything that was added at the very end gets another turn
         }
-        closeQueue()
-
         let wasStopped = job?.isStopping == true
+        closeQueue(isFinished: !wasStopped && failure == nil)
+
         job?.step = "finishing"
         await refresh(Array(cloudRun.touched))
         await savePreviews(cloudRun.touched.filter { item($0).map { borrowed[$0.path] != nil } ?? false })  // now, while the originals are here
@@ -1126,8 +1174,9 @@ final class AppModel {
         notes = cloudRun.problems + notes
         failure = failure ?? cloudRun.failure
         cloudRun = CloudRun()
-        var text = "Analyzed \(Self.count(analyzed, "image")) from iCloud."
+        var text = "Analyzed \(Self.count(analyzed, "image"))\(again == nil ? " from iCloud" : "")."
         if wasStopped { text += " Stopped." }
+        if wasStopped || failure != nil, !stillWaiting.isEmpty { text += " \(Self.count(stillWaiting.count, "image")) stayed in the queue." }
         if !notes.isEmpty { text += " \(Self.count(notes.count, "problem"))." }
         if kept > 0 { text += " \(Self.count(kept, "local copy", plural: "local copies")) couldn’t be removed yet. The app will try again." }
         notice = Notice(text: text, details: notes, isProblem: failure != nil || !notes.isEmpty || kept > 0)
@@ -1210,7 +1259,10 @@ final class AppModel {
     private func giveUpDownloading(_ why: String) {
         cloudRun.failure = why
         cloudRun.arriving = [:]
-        removeFromQueue(queue.filter { id in item(id).map { !cloudDownload.isLocal($0.path) } ?? true })
+        let gone = queue.filter { id in item(id).map { !cloudDownload.isLocal($0.path) } ?? true }
+        removeFromQueue(gone)
+        waiting = gone + waiting
+        keepQueue()
     }
 
     /// Removes the copies of images that were graded or taken out of the queue. Their previews are saved first.
@@ -1276,12 +1328,79 @@ final class AppModel {
         queue = ids
         queueAgain = again
         takenOut = []
+        opened = nil
         queueIsOpen = true
+        if rented.isOn { rented.lookForKey() }
+        let known = Set(ids)
+        waiting.removeAll { known.contains($0) || !waitingAgain && item($0)?.isGraded != false }  // some may have been graded since
+        keepQueue()
     }
 
-    private func closeQueue() {
+    /// What a run that was stopped or failed didn't get to stays for later.
+    private func closeQueue(isFinished: Bool) {
+        isSwitching = false
+        if !isFinished {
+            let left = (opened.map { [$0] } ?? []) + queue, known = Set(left)
+            if !left.isEmpty { waitingAgain = queueAgain || waitingAgain && !waiting.isEmpty }
+            waiting = left + waiting.filter { !known.contains($0) }
+        }
+        opened = nil
         queueIsOpen = false
         queue = []
+        keepQueue()
+    }
+
+    // MARK: The queue that is kept
+
+    /// Images from an analysis that was stopped, failed or was cut off by quitting. Next one first.
+    private(set) var waiting: [Int64] = []
+    /// Some of those were to be graded again.
+    @ObservationIgnored private var waitingAgain = false
+    /// The image that is being looked at.
+    @ObservationIgnored private var opened: Int64?
+
+    /// Those that can still be graded.
+    var stillWaiting: [Int64] {
+        waiting.filter { id in item(id).map { [.present, .cloudOnly].contains($0.status) && (waitingAgain || !$0.isGraded) } ?? false }
+    }
+
+    private func open(_ id: Int64) {
+        queue.removeAll { $0 == id }
+        waiting.removeAll { $0 == id }
+        opened = id
+        keepQueue()
+    }
+
+    /// Saved in the library with every change, so that nothing is lost however the app ends.
+    private func keepQueue() {
+        var ids = queueIsOpen ? (opened.map { [$0] } ?? []) + queue : []
+        let known = Set(ids), again = queueIsOpen && queueAgain || !waiting.isEmpty && waitingAgain
+        ids += waiting.filter { !known.contains($0) }
+        if ids.isEmpty, (settings["app_queue"] ?? "").isEmpty { return }
+        setSetting("app_queue", ids.isEmpty ? "" : ((again ? ["again"] : []) + ids.map(String.init)).joined(separator: " "))
+    }
+
+    private func readQueue() {
+        let words = setting("app_queue").split(separator: " ")
+        waitingAgain = words.first == "again"
+        waiting = words.compactMap { Int64($0) }
+    }
+
+    /// Goes on where the last analysis stopped. While another one runs, the images join its queue instead.
+    func continueQueue() {
+        let ids = stillWaiting, again = waitingAgain
+        guard !ids.isEmpty else { return }
+        if queueIsOpen { return addToQueue(ids) }
+        guard job == nil else { return }
+        let usesCloud = !cloudOnly(ids).isEmpty
+        rented.offer(for: ids) { [weak self] in
+            if usesCloud { await self?.analyzeFromCloud(ids, continuing: again) } else { await self?.analyzeHere(ids, again: again) }
+        }
+    }
+
+    func forgetQueue() {
+        waiting = []
+        keepQueue()
     }
 
     /// Those that can join the running analysis.
@@ -1299,6 +1418,7 @@ final class AppModel {
     func addToQueue(_ ids: [Int64]) {
         let new = queueable(ids)
         editQueue { $0 += new }
+        if !new.isEmpty, rented.isUsedByRun { rented.offerToRunning() }  // nothing goes there without a yes
     }
 
     func analyzeNext(_ id: Int64) {
@@ -1326,6 +1446,9 @@ final class AppModel {
         takenOut.subtract(new)
         if let total = job?.total { job?.total = total + new.count - queue.count }
         queue = new
+        let known = Set(new)
+        waiting.removeAll(where: known.contains)
+        keepQueue()
         guard let queueFile else { return }
         do {
             try Self.write(new, to: queueFile)
@@ -1356,9 +1479,12 @@ final class AppModel {
         Array(arrangement.order.lazy.filter { self.item($0).map(SmartList.notAnalyzed.contains) ?? false }.prefix(limit))
     }
 
-    /// A rough time, from about 14 seconds per image measured on an M2 Ultra.
-    static func analysisTime(_ count: Int) -> String {
-        let minutes = Double(count) * 14 / 60
+    /// Whether each image is also asked about as a whole: does everything in it look real?
+    var checksScene: Bool { setting("scene_check") != "0" && !quickAnalysis }
+
+    /// A rough time, from about 14 seconds per image measured on an M2 Ultra, and 10 more to check the scene.
+    static func analysisTime(_ count: Int, checksScene: Bool = false) -> String {
+        let minutes = Double(count) * (checksScene ? 24 : 14) / 60
         if minutes < 1.5 { return "about a minute" }
         if minutes < 90 { return "about \(Int(minutes.rounded())) minutes" }
         return "about \(Int((minutes / 60).rounded())) hours"
@@ -1382,7 +1508,7 @@ final class AppModel {
         await perform("Analyzing images", ["analyze", "--ids-file", file.path, "--follow"] + (again ? ["--force"] : []) + (quickAnalysis ? ["--quick"] : []) + rented.analyzeArguments,
                       failure: failure) { result in
             finished = true
-            let analyzed = result["analyzed"]?.int ?? 0, failed = result["failed"]?.int ?? 0, skipped = result["skipped"]?.int ?? 0
+            let analyzed = (result["analyzed"]?.int ?? 0) + doneBeforeSwitch, failed = result["failed"]?.int ?? 0, skipped = result["skipped"]?.int ?? 0
             var text = "Analyzed \(Self.count(analyzed, "image"))."
             if failed > 0 { text += " \(Self.count(failed, "image")) couldn’t be analyzed." }
             if skipped > 0 { text += " \(skipped.formatted()) already done or not available." }
@@ -1499,7 +1625,7 @@ final class AppModel {
     static let handChecker = "clef-2:35b-a3b-nvfp4"
 
     static let settingDefaults = [
-        "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "pass_at": "80", "fail_below": "55",
+        "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "scene_check": "1", "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
         "app_keep_previews": "1",
         "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_keep_minutes": "15", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",

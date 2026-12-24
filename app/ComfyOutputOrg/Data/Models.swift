@@ -193,7 +193,7 @@ struct Issue: Identifiable, Sendable, Equatable {
     let detector: String
     let box: NormalizedBox?
 
-    var categoryLabel: String { category == "other" ? "Other issue" : category.capitalized }
+    var categoryLabel: String { category != "other" ? category.capitalized : detector == "vlm:scene" ? "Artificial look" : "Other issue" }
 }
 
 struct NamedModel: Identifiable, Sendable, Equatable {
@@ -227,7 +227,7 @@ struct CloseUpPlace: Sendable, Equatable {
     static func summary(_ places: [CloseUpPlace]) -> String? {
         func list(_ some: [CloseUpPlace]) -> String {
             [("full", "whole image"), ("face", "face"), ("mouth", "mouth"), ("hand", "view of hands")].compactMap { kind, name in
-                let n = some.count { $0.kind == kind }
+                let n = some.count { $0.kind == kind || kind == "full" && $0.kind == "scene" }
                 if kind == "full", n > 0 { return "the whole image" }  // a second look shows the same picture
                 return n == 0 ? nil : AppModel.count(n, name, plural: kind == "hand" ? "views of hands" : nil)
             }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
@@ -235,7 +235,7 @@ struct CloseUpPlace: Sendable, Equatable {
         let away = places.filter { $0.place == .rentedGPU }, here = places.filter { $0.place == .thisMac }
         let unused = places.filter { $0.wasSent && $0.place != .rentedGPU }
         guard !places.isEmpty else { return nil }
-        let what = places.contains { $0.kind == "full" } ? "Pictures" : "Close-ups"
+        let what = places.contains { ["full", "scene"].contains($0.kind) } ? "Pictures" : "Close-ups"
         if away.isEmpty, here.isEmpty { return "\(what) were sent to a rented GPU, but the answers weren’t used: \(list(unused))." }
         var parts: [String] = []
         if !away.isEmpty { parts.append("checked on a rented GPU: \(list(away))") }

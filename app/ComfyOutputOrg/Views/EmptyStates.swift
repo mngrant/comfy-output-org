@@ -153,7 +153,7 @@ private struct AnalyzeBanner: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(AppModel.count(count, "image")) not analyzed yet").font(.headline)
             Text(model.quickAnalysis ? "Quick analysis is on. You can stop and continue later."
-                                     : "All of them take \(AppModel.analysisTime(count)). You can stop and continue later.")
+                                     : "All of them take \(AppModel.analysisTime(count, checksScene: model.checksScene)). You can stop and continue later.")
                 .foregroundStyle(.secondary)
         }
     }

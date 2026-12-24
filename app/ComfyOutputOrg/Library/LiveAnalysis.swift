@@ -63,7 +63,13 @@ struct LiveAnalysis: Sendable, Equatable {
             let crops = event["crops"]?.array ?? []
             var titles = ["Look at the whole image"], places: [NormalizedBox?] = [nil], seen: [String: Int] = [:]
             for crop in crops {
-                let name = crop["part"]?.string ?? "", part = ["face", "mouth"].contains(name) ? name : "hand"
+                let name = crop["part"]?.string ?? ""
+                if name == "scene" {
+                    titles.append("Check whether the whole scene looks real")
+                    places.append(nil)
+                    continue
+                }
+                let part = ["face", "mouth"].contains(name) ? name : "hand"
                 seen[part, default: 0] += 1
                 let several = crops.count { $0["part"]?.string == crop["part"]?.string } > 1
                 titles.append("Look closely at \(several ? "\(part) \(seen[part]!)" : "the \(part)")")
@@ -86,7 +92,8 @@ struct LiveAnalysis: Sendable, Equatable {
             guard let index = steps.firstIndex(where: { $0.progress == .now }) else { return }
             let dropped = steps[index].lines
             issues.removeAll { dropped.contains(.issue($0)) }
-            steps[index].lines = [.note("The answer couldn’t be read, so the model is trying again.")]
+            steps[index].lines = steps[index].lines.filter { if case .place = $0 { true } else { false } }
+                + [.note(event["text"]?.string ?? "The answer couldn’t be read, so the model is trying again.")]
         case "graded":
             go(to: steps.count)
             issues = (event["issues"]?.array ?? []).enumerated().compactMap { Self.issue($1, id: -Int64($0) - 1) }

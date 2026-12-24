@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 # 'likeness' is left out on purpose: only the face comparison may report it.
 FULL_CATEGORIES = (
@@ -11,7 +12,8 @@ FULL_CATEGORIES = (
 FACE_CATEGORIES = ("face", "eyes", "teeth", "skin", "seam", "lighting", "blur", "other")
 HAND_CATEGORIES = ("hands", "limbs", "anatomy", "skin", "blur", "other")
 MOUTH_CATEGORIES = ("teeth",)
-CATEGORIES = {"full": FULL_CATEGORIES, "face": FACE_CATEGORIES, "hand": HAND_CATEGORIES, "mouth": MOUTH_CATEGORIES}
+SCENE_CATEGORIES = ("skin", "background", "lighting", "other")
+CATEGORIES = {"full": FULL_CATEGORIES, "scene": SCENE_CATEGORIES, "face": FACE_CATEGORIES, "hand": HAND_CATEGORIES, "mouth": MOUTH_CATEGORIES}
 
 SYSTEM = """You are a strict but fair quality inspector for AI-generated images. You look for \
 mistakes that image generators make and that a careful art director would reject or send back.
@@ -103,6 +105,40 @@ Natural small gaps, slightly crooked teeth, a shadow at the corners of the mouth
 If no teeth show or they look like normal human teeth, return an empty issues list."""
 
 
+# A question of its own. As one more line in _FULL, a picture with its textures wiped away was called "3d" and let through.
+_SCENE = """Inspect how believable the surfaces in this image look, across the whole picture and not only in faces.
+First set `meant_as`: what the image is trying to be. A picture that is meant to be a photo but looks computer-made is still "photo".
+In `asked_for`, name in a few words what the generation prompt asks for that would not look like an ordinary real person, thing or \
+place: a doll, a toy, a statue, a robot, a magical or impossible object, a glossy or airbrushed finish, a rendering, a painted backdrop. \
+Wishes such as "no plastic skin" or "realistic" are the opposite. Write "nothing" when there is no such wish or no prompt.
+Then fill in `surfaces`: go through the picture and list up to 8 of the largest or most noticeable things, such as the skin of the \
+face, the skin of arms, legs and body, hair, clothing, furniture, walls, ground, plants, water and food. For each, set `look`: \
+"natural" when it has the texture, grain and small irregularities it would have in reality, "slightly artificial" when you have to look \
+for it, "artificial" when it plainly looks like plastic, wax, rubber or a computer rendering.
+Then report as issues only surfaces and effects that look artificial by mistake:
+- skin anywhere on the body that is waxy, plastic, airbrushed or without pores and fine hair (category "skin");
+- hair, fabric, wood, stone, metal, plants or food that look like molded plastic, or whose texture is smeared, repeated or missing (category "other");
+- a background that looks painted, pasted in or computer-made behind a photographic subject (category "background");
+- a glow, sheen or evenness of light that no real scene would have (category "lighting").
+Name the place in each description, such as "skin on both forearms". One entry per place.
+Judge only what is large enough in the picture to show its texture. \
+Things that are really made of plastic, latex, glass, wax or polished metal, make-up, wet or oiled skin, studio lighting, blur from \
+depth of field, film looks and color grading are not defects. If the image is an illustration, anime, a painting, a 3D render or a graphic by \
+intention, its look is a choice: return an empty issues list. What you named in `asked_for` is wanted: never report it, nor any surface \
+that belongs to it. If it covers the main subject, such as a doll, its skin, hair and clothes are wanted too."""
+
+_UNREAL = re.compile(
+    r"plastic|dolls?\b|barbie|\bwax|latex|vinyl|rubber|porcelain|ceramic|mannequin|figurine|\btoys?\b|\bclay|statue|sculpt|marble|"
+    r"\bcgi\b|\b3d\b|render|octane|unreal engine|blender|pixar|\bgame|anime|manga|cartoon|comic|illustrat|paint|watercolou?r|drawing|sketch|"
+    r"airbrush|smooth skin|flawless|perfect skin|gloss|\boil|retouch|synthetic|artificial|android|\brobot|cyborg|surreal|dream|"
+    r"ethereal|galax|cosmic|fantas|magic|\bfairy|sci-?fi|futuristic|glow|neon|styli[sz]ed|hologra|iridescent", re.I)
+
+
+def may_want_unreal(positive_prompt: str | None) -> bool:
+    """Whether a prompt could be asking for an artificial look. Only a hint: "no plastic skin" counts too."""
+    return bool(_UNREAL.search(positive_prompt or ""))
+
+
 def _context(positive_prompt: str | None) -> str:
     text = " ".join((positive_prompt or "").split())[:1500]
     if not text:
@@ -125,6 +161,10 @@ def _enlarged(factor: float) -> str:
 def full(positive_prompt: str | None, is_composite: int | None) -> str:
     sheet = _SHEET if is_composite == 1 else _MAYBE_SHEET if is_composite is None else ""
     return _FULL + sheet + _context(positive_prompt)
+
+
+def scene(positive_prompt: str | None, is_composite: int | None) -> str:
+    return _SCENE + (_SHEET if is_composite == 1 else "") + _context(positive_prompt)
 
 
 def face(positive_prompt: str | None, factor: float) -> str:
@@ -184,8 +224,21 @@ MOUTH_SCHEMA = _object(
     issues=_issues(MOUTH_CATEGORIES),
 )
 
+SCENE_SCHEMA = _object(
+    meant_as={"type": "string", "enum": ["photo", "illustration", "3d", "graphic", "other"]},
+    asked_for={"type": "string"},
+    surfaces={
+        "type": "array",
+        "maxItems": 8,
+        "items": _object(what={"type": "string"}, look={"type": "string", "enum": ["natural", "slightly artificial", "artificial"]}),
+    },
+    issues=_issues(SCENE_CATEGORIES),
+)
+
 
 def question(kind: str, factor: float, sheet: int | None, positive_prompt: str | None) -> tuple[str, dict]:
     """The text and the answer's shape for a view of any kind."""
-    text = full(positive_prompt, sheet) if kind == "full" else {"face": face, "hand": hand, "mouth": mouth}[kind](positive_prompt, factor)
-    return text, {"full": FULL_SCHEMA, "face": FACE_SCHEMA, "hand": HAND_SCHEMA, "mouth": MOUTH_SCHEMA}[kind]
+    if kind in ("full", "scene"):
+        return (full(positive_prompt, sheet), FULL_SCHEMA) if kind == "full" else (scene(positive_prompt, sheet), SCENE_SCHEMA)
+    text = {"face": face, "hand": hand, "mouth": mouth}[kind](positive_prompt, factor)
+    return text, {"face": FACE_SCHEMA, "hand": HAND_SCHEMA, "mouth": MOUTH_SCHEMA}[kind]

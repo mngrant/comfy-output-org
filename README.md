@@ -19,13 +19,17 @@ uv sync --python 3.12
 3. Press **Analyze All** or **Try 50 First** in the bar above your images. Try a small batch first and compare the grades with your own judgment.
 
    While it works, press **Watch Live** to see each image as the vision model checks it: what it is looking at, what it says, and the grade. The queue there shows what comes next. Drag to reorder, or add more images from the grid with **Add to Analysis Queue**.
+
+   The queue is saved in your library all the time. After a stop, a quit or a crash, the bar at the bottom shows how many images are left. Press **Continue Analyzing** to go on.
 4. Mark images Keep (K) or Reject (X). After 20 or more, use **Calibrate** in Settings to tune the pass marks to your taste.
 
 Grades are a sorting aid and accuracy varies by style, so look before you delete.
 
 **What counts:** only the people the picture is about. Faces less than half the size of the main one, and the hands beside them, are treated as background. Open mouths get their own close-up to check the teeth. Every main hand gets a second opinion from Clef 2, a small extra model that only judges whether a hand looks right, and a second look from closer when either model has doubts. Without Clef 2, every main hand is looked at twice. A problem seen in one view asks for your review, and it takes both to fail an image. A serious complaint about an arm or leg has to come back in a second look, or it counts for little. Fingers that are truly missing can still go unnoticed.
 
-Expect 20 to 60 seconds per image on an M2 Ultra, so run large folders overnight. The quick option skips the close-ups and second looks. You can stop at any time and continue later.
+**Does it look real?** Each image is also checked as a whole for anything that looks like plastic or a computer rendering: skin on the whole body, hair, clothes, objects, background and light. What the prompt asks for, such as a doll or a glossy finish, is fine, and so are drawings. These problems lower the grade less than a broken hand. Images graded before December 23, 2026 don't have this check until you choose **Analyze Selection Again**. To turn it off, use **Settings > Grading**.
+
+Expect 30 to 70 seconds per image on an M2 Ultra, about 10 of them for that check, so run large folders overnight. The quick option skips the close-ups and second looks. You can stop at any time and continue later.
 
 ## Stop repeated permission questions
 macOS ties folder permissions to an app's signature. By default the app is signed only for this Mac, so each rebuild counts as a new app. A free Apple account fixes that:

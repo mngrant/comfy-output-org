@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS issues (
   severity INTEGER NOT NULL CHECK (severity BETWEEN 1 AND 5),
   confidence REAL NOT NULL DEFAULT 0.5,
   description TEXT NOT NULL,
-  detector TEXT NOT NULL,               -- 'vlm:full','vlm:face','vlm:hand','vlm:mouth','vision','likeness'
+  detector TEXT NOT NULL,               -- 'vlm:full','vlm:scene','vlm:face','vlm:hand','vlm:mouth','vision','likeness'
   x REAL, y REAL, w REAL, h REAL
 );
 CREATE INDEX IF NOT EXISTS idx_issues_image ON issues(image_id);

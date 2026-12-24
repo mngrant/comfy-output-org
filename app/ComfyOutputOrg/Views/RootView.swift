@@ -81,7 +81,7 @@ struct LibraryView: View {
         } detail: {
             content
                 .frame(minWidth: 420)
-                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); StatusBar() } }
+                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); SavedQueueBar(); StatusBar() } }
                 .inspector(isPresented: Binding(get: { model.showInspector && model.viewer != .live },
                                                 set: { if model.viewer != .live { model.showInspector = $0 } })) {
                     InspectorView()
@@ -109,7 +109,7 @@ struct LibraryView: View {
             Button("Analyze") { model.startCloudAnalysis(ids) }
             Button("Cancel", role: .cancel) {}
         } message: { ids in
-            Text("While images are graded, the next \(AppModel.cloudAhead) are downloaded. Each copy is removed from this Mac once its image is graded. The originals stay in iCloud. This downloads \(model.downloadSize(ids).formatted(.byteCount(style: .file))) in total and takes \(AppModel.analysisTime(ids.count)) plus download time. You can stop and continue later.")
+            Text("While images are graded, the next \(AppModel.cloudAhead) are downloaded. Each copy is removed from this Mac once its image is graded. The originals stay in iCloud. This downloads \(model.downloadSize(ids).formatted(.byteCount(style: .file))) in total and takes \(AppModel.analysisTime(ids.count, checksScene: model.checksScene)) plus download time. You can stop and continue later.")
         }
         .confirmationDialog("Download \(AppModel.count(model.downloadRequest?.count ?? 0, "image")) from iCloud?",
                             isPresented: Binding(get: { model.downloadRequest != nil }, set: { if !$0 { model.downloadRequest = nil } }),
@@ -248,6 +248,38 @@ struct LibraryToolbar: ToolbarContent {
     }
 }
 
+/// What an earlier analysis didn't get to.
+struct SavedQueueBar: View {
+    @Environment(AppModel.self) private var model
+    @State private var isConfirming = false
+
+    var body: some View {
+        let count = model.job == nil ? model.stillWaiting.count : 0
+        if count > 0 {
+            VStack(spacing: 0) {
+                Divider()
+                HStack(spacing: 12) {
+                    Image(systemName: "list.bullet").foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text("\(AppModel.count(count, "image")) still in the queue")
+                    Spacer()
+                    Button("Clear Queue…") { isConfirming = true }
+                    Button("Continue Analyzing", systemImage: "play.fill") { model.continueQueue() }
+                        .help("Goes on where the last analysis stopped")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+            .background(.bar)
+            .confirmationDialog("Clear the queue?", isPresented: $isConfirming, titleVisibility: .visible) {
+                Button("Clear Queue", role: .destructive) { model.forgetQueue() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The images stay in your library. They are only no longer lined up to be analyzed.")
+            }
+        }
+    }
+}
+
 /// Progress while the engine works, then a short result.
 struct StatusBar: View {
     @Environment(AppModel.self) private var model
@@ -269,6 +301,7 @@ struct StatusBar: View {
                     Button("Watch Live", systemImage: "eye") { model.openLive() }
                         .help("See what the vision model is looking at and what it finds")
                 }
+                if job.isAnalysis { JoinGPUButton() }
                 Button("Stop") { model.requestStop() }
                     .disabled(job.isStopping)
             }

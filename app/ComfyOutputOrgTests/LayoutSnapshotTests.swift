@@ -129,6 +129,22 @@ struct LayoutSnapshotTests {
         model.analyze([9], again: true)
         while model.live?.graded == nil || model.job != nil { try await Task.sleep(for: .milliseconds(50)) }
         try await draw(RootView().environment(model), "live-graded", dark: false)
+
+        // What was left of an earlier queue, then a running analysis that could move to a rented GPU.
+        for (key, value) in ["app_queue": "10 12 3 14", "remote_enabled": "1", "remote_whole": "1"] { model.setSetting(key, value) }
+        await model.finishWrites()
+        let next = library.model(keys: MemoryKeyStore("k"))
+        await next.start()
+        await next.settle()
+        try await draw(RootView().environment(next), "saved-queue", dark: false)
+        try Data().write(to: hold)
+        try library.writeEngine("echo '{\"event\":\"start\",\"total\":8}'\n\(looking)\nwhile [ -e \"\(hold.path)\" ]; do sleep 0.05; done\necho '{\"event\":\"result\",\"analyzed\":1}'")
+        next.continueQueue()
+        while next.live?.issues.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
+        next.openLive()
+        try await draw(RootView().environment(next), "live-join", dark: false)
+        try FileManager.default.removeItem(at: hold)
+        while next.job != nil { try await Task.sleep(for: .milliseconds(50)) }
     }
 
     @Test(.enabled(if: directory != nil)) func drawSheets() async throws {
@@ -160,6 +176,7 @@ struct LayoutSnapshotTests {
         try await draw(LibraryMoveSheet(isHome: false).environment(model), "move-library", dark: false, size: CGSize(width: 540, height: 440))
         try await draw(LibraryAwayView(problem: .driveMissing("Private")).environment(model), "library-away", dark: false)
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
+        try await draw(GradingSettings().environment(model), "settings-grading", dark: false, size: CGSize(width: 580, height: 900))
 
         try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1450))
     }

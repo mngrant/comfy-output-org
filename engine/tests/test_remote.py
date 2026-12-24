@@ -24,10 +24,11 @@ from imageorg.common import DEFAULTS, EngineError
 from test_analysis import CLEAN, MODEL, FakeOllama, issue
 
 API_KEY, POD_KEY = "account-key-for-tests", "p" * 43
-SETTINGS = {**DEFAULTS, "vision_model": MODEL, "remote_enabled": "1", "remote_keep_minutes": "0"}
+SETTINGS = {**DEFAULTS, "vision_model": MODEL, "scene_check": "0", "remote_enabled": "1", "remote_keep_minutes": "0"}
 HAND = {"hands": [{"fingers_visible": 5, "partly_hidden": False, "stray_fingertips": 0, "missing_in_plain_view": 0}], "issues": []}
 MOUTH = {"mouth": {"teeth_visible": True, "upper_teeth": 8, "separate": True, "regular": True}, "issues": []}
 FACE = {"issues": []}
+SCENE = {"meant_as": "photo", "asked_for": "nothing", "surfaces": [{"what": "skin on the arms", "look": "natural"}], "issues": []}
 SECRET = "a secret prompt nobody else should read"
 FRAMES = [("face", (0.0, 0.0, 0.4, 0.4)), ("mouth", (0.1, 0.2, 0.2, 0.1)), ("hand", (0.6, 0.6, 0.3, 0.3)), ("hand", (0.1, 0.6, 0.3, 0.3))]
 REAL_API, REAL_POD = remote.API, remote.POD
@@ -39,7 +40,7 @@ class FakeRunpod:
 
     def __init__(self):
         self.pods, self.log, self.asked, self.keys = {}, [], [], {}
-        self.answers = {"hand": HAND, "mouth": MOUTH, "face": FACE, "full": CLEAN}
+        self.answers = {"hand": HAND, "mouth": MOUTH, "face": FACE, "full": CLEAN, "scene": SCENE}
         self.ready = self.create_answers = True
         self.step, self.idle = None, 0
         self.create_fails = []  # statuses for the next tries; "lost" makes the pod but drops the reply
@@ -121,7 +122,10 @@ class FakeRunpod:
 
             do_GET = do_POST = do_DELETE = handle_one
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(ThreadingHTTPServer):
+            request_queue_size = 128  # the usual 5 drops connections on a busy Mac, because eight pictures arrive at once
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.port = self.server.server_port
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -1429,3 +1433,73 @@ def test_says_when_the_smaller_software_does_not_start(image, runpod, monkeypatc
     runpod.ready, runpod.step = False, "silent"
     ended = rent({**SETTINGS, "remote_image": image})["ended"]
     assert ("smaller server software" in ended) == (not image) and deleted(runpod)
+
+
+# ---- the look of the whole scene ----
+
+WAXY = {**SCENE, "issues": [issue("skin", severity=3, confidence=0.9, description="Skin on the legs looks waxy.")]}
+
+
+def test_the_scene_goes_only_with_whole_images(conn, image, runpod, ollama):
+    pod_is(runpod)
+    runpod.answers["scene"] = WAXY
+    ollama.replies = [{**CLEAN, "style": "photo"}]
+    analyze(conn, image, {**SETTINGS, "scene_check": "1"})
+    assert not {"scene", "full"} & set(asked_kinds(runpod)) and any(c["messages"][1]["content"].startswith(prompts._SCENE) for c in ollama.chats)
+    runpod.asked.clear()
+    ollama.chats.clear()
+    result, _, crops = analyze(conn, image, {**WHOLE, "scene_check": "1"})
+    assert asked_kinds(runpod).count("scene") == 1 and not ollama.chats and SECRET not in json.dumps([x[1:] for x in runpod.log])
+    assert crops[0]["kind"] == "scene" and crops[0]["checks"] == [{"view": "whole", "on": "runpod", "sent": True, "model": "far-model"}]
+    assert [i["detector"] for i in result["issues"]] == ["vlm:scene"]
+
+
+@pytest.mark.parametrize("prompt,stays", [("a wax doll in a shop window", True), ("a woman on a beach", False)])
+def test_an_unreal_look_that_may_be_wanted_is_judged_here_with_the_prompt(conn, image, runpod, ollama, prompt, stays):
+    pod_is(runpod)
+    runpod.answers["scene"] = WAXY
+    ollama.replies = [SCENE]
+    conn.execute("UPDATE images SET positive_prompt=?", (prompt,))
+    row = conn.execute("SELECT * FROM images").fetchone()
+    result, seen, crops = analyze(conn, row, {**WHOLE, "scene_check": "1"})
+    assert len(ollama.chats) == stays and len(result["issues"]) == (not stays)
+    assert prompt not in json.dumps([x[1:] for x in runpod.log])
+    assert [k["on"] for k in crops[0]["checks"]] == ["runpod"] + ["mac"] * stays
+    if stays:
+        assert prompt in ollama.chats[0]["messages"][1]["content"] and any("Prompts stay on this Mac" in e.get("text", "") for e in seen)
+
+
+def test_no_usable_second_answer_keeps_the_first(conn, image, runpod, ollama):
+    pod_is(runpod)
+    runpod.answers["scene"] = WAXY
+    ollama.replies = ["not json"] * 4
+    conn.execute("UPDATE images SET positive_prompt='a wax doll'")
+    result, _, crops = analyze(conn, conn.execute("SELECT * FROM images").fetchone(), {**WHOLE, "scene_check": "1"})
+    assert ollama.chats and "error" not in crops[0] and [i["detector"] for i in result["issues"]] == ["vlm:scene"]
+
+
+def test_the_scene_is_prepared_ahead_too(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    run = wholes(conn, image, tmp_path, monkeypatch, images, scene_check="1")
+    assert run() == 0 and events()[-1]["analyzed"] == 6 and not ollama.chats
+    assert asked_kinds(runpod).count("scene") == 6 and len(runpod.asked) == 6 * 8
+
+
+def test_the_person_can_agree_to_more_images_while_it_runs(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    run = wholes(conn, image, tmp_path, monkeypatch, images, yes={1})
+    real, done = cli.save_analysis, []
+
+    def save(c, iid, result):
+        done.append(iid)
+        if len(done) == 2:
+            (tmp_path / "new").write_text("\n".join(map(str, [1, 5, 6])))
+            os.replace(tmp_path / "new", tmp_path / "yes.txt")
+        if len(done) == 5:
+            (tmp_path / "yes.txt").unlink()  # then what was agreed to before still holds
+        real(c, iid, result)
+
+    monkeypatch.setattr(cli, "save_analysis", save)
+    assert run() == 0 and events()[-1]["analyzed"] == 6
+    sent = {r["image_id"] for r in conn.execute("SELECT image_id, raw_json FROM analyses") if "runpod" in r["raw_json"]}
+    assert sent == {1, 5, 6} - set(done[:2]) | {1}

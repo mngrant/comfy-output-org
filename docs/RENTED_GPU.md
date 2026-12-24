@@ -8,9 +8,9 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 | Close-ups of hands and mouths, as fresh JPEGs without metadata. Every hand goes twice: once with some space around it, once from closer and mirrored | Your prompts, file names, folders, workflows |
 | The app's own fixed question | Your Runpod key (it goes to Runpod's API only, never into the pod) |
 | Faces, only if you turn on **Send faces too** | |
-| Whole images, only if you turn on **Send whole images too**. At most 1536 pixels long, and a second time mirrored when something looks badly wrong | |
+| Whole images, only if you turn on **Send whole images too**. At most 1536 pixels long, once to find mistakes and once to check whether everything looks real, and again mirrored when something looks badly wrong | |
 
-- That is at most 10 close-ups per image (4 hands twice, 2 mouths), or 13 with faces. Whole images add one or two.
+- That is at most 10 close-ups per image (4 hands twice, 2 mouths), or 13 with faces. Whole images add up to three.
 - **Whole images show everything**: every face and the whole background. With that switch on, all close-ups may go too, whatever they show.
 - Without that switch, a hand close-up stays on this Mac if it shows more than a quarter of a face, or if a face fills more than a quarter of it. That goes for both of its views. This depends on the app finding the face.
 - A cropped face still shows who someone is. A mouth is part of a face, and a hand close-up can show clothing, background, or a face the app did not notice.
@@ -25,7 +25,12 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 4. Press **Test Connection**. It asks for a price and rents nothing.
 5. Turn on **Check close-ups on a rented GPU**.
 
-From then on the app asks before every run of 20 images or more. Smaller runs stay on this Mac; **Only offer it from** in the same settings changes that number. The live view shows which pod is in use, what was sent and answered, or why nothing is. Images you add to the queue later are checked on this Mac.
+From then on the app asks before every run of 20 images or more. Smaller runs stay on this Mac; **Only offer it from** in the same settings changes that number. The live view shows which pod is in use, what was sent and answered, or why nothing is.
+
+### An analysis that is already running
+**Use a Rented GPU…**, beside **Stop** and in the live view, moves everything that still waits in the queue to a rented GPU, whatever its number. You see the price first. The current image is finished, and this Mac goes on alone until the pod is ready. When you add images while a pod is in use, the app asks whether they may go there too. Without a yes they are checked on this Mac.
+
+If the queue needs longer than your limits allow, the question says so. Limits can't change while a pod exists or a run uses one, so raise them first.
 
 ### Whole images
 Without whole images, the rented GPU mostly waits: this Mac looks at each whole image itself, and that takes the longest. With **Send whole images too**, the pod does it, and the app prepares up to six images ahead, so there is always something waiting for the pod. This Mac keeps the work it is quick at or that must stay here: finding faces and hands and cutting the close-ups takes it about 0.1 seconds per image, and the hand checker and the likeness comparison run here too. When eight or more pictures are waiting, the vision model on this Mac also takes some from the end of the line.
@@ -50,7 +55,7 @@ Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15,
 | RTX 4090 / RTX 3090 (smaller model, see below) | 24 GB | $0.89 / $0.50 |
 
 - You pay from the moment the pod starts, including the start itself. Expect 4 to 10 minutes and $0.05 to $0.15 per start. The first real one took 8 minutes on an RTX 6000 Ada: 5:20 until Runpod had downloaded and unpacked the software, half a minute to download the model, and about 2 minutes to start the server, load the model and warm up. Runpod's console already shows a green light after the first part. The app shows which step it is at. Close-ups are checked on this Mac until it is ready.
-- The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac (at best 5 when whole images go to the pod too), while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.34 to $0.68. **These are our estimates**, not measurements.
+- The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac, 10 more to check the whole scene (at best 5 in all when whole images go to the pod too), while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.57 to $0.91. **These are our estimates**, not measurements.
 - The standard limits are $1.20 an hour, $1.00 per rental and 60 minutes. The amount shown is an estimate. Disk space adds less than one cent an hour.
 - Nothing costs anything once the pod is deleted, unless you add a network volume. A pod that waits 10 minutes on an L40 costs about $0.14.
 

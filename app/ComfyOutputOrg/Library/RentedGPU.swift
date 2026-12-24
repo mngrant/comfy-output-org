@@ -50,7 +50,11 @@ final class RentedGPU {
         let offer: Offer
         /// The pod is there already, from an earlier run.
         var isRunning = false
-        fileprivate let work: @MainActor () async -> Void
+        /// How long that one has been on, in hours.
+        var used = 0.0
+        /// Starts the analysis. Nil when one is running already, which then goes on with the GPU.
+        fileprivate let work: (@MainActor () async -> Void)?
+        var isForRunning: Bool { work == nil }
     }
 
     /// What happened to the close-ups of a run.
@@ -152,21 +156,47 @@ final class RentedGPU {
 
     /// Asks first when close-ups could go to a rented GPU, and otherwise starts `work` right away.
     func offer(for images: [Int64], _ work: @escaping @MainActor () async -> Void) {
-        guard let model else { return }
         if !isOn || whyNot(images.count) != nil {
             if status == nil || !runIsOpen { tally = Tally(); explanation = isOn ? whyNot(images.count) : nil }
-            Task { await work() }
+            Task { await run(work) }
             return
         }
         guard !isPreparing, question == nil else { return }
+        ask(about: images, work)
+    }
+
+    /// Images in the running analysis that stay on this Mac so far.
+    var notAgreed: [Int64] {
+        guard let model, model.queueIsOpen, model.job?.isStopping == false else { return [] }
+        return isUsedByRun ? model.queue.filter { !agreed.contains($0) } : model.queue
+    }
+
+    /// The running analysis could send more than it does now.
+    var canJoin: Bool { isOn && hasKey && model?.quickAnalysis == false && !isPreparing && question == nil && !notAgreed.isEmpty }
+
+    /// Asks whether what still waits in the running analysis may go to a rented GPU too. That is up to the person, so
+    /// the number of images doesn't matter.
+    func offerToRunning() {
+        guard canJoin else { return }
+        if isUsedByRun, let status {
+            question = Question(images: notAgreed, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), work: nil)
+        } else {
+            ask(about: notAgreed, nil)
+        }
+    }
+
+    private func hours(_ status: Status) -> Double { max(0, Date.now.timeIntervalSince(status.since)) / 3600 }
+
+    private func ask(about images: [Int64], _ work: (@MainActor () async -> Void)?) {
+        guard let model else { return }
         isPreparing = true
         Task {
             if !canReuse { await end() }  // one from a run that has just finished, or with another model
-            tally = Tally()
+            if work != nil { tally = Tally() }
             explanation = nil
             if let status, canReuse {
                 isPreparing = false
-                question = Question(images: images, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, work: work)
+                question = Question(images: images, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), work: work)
                 return
             }
             do {
@@ -177,7 +207,7 @@ final class RentedGPU {
                 isPreparing = false
                 explanation = "No GPU was rented. \(AppModel.plain(error))"
                 model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) The images are analyzed on this Mac instead.")
-                await work()
+                if let work { await run(work) }
             }
         }
     }
@@ -199,25 +229,58 @@ final class RentedGPU {
 
     func answer(_ question: Question, useGPU: Bool) {
         self.question = nil
+        guard let work = question.work else {
+            if useGPU { join(question) }
+            return
+        }
         if !useGPU { explanation = "You chose to analyze this run on this Mac only." }
         Task {
             if useGPU { begin(question) }
-            await question.work()
-            defer { runIsOpen = false }
-            agreed = []
-            let stays = staysAfterRun && status != nil && status?.state != .ending
-            if !stays { await end() }
-            // Kept until now, because the analysis may still have been about to read it when the pod ended.
-            if useGPU, let agreedFile {
-                try? FileManager.default.removeItem(at: agreedFile)
-                self.agreedFile = nil
+            await run(work)
+        }
+    }
+
+    /// The running analysis goes on with the GPU, for the images that were asked about and still wait.
+    private func join(_ question: Question) {
+        guard let model else { return }
+        let left = Set(notAgreed), images = question.images.filter(left.contains)
+        guard !images.isEmpty else {  // it went on meanwhile, and a pod must never start for nothing
+            explanation = "The queue was finished before a GPU was needed."
+            return
+        }
+        if isUsedByRun, let agreedFile {  // the engine reads this list again before each image
+            do {
+                try AppModel.write(Array(agreed.union(images)), to: agreedFile)
+                agreed.formUnion(images)
+            } catch {
+                model.alert = AlertMessage(title: "The images stay on this Mac", text: "A temporary file couldn’t be written. Check that the disk isn’t full.")
             }
-            if useGPU, stays {
-                model?.notice?.text += " The rented GPU waits up to \(AppModel.count(waitMinutes, "minute")) for the next run."
-            } else if useGPU, let ending {
-                let text = ending.reason == "stopped" ? "" : " \(ending.reason)"
-                model?.notice?.text += "\(text) The rented GPU is deleted. It cost about \(Self.money(ending.cost))."
-            }
+            return
+        }
+        let old = agreedFile
+        begin(Question(images: images, offer: question.offer, isRunning: question.isRunning, work: nil))
+        if let old, old != agreedFile { try? FileManager.default.removeItem(at: old) }
+        if isUsedByRun { model.switchToRentedGPU() }
+    }
+
+    /// Does the work, then decides what happens to the pod. The analysis may get one only while it runs.
+    private func run(_ work: @MainActor () async -> Void) async {
+        await work()
+        guard runIsOpen else { return }
+        defer { runIsOpen = false }
+        agreed = []
+        let stays = staysAfterRun && status != nil && status?.state != .ending
+        if !stays { await end() }
+        // Kept until now, because the analysis may still have been about to read it when the pod ended.
+        if let agreedFile {
+            try? FileManager.default.removeItem(at: agreedFile)
+            self.agreedFile = nil
+        }
+        if stays {
+            model?.notice?.text += " The rented GPU waits up to \(AppModel.count(waitMinutes, "minute")) for the next run."
+        } else if let ending {
+            let text = ending.reason == "stopped" ? "" : " \(ending.reason)"
+            model?.notice?.text += "\(text) The rented GPU is deleted. It cost about \(Self.money(ending.cost))."
         }
     }
 
@@ -401,16 +464,22 @@ final class RentedGPU {
     }
 
     /// The most pictures one image can send: four hands seen twice, two mouths, three faces if they may go, and the whole
-    /// image, twice when something looks wrong, if that may go.
+    /// image if that may go: once for mistakes, once for how real it looks, and once more when something looks wrong.
     /// The numbers are those of the engine (pipeline.py), and its tests check that they agree.
-    nonisolated static func closeUpsPerImage(withFaces: Bool, withWhole: Bool = false) -> Int { 4 * 2 + 2 + (withFaces ? 3 : 0) + (withWhole ? 2 : 0) }
+    nonisolated static func closeUpsPerImage(withFaces: Bool, withWhole: Bool = false) -> Int { 4 * 2 + 2 + (withFaces ? 3 : 0) + (withWhole ? 3 : 0) }
 
     /// Roughly what a run costs. The pod exists for as long as the run takes: about 15 seconds per image for the whole
-    /// picture on this Mac, or 5 when the pod does that too, and at worst 1.5 seconds more for each close-up. These are guesses.
-    nonisolated static func estimate(images: Int, withFaces: Bool, withWhole: Bool = false, price: Double, limit: Double) -> ClosedRange<Double> {
-        let hourly = Double(images) / 3600 * price
-        let most = min(limit, hourly * (15 + 1.5 * Double(closeUpsPerImage(withFaces: withFaces))))
-        return min(most, hourly * (withWhole ? 5 : 15))...most
+    /// picture on this Mac, 10 more to check the scene, or 5 in all when the pod does that too, and at worst 1.5 seconds more for each close-up. These are guesses.
+    nonisolated static func estimate(images: Int, withFaces: Bool, withWhole: Bool = false, checksScene: Bool = false, price: Double, limit: Double) -> ClosedRange<Double> {
+        let hourly = Double(images) / 3600 * price, here = checksScene && !withWhole ? 25.0 : 15
+        let most = min(limit, hourly * (here + 1.5 * Double(closeUpsPerImage(withFaces: withFaces))))
+        return min(most, hourly * (withWhole ? 5 : here))...most
+    }
+
+    /// Hours a run needs at the very least, when that is more than the limits leave. Then this Mac has to do the rest.
+    nonisolated static func overrun(images: Int, withWhole: Bool, checksScene: Bool = false, price: Double, limit: Double, minutes: Double, used: Double) -> Double? {
+        let needed = Double(images) * (withWhole ? 5 : checksScene ? 25 : 15) / 3600, left = max(0, min(minutes / 60, price > 0 ? limit / price : .infinity) - used)
+        return needed > left ? needed : nil
     }
 
     nonisolated static func money(_ amount: Double) -> String {

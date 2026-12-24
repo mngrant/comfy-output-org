@@ -120,7 +120,7 @@ private struct LiveQueue: View {
             HStack {
                 Text(model.queue.isEmpty ? "Nothing else is waiting" : "Up Next: \(model.queue.count.formatted())").font(.headline)
                 if !model.queue.isEmpty {
-                    Text(AppModel.analysisTime(model.queue.count)).foregroundStyle(.secondary)
+                    Text(AppModel.analysisTime(model.queue.count, checksScene: model.checksScene)).foregroundStyle(.secondary)
                     Spacer()
                     Button("Remove All") { model.removeFromQueue(model.queue) }
                         .controlSize(.small)
@@ -131,6 +131,17 @@ private struct LiveQueue: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
+            let later = model.queueable(model.stillWaiting)
+            if !later.isEmpty {
+                HStack {
+                    Text("\(AppModel.count(later.count, "image")) from an earlier queue").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Add") { model.continueQueue() }.help("Put them at the end of this queue")
+                }
+                .controlSize(.small)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
             if !model.queue.isEmpty {
                 List {
                     ForEach(model.queue, id: \.self) { id in

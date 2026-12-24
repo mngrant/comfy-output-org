@@ -294,8 +294,12 @@ def combine(full_answer: dict, records: list[dict], categories: dict[str, tuple[
     if again is not None and not serious(parse_issues(again, categories["full"], "vlm:full")):
         full = [_soften(i, 2) if needs_second_look(i) else i for i in full]
     crops, hands, mouths, dropped = [], [], [], []
+    scenery = lambda i: people.is_about_bystander(i["description"], box_of(i))
+    for r in records:  # the look of the whole scene is another question about the whole image, not a close-up that could overrule it
+        if r["kind"] == "scene" and isinstance(r.get("answer"), dict):
+            full += [{**i, "severity": min(i["severity"], 2)} if scenery(i) else i for i in parse_issues(r["answer"], categories["scene"], "vlm:scene")]
     for r in records:
-        if not isinstance(r.get("answer"), dict) or people.is_bystander_crop(r["kind"], tuple(r["box"])):
+        if r["kind"] == "scene" or not isinstance(r.get("answer"), dict) or people.is_bystander_crop(r["kind"], tuple(r["box"])):
             continue
         frame = tuple(r["box"])
         found, away = close_up_issues(r["kind"], r, categories[r["kind"]])

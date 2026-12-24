@@ -151,7 +151,7 @@ def _watch_cloud(where: str, coming: list[int], usable: dict[int, bool], ended: 
                 pass  # the library was busy, so it is tried again
 
 
-def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list[int], away, agreed: frozenset[int], ahead) -> tuple[int, int] | None:
+def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list[int], away, may_go, ahead) -> tuple[int, int] | None:
     """How many worked and how many failed. None when it was stopped."""
     from . import analysis
 
@@ -181,7 +181,7 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list
             continue
         iid = todo.pop(0)
         handled.add(iid)
-        row = image(iid)
+        row, agreed = image(iid), may_go()
         if ahead:
             ahead.plan([row if i == iid else image(i) for i in [iid, *todo[:ahead.IMAGES]] if i in agreed])
         result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]), **({"away": away, "ahead": ahead} if iid in agreed else {}))
@@ -202,13 +202,13 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list
 
 
 def _close_ups(conn, a, settings: dict):
-    """The rented GPU and the images whose close-ups may go there, when the person turned it on and agreed to this run."""
+    """The rented GPU, when the person turned it on, and what tells for which images they agreed to it. That list can grow while this runs."""
     if not a.remote or a.quick or settings["remote_enabled"] != "1":
-        return None, frozenset()
+        return None, frozenset
     from .analysis import remote
     pod_key = keys().get("pod_key")
     if not pod_key:
-        return None, frozenset()
+        return None, frozenset
     here, where = threading.get_ident(), conn.execute("PRAGMA database_list").fetchone()["file"]
 
     def save(iid: int, crops: list[dict]) -> None:
@@ -217,7 +217,15 @@ def _close_ups(conn, a, settings: dict):
         with contextlib.closing(db.connect(where)) as own:  # a connection belongs to one thread
             _record_sent(own, iid, crops)
 
-    return remote.CloseUps(pod_key, settings, save), frozenset(db.read_ids(conn, a.remote))
+    known: frozenset[int] = frozenset(db.read_ids(conn, a.remote))
+
+    def agreed() -> frozenset[int]:
+        nonlocal known
+        with contextlib.suppress(EngineError, OSError):  # the app removes the list at the end
+            known = frozenset(db.read_ids(conn, a.remote))
+        return known
+
+    return remote.CloseUps(pod_key, settings, save), agreed
 
 
 def cmd_remote(conn, a) -> dict:
