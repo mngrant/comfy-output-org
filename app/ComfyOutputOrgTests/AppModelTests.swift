@@ -19,6 +19,22 @@ struct AppModelTests {
         try await LibraryDatabase(path: library.database.path).items(ids: [id]).first?.review
     }
 
+    /// It used to jump back when the library was read in the same moment, for example at the end of a run.
+    @Test func aSettingChangedWhileTheLibraryIsReadStays() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        try library.create { try $0.addImage(1) }
+        let model = library.model()
+        await model.start()
+        for n in 1...60 {
+            async let reading: Void = model.reload()
+            for _ in 0..<(n % 12) { await Task.yield() }
+            model.setSetting("remote_keep_minutes", "\(n)")
+            await reading
+            #expect(model.setting("remote_keep_minutes") == "\(n)")
+        }
+    }
+
     @Test func firstStartCreatesTheLibrary() async throws {
         let library = try TestLibrary()
         defer { library.remove() }

@@ -199,6 +199,7 @@ final class AppModel {
     @ObservationIgnored private var writeTask: Task<Void, Never>?
     /// Reviews changed while a reload was running. They win over what the reload read.
     @ObservationIgnored private var freshReviews: [Int64: Review] = [:]
+    @ObservationIgnored private var freshSettings: [String: String] = [:]
 
     init(location: LibraryLocation = LibraryLocation(), defaults: UserDefaults = .standard, keys: any KeyStore = KeychainKeyStore(),
          podKeys: any KeyStore = KeychainKeyStore(service: "pod", account: "Rented pod key", label: "Rented pod key"),
@@ -279,6 +280,7 @@ final class AppModel {
         guard let database else { return }
         await finishWrites()
         freshReviews = [:]
+        freshSettings = [:]
         do {
             let snapshot = try await database.snapshot()
             // First, so that images on screen right after this can be saved.
@@ -289,7 +291,7 @@ final class AppModel {
             indexOf = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) })
             for (id, review) in freshReviews { indexOf[id].map { items[$0].review = review } }
             roots = snapshot.roots
-            settings = snapshot.settings
+            settings = snapshot.settings.merging(freshSettings) { $1 }
             latestBatch = snapshot.latestBatch
             storedSourceDirs = snapshot.sourceDirs
             versions.notCompared = snapshot.notCompared
@@ -1690,6 +1692,7 @@ final class AppModel {
         guard let database, settings[key] != value else { return }
         let previous = settings[key]
         settings[key] = value
+        freshSettings[key] = value
         if Self.levelKeys.contains(key) { needsRegrade = true }
         let earlier = writeTask
         writeTask = Task {
@@ -1700,6 +1703,7 @@ final class AppModel {
                 if key == "app_keep_previews" { await previews.turn(on: setting(key) == "1") }
             } catch {
                 settings[key] = previous
+                freshSettings[key] = nil
                 show("That setting wasn’t saved", error)
             }
         }
