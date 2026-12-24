@@ -601,11 +601,11 @@ final class RentedGPU {
     nonisolated static func closeUpsPerImage(withFaces: Bool, withWhole: Bool = false) -> Int { 4 * 2 + 2 + (withFaces ? 3 : 0) + (withWhole ? 3 : 0) }
 
     /// Roughly what a run costs. The pod exists for as long as the run takes: about 15 seconds per image for the whole
-    /// picture on this Mac, 10 more to check the scene, or 5 in all when the pod does that too, and at worst 1.5 seconds more for each close-up. These are guesses, unless the `pace` was measured.
+    /// picture on this Mac, 10 more to check the scene, or 12 in all when the pod does that too, and at worst 1.5 seconds more for each close-up, unless the `pace` was measured.
     nonisolated static func estimate(images: Int, withFaces: Bool, withWhole: Bool = false, checksScene: Bool = false, pace: Double? = nil, price: Double, limit: Double) -> ClosedRange<Double> {
         let hourly = Double(images) / 3600 * price, here = checksScene && !withWhole ? 25.0 : 15
         let most = min(limit, hourly * (here + 1.5 * Double(closeUpsPerImage(withFaces: withFaces))))
-        let least = min(limit, hourly * (pace ?? (withWhole ? 5 : here)))
+        let least = min(limit, hourly * (pace ?? (withWhole ? usualPace(withWhole: true, checksScene: checksScene) : here)))
         return least...max(least, most)
     }
 
