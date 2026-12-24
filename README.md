@@ -96,6 +96,9 @@ To see a source photo, select an image, or group by Source Image. **Show in Find
 
 Matched photos are copied to the `sources` folder next to the library file, so later cleanups do not break the match. In an encrypted library those copies are encrypted, so **Show in Finder** needs the original.
 
+## Comparison sheets
+Some workflows save the finished image and a second one that shows it beside its inputs. The app finds the finished image inside the sheet and links the two. Only the finished image is analyzed, and the sheet gets the same grade, so flaws in an input photo no longer count. **Show Finished Image** and **Show Comparison Sheet** in the inspector lead from one to the other. Keep and Reject stay separate. A sheet whose finished image wasn't saved, or that shows it very small, is analyzed as a whole.
+
 ## Versions of the same picture
 **Versions** in the sidebar puts images side by side that show the same picture: copies in other sizes, a small result and its upscaled or refined one, and the same workflow run on this Mac and in the cloud. The largest comes first, with its size and grade.
 

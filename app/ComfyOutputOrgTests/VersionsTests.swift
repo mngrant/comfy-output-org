@@ -153,11 +153,25 @@ struct VersionReviewTests {
         defer { library.remove() }
         try library.create { db in
             try db.addImage(1)
-            try db.execute("DROP TABLE image_looks; DROP TABLE image_versions")
+            try db.execute("DROP TABLE image_looks; DROP TABLE image_versions; DROP TABLE image_sheets")
         }
         let model = library.model()
         await model.start()
         #expect(model.phase == .ready && model.items.count == 1 && model.versions.notCompared == nil)
+    }
+
+    @Test func aSheetIsLinkedWithItsPicture() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        try library.create { db in
+            for id in 1...3 { try db.addImage(Int64(id)) }
+            try db.execute("UPDATE images SET is_composite = 1 WHERE id = 2; INSERT INTO image_sheets VALUES (2, 1, 0.3, 0, 0.7, 1)")
+        }
+        let model = library.model()
+        await model.start()
+        #expect(model.item(2)?.shows == 1 && model.sheet(of: 1)?.id == 2 && model.sheet(of: 3) == nil)
+        let database = try LibraryDatabase(path: library.database.path)
+        #expect(await database.sheets(of: [1, 3]) == [2])
     }
 
     @Test func anImpossibleSizeCountsAsUnknown() {

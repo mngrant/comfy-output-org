@@ -234,7 +234,11 @@ def arrived(conn, ids: list[int]) -> list[int]:
             pass  # its details are odd, but it can still be looked at
         here.append(iid)
     if here:
+        from . import sheets  # it needs the looks, which come from versions.py
         versions.take_arrived(conn, here)
+        sheets.recheck(conn, here)
+        for iid in here:
+            sheets.link(conn, iid)
         try:
             resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1", only=set(here))
         finally:

@@ -131,10 +131,18 @@ private struct SingleImageDetails: View {
             if let places = CloseUpPlace.summary(detail?.closeUps ?? []) {  // for failed images too
                 Label(places, systemImage: "network").font(.callout).foregroundStyle(.secondary)
             }
-            if item.isComposite {
+            if let picture = item.shows.flatMap(model.item) {
+                Label("This comparison sheet shows \(picture.filename) beside its inputs, so it has the same grade.", systemImage: "rectangle.split.3x1")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Show Finished Image") { model.openViewer(picture.id) }
+            } else if item.isComposite {
                 Label("This looks like a comparison sheet or several images joined together.", systemImage: "rectangle.split.3x1")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            }
+            if let sheet = model.sheet(of: item.id) {
+                Button("Show Comparison Sheet") { model.openViewer(sheet.id) }
             }
         }
     }

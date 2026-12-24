@@ -65,6 +65,11 @@ CREATE TABLE IF NOT EXISTS image_versions (  -- only images that have other vers
   image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
   set_id INTEGER NOT NULL               -- lowest image id in the set
 );
+CREATE TABLE IF NOT EXISTS image_sheets (  -- comparison sheets whose finished picture was saved as well, see sheets.py
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  shows INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+  x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL  -- where in the sheet
+);
 CREATE TABLE IF NOT EXISTS analyses (
   image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,  -- latest run only
   engine_version TEXT NOT NULL, model TEXT,

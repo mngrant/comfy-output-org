@@ -102,6 +102,14 @@ Fields: `schema:1, image{filename,sha256,width,height}, generation{model,family,
 - Any two images of a set must resemble each other, so a chain of small changes can't join different pictures.
 - The engine only suggests. Decisions are ordinary rows in `reviews`, written by the app when the person asks.
 
+## Comparison sheets
+A run may save the finished picture and a second file that shows it beside the inputs. `image_sheets` holds such pairs: `image_id` is the sheet, `shows` the picture, and `x, y, w, h` its place in the sheet. Found by `index` and `versions`, and by `analyze` for images that arrive from iCloud, from the looks above. No file is opened and no AI model is used. Can be made again, and the app must work without the table.
+
+- Both files must come from the same run, and its workflow must have a node that joins pictures. `images.is_composite` is then set to 1 for the sheet and 0 for the picture. What is itself shown in another file is never the sheet, because a run may also save a crop.
+- `analyze` doesn't look at a sheet whose picture has a grade or is still to come in the same run. The sheet gets the grade, issues and likeness of its picture, with the issues moved to its place, and `raw_json.follows` says so. What was sent to a rented GPU for the sheet before stays in `raw_json`. Each new grade of the picture is passed on.
+- A sheet without its picture in the library is analyzed as before: the model is told that it is a sheet, and the likeness isn't compared.
+- Nodes that join text, or put a repainted part back (Inpaint Crop and Stitch), don't make a sheet. Before `grading_rules` 7 they did. The next `index` reads those files again where they are on this Mac; images only in iCloud follow when they arrive. Their likeness then asks for Analyze Again.
+
 ## Previews
 `previews.noindex/` beside `library.sqlite`. Made and removed by the app only (`Images/PreviewStore.swift`); the engine copies them in `copy-library`, and `versions` reads those of images that are only in iCloud. `{image id}-{mtime in milliseconds}.heic`, at most 1024 pixels, no metadata. With a `c` before `.heic` it was made from iCloud's thumbnail and is replaced once the original is on this Mac. A preview is used only when both numbers match the `images` row. Everything here can be made again: a missing or damaged preview is never an error, one that can't be read is left out of a move, and the check after a move doesn't look at them. Not used with `IMAGEORG_DB`, because one folder can hold several of those. Setting `app_keep_previews` = `1` (default) | `0`.
 

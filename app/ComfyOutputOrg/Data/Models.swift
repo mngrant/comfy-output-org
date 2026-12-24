@@ -65,6 +65,8 @@ struct ImageItem: Identifiable, Sendable, Equatable {
     var createdAt = 0.0
     var status = FileStatus.present
     var isComposite = false
+    /// For a comparison sheet: the finished picture it shows, which was saved as well. Both have the same grade.
+    var shows: Int64?
     var prompt: String?
     var model: String?
     var family: String?

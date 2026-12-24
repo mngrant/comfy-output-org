@@ -307,7 +307,9 @@ final class AppModel {
 
     /// Updates just these rows while an analysis is running.
     private func refresh(_ ids: [Int64]) async {
-        guard let database, let updated = try? await database.items(ids: ids) else { return }
+        guard let database else { return }
+        let sheets = await database.sheets(of: ids)  // these have the grade of their picture
+        guard let updated = try? await database.items(ids: ids + sheets.filter { !ids.contains($0) }) else { return }
         for var item in updated {
             guard let index = indexOf[item.id] else { continue }
             item.review = items[index].review
@@ -318,6 +320,9 @@ final class AppModel {
     }
 
     func item(_ id: Int64) -> ImageItem? { indexOf[id].map { items[$0] } }
+
+    /// A file that shows this image beside its inputs.
+    func sheet(of id: Int64) -> ImageItem? { items.first { $0.shows == id && SmartList.all.contains($0) } }
 
     func detail(_ id: Int64) async -> ImageDetail? { try? await database?.detail(id: id) }
 

@@ -294,4 +294,9 @@ def find(conn) -> dict:
 
 def update(conn, stopped=lambda: False) -> dict | None:
     """None when it was stopped. What it had looked at is kept."""
-    return find(conn) if take_missing(conn, stopped) else None
+    if not take_missing(conn, stopped):
+        return None
+    from . import sheets  # it works with the looks from here
+    sheets.link(conn)
+    sheets.follow(conn)
+    return find(conn)

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from sqlcipher3 import dbapi2 as sqlite3
 
-from . import __version__, calibrate, db, indexer, organize, recipes, relocate, sealed, sidecar, tidy, versions
+from . import __version__, calibrate, db, indexer, organize, recipes, relocate, sealed, sheets, sidecar, tidy, versions
 from .common import AWAY, EngineError, emit, is_away, keys
 
 _stop = False
@@ -158,6 +158,18 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list
     def image(iid: int):
         return conn.execute("SELECT * FROM images WHERE id=?", (iid,)).fetchone()
 
+    def only_a_sheet(iid: int) -> bool:
+        """Whether this only shows another image beside its inputs, and that image has a grade or gets one in this run."""
+        shows = sheets.shown_by(conn, iid)
+        return shows is not None and (shows in todo or shows in coming or bool(
+            conn.execute("SELECT 1 FROM analyses WHERE image_id=? AND grade IS NOT NULL", (shows,)).fetchone()))
+
+    def write_sidecar(iid: int, path: str) -> None:
+        try:
+            sidecar.write(conn, iid, settings["sidecar_location"])
+        except OSError as e:
+            emit("warning", message=f"Could not write the sidecar file: {e.strerror}", path=path)
+
     handled: set[int] = set()
     good = failed = 0
     app = os.getppid()
@@ -182,8 +194,16 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list
         iid = todo.pop(0)
         handled.add(iid)
         row, agreed = image(iid), may_go()
+        if only_a_sheet(iid):
+            sheets.follow(conn, sheets.shown_by(conn, iid))
+            write_sidecar(iid, row["path"])
+            good += 1
+            if a.follow:
+                todo = look_again()
+            emit("progress", done=len(handled), total=len(handled) + len(todo), path=row["path"], image_id=iid)
+            continue
         if ahead:
-            ahead.plan([row if i == iid else image(i) for i in [iid, *todo[:ahead.count]] if i in agreed])
+            ahead.plan([row if i == iid else image(i) for i in [iid, *todo[:ahead.count]] if i in agreed and (i == iid or not only_a_sheet(i))])
         result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]), **({"away": away, "ahead": ahead} if iid in agreed else {}))
         save_analysis(conn, iid, result)
         if err := result["analysis"].get("error"):
@@ -191,10 +211,9 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list
             emit("warning", message=err, path=row["path"])
         else:
             good += 1
-        try:
-            sidecar.write(conn, iid, settings["sidecar_location"])
-        except OSError as e:
-            emit("warning", message=f"Could not write the sidecar file: {e.strerror}", path=row["path"])
+        write_sidecar(iid, row["path"])
+        for sheet in sheets.follow(conn, iid):
+            write_sidecar(sheet, image(sheet)["path"])
         if a.follow:
             todo = look_again()
         if ahead and iid in agreed and (speed := away.speed.image_done()):
@@ -267,7 +286,7 @@ def cmd_remove_folder(conn, a) -> dict:
     return {"removed": path, "images": images}
 
 
-RULES = 6  # raise this when the same model answers should give different issues
+RULES = 7  # raise this when the same model answers should give different issues
 
 
 def apply_rules(conn) -> int:
@@ -304,6 +323,8 @@ def apply_rules(conn) -> int:
                 conn.execute("""UPDATE analyses SET likeness_reason='The prompt asks to keep the face, but it has not been compared yet. Once the source image is found, choose Analyze Again'
                                 WHERE image_id=? AND likeness_verdict='not_graded'""", (r["id"],))
         conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES ('grading_rules', ?)", (str(RULES),))
+    sheets.recheck(conn)
+    sheets.link(conn)
     cmd_regrade(conn, None)
     location = db.settings(conn)["sidecar_location"]
     for r in conn.execute("SELECT image_id FROM analyses WHERE grade IS NOT NULL").fetchall():
@@ -338,6 +359,7 @@ def cmd_regrade(conn, a) -> dict:
                 score = likeness.to_score(r["likeness_cosine"], like_pass, like_fail) if r["likeness_cosine"] is not None else r["likeness_score"]
                 conn.execute("UPDATE analyses SET grade=?, letter=?, verdict=?, summary=?, likeness_verdict=?, likeness_score=? WHERE image_id=?",
                              (g["grade"], g["letter"], g["verdict"], g["summary"], like, score, r["image_id"]))
+    sheets.follow(conn)
     return {"regraded": conn.execute("SELECT COUNT(*) FROM analyses WHERE grade IS NOT NULL").fetchone()[0], "pass_at": pass_at, "fail_below": fail_below}
 
 

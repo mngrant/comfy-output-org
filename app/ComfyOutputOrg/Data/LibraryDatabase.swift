@@ -64,6 +64,12 @@ actor LibraryDatabase {
         return try loadItems(filter: "AND i.id IN (\(list))", byImage: "AND image_id IN (\(list))")
     }
 
+    /// The comparison sheets of these images. None in a library from before there were any.
+    func sheets(of ids: [Int64]) -> [Int64] {
+        let list = ids.map(String.init).joined(separator: ",")
+        return (try? connection.query("SELECT image_id FROM image_sheets WHERE shows IN (\(list)) ORDER BY image_id") { $0.int(0) }) ?? []
+    }
+
     private func loadItems(filter: String, byImage: String) throws -> [ImageItem] {
         var loras: [Int64: [String]] = [:]
         _ = try connection.query(
@@ -73,6 +79,8 @@ actor LibraryDatabase {
         }
         var sets: [Int64: Int64] = [:]
         _ = try? connection.query("SELECT image_id, set_id FROM image_versions WHERE 1 \(byImage)") { sets[$0.int(0)] = $0.int(1) }
+        var shown: [Int64: Int64] = [:]
+        _ = try? connection.query("SELECT image_id, shows FROM image_sheets WHERE 1 \(byImage)") { shown[$0.int(0)] = $0.int(1) }
         return try connection.query("""
             SELECT i.id, i.root_id, i.path, i.filename, i.folder, i.size_bytes, i.width, i.height, i.mtime,
                    i.created_at, i.status, i.is_composite, i.positive_prompt, i.model_name, i.model_family,
@@ -122,6 +130,7 @@ actor LibraryDatabase {
             item.analyzedAt = row.optDouble(34)
             item.analysisSeconds = row.optDouble(35)
             item.versionSet = sets[item.id]
+            item.shows = shown[item.id]
             item.finalize()
             return item
         }

@@ -27,6 +27,24 @@ def test_comparison_sheet_is_told_apart_from_the_output():
     assert workflow.parse(same, "ComfyUI_00001_.png")["is_composite"] is None
 
 
+@pytest.mark.parametrize("name", ["InpaintStitch", "InpaintStitchImproved", "Inpaint Stitch (custom)"])
+def test_an_inpainted_part_put_back_is_no_comparison_sheet(name):
+    g = swap_graph()
+    save = next(n for n in g.values() if n["inputs"].get("filename_prefix") == "swap")
+    g["back"] = {"class_type": name, "inputs": {"stitcher": ["99", 0], "inpainted_image": save["inputs"]["images"]}}
+    save["inputs"]["images"] = ["back", 0]
+    assert workflow.parse(g, "swap_00001_.png")["is_composite"] == 0
+
+
+@pytest.mark.parametrize("name", ["StringConcatenate", "Text Concatenate"])
+def test_text_put_together_for_a_file_name_is_no_comparison_sheet(name):
+    g = swap_graph()
+    save = next(n for n in g.values() if n["inputs"].get("filename_prefix") == "swap")
+    g["name"] = {"class_type": name, "inputs": {"string_a": "swap", "string_b": "_a", "delimiter": ""}}
+    save["inputs"]["filename_prefix"] = ["name", 0]
+    assert workflow.parse(g, "swap_a_00001_.png")["is_composite"] == 0
+
+
 def test_switch_follows_only_the_chosen_branch():
     g = swap_graph()
     g["1b"] = {"class_type": "UNETLoader", "inputs": {"unet_name": "flux2_dev_fp8mixed.safetensors"}}

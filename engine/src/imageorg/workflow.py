@@ -177,6 +177,8 @@ def clean_model_name(name: str) -> str:
 SAMPLER = re.compile(r"sampler(?!.*select)|ksampler", re.I)
 REFINER = re.compile(r"upscale|detailer|refine", re.I)
 COMPOSITE = re.compile(r"concat|concanate|stitch|image.?grid|grid.?image|contact.?sheet|combine.?images|compar", re.I)
+# These join something else than pictures, or put a repainted part back where it was.
+NO_SHEET = re.compile(r"inpaint|string|conditioning|latent|text.?concat|concat\w*.?text", re.I)
 LOADER = re.compile(r"load.?image(?!.*mask)|image.?load", re.I)
 SWAP_CLASS = re.compile(r"reactor|face.?swap|head.?swap|pulid|instant.?id|faceid|infinite.?you|photomaker|ace.?plus|dreamo", re.I)
 SWAP_LORA = re.compile(r"\bbfs|bfs_|head.?swap|face.?swap|faceswap|likeness", re.I)
@@ -377,7 +379,7 @@ def _saves(g: Graph, filename: str) -> list[str]:
 
 def _composite(g: Graph, save: str) -> bool:
     stop = lambda n: _is_generator(g, n) or "decode" in g.cls(n).lower() or bool(LOADER.search(g.cls(n)))
-    return any(COMPOSITE.search(g.cls(n)) for n in g.upstream(save, stop)[1:])
+    return any(COMPOSITE.search(g.cls(n)) and not NO_SHEET.search(g.cls(n)) for n in g.upstream(save, stop)[1:])
 
 
 def _model_kind(key: str, cls: str) -> str:
