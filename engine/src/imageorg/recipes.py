@@ -74,18 +74,23 @@ def fingerprint(texts: dict[str, str], image) -> str:
         if text := texts.get("workflow"):
             return "editor:" + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
         return f"image:{image['sha256'] or image['path']}"
+    if len(prompt) > workflow.MAX_NODES:  # no real workflow, so it only matches itself
+        return "run:" + hashlib.sha256(texts["prompt"].encode("utf-8", "surrogatepass")).hexdigest()
     nodes = {k: {"class_type": n.get("class_type"), "inputs": dict(n["inputs"])} for k, n in prompt.items()
              if isinstance(n, dict) and isinstance(n.get("inputs"), dict)}
-    for node in list(nodes.values()):
-        node["inputs"].pop("filename_prefix", None)
-        for key, value in list(node["inputs"].items()):
+    givers: set[str] = set()  # nodes that hold a seed for others. Collected first, so each is gone through once
+    for node in nodes.values():
+        inputs = node["inputs"]
+        inputs.pop("filename_prefix", None)
+        for key, value in inputs.items():
             if not _SEED.search(key):
                 continue
-            node["inputs"][key] = None
-            # A seed can also come from a node that holds nothing but a number.
-            if isinstance(value, list) and value and isinstance(value[0], (str, int)) and (giver := nodes.get(str(value[0]))):
-                giver["inputs"] = {k: None if isinstance(v, (int, float)) and not isinstance(v, bool) else v for k, v in giver["inputs"].items()}
-                node["inputs"][key] = value
+            if isinstance(value, list) and value and isinstance(value[0], (str, int)) and str(value[0]) in nodes:
+                givers.add(str(value[0]))
+            else:
+                inputs[key] = None
+    for giver in givers:
+        nodes[giver]["inputs"] = {k: None if isinstance(v, (int, float)) and not isinstance(v, bool) else v for k, v in nodes[giver]["inputs"].items()}
     return "run:" + hashlib.sha256(json.dumps(nodes, sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -125,9 +130,9 @@ def _has_workflow(recipe) -> bool:
     return bool(recipe and (recipe["prompt_data"] or recipe["workflow_data"]))
 
 
-def _keep(conn, image, texts: dict[str, str], preview: bytes | None, picked: bool) -> tuple[int, bool, bool]:
+def _keep(conn, image, texts: dict[str, str], mark: str, preview: bytes | None, picked: bool) -> tuple[int, bool, bool]:
     """(recipe, whether it is new, whether it shows this image)."""
-    now, facts, mark = time.time(), _facts(conn, image, texts), fingerprint(texts, image)
+    now, facts = time.time(), _facts(conn, image, texts)
     before = _linked(conn, image)
     recipe = conn.execute("SELECT * FROM recipes WHERE fingerprint=?", (mark,)).fetchone()
     known_little = before is not None and before["fingerprint"].startswith("image:")
@@ -204,8 +209,9 @@ def save(conn, ids: list[int], stopped, picked: bool = False, include_cloud: boo
             failed.append(image["id"])
             emit("warning", message=f"No recipe was saved: {getattr(e, 'strerror', None) or 'the file is damaged'}", path=str(path))
             continue
+        mark = fingerprint(texts, image)  # before the library is locked
         with db.transaction(conn):
-            rid, is_new, shows = _keep(conn, image, texts, preview, picked)
+            rid, is_new, shows = _keep(conn, image, texts, mark, preview, picked)
             has = _has_workflow(conn.execute("SELECT prompt_data, workflow_data FROM recipes WHERE id=?", (rid,)).fetchone())
         kept.add(rid)
         saved, new, no_workflow = saved + 1, new + is_new, no_workflow + (not has)

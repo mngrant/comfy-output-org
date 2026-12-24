@@ -77,13 +77,15 @@ struct LibraryBanner: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if model.job == nil, model.viewer == .closed {
+        if model.query.scope == .smart(.versions), model.viewer == .closed {
+            VersionsBanner()
+        } else if model.job == nil, model.viewer == .closed {
             if model.query.scope == .smart(.cloudOnly) || model.notAnalyzedCount == 0 { CloudBanner() } else { AnalyzeBanner() }
         }
     }
 }
 
-private struct BannerBar<Words: View, Actions: View>: View {
+struct BannerBar<Words: View, Actions: View>: View {
     let words: Words
     let actions: Actions
 
@@ -226,6 +228,7 @@ struct EmptyListView: View {
     private var text: String {
         switch list {
         case nil, .all: "Choose Refresh to look for new images."
+        case .versions: "Copies in other sizes, upscaled or refined results, and the same run made on another computer appear here, until you decide which to keep."
         case .notReviewed: "Every image has been marked Keep or Reject."
         case .keep, .reject: "Select an image and press K to keep it or X to reject it."
         case .recentlyAnalyzed, .passed, .needsLook, .failed, .likenessFailed, .likenessNotGraded: "Images appear here after they are analyzed."

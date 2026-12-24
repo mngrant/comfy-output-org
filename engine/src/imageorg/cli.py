@@ -14,7 +14,7 @@ from pathlib import Path
 
 from sqlcipher3 import dbapi2 as sqlite3
 
-from . import __version__, calibrate, db, indexer, organize, recipes, relocate, sealed, sidecar, tidy
+from . import __version__, calibrate, db, indexer, organize, recipes, relocate, sealed, sidecar, tidy, versions
 from .common import AWAY, EngineError, emit, is_away, keys
 
 _stop = False
@@ -367,7 +367,7 @@ def parser() -> argparse.ArgumentParser:
         g.add_argument("--all", action="store_true")
         g.add_argument("--ids-file")
 
-    for name in ("init", "doctor", "setup", "calibrate", "models", "regrade"):
+    for name in ("init", "doctor", "setup", "calibrate", "models", "regrade", "versions"):
         add(name)
     q = add("index")
     q.add_argument("paths", nargs="+")
@@ -462,6 +462,8 @@ def run(a) -> dict | None:
                 return cmd_sidecars(conn, a)
             case "remove-folder":
                 return cmd_remove_folder(conn, a)
+            case "versions":
+                return versions.update(conn, stopped) or emit("cancelled", done=None)
             case "regrade":
                 return cmd_regrade(conn, a)
             case "probe-cloud":

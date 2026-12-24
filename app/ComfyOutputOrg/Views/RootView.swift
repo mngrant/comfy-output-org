@@ -95,6 +95,7 @@ struct LibraryView: View {
         .background(KeyMonitor(model: model))
         .modifier(RentedGPUQuestion())
         .modifier(RecipeQuestions())
+        .modifier(VersionsQuestion())
         .confirmationDialog(trashTitle, isPresented: $model.isConfirmingTrash, titleVisibility: .visible) {
             let ids = model.trashable
             Button("Save Recipes, Then Move to Trash") { Task { await model.recipes.saveAndTrash(ids) } }

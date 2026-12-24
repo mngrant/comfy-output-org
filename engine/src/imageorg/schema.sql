@@ -54,6 +54,17 @@ CREATE TABLE IF NOT EXISTS image_sources (
   match_status TEXT NOT NULL CHECK (match_status IN ('found','ambiguous','cloud_only','missing'))
 );
 CREATE INDEX IF NOT EXISTS idx_image_sources ON image_sources(image_id);
+CREATE TABLE IF NOT EXISTS image_looks (  -- what versions.py compares; can be made again from the images
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  method INTEGER NOT NULL, mtime REAL NOT NULL,  -- of the image when it was looked at
+  origin TEXT NOT NULL CHECK (origin IN ('file','preview')),
+  run TEXT,                             -- the same for all images from one run of a workflow, on any computer
+  aspect REAL, look BLOB NOT NULL       -- empty when there is nothing to compare
+);
+CREATE TABLE IF NOT EXISTS image_versions (  -- only images that have other versions
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  set_id INTEGER NOT NULL               -- lowest image id in the set
+);
 CREATE TABLE IF NOT EXISTS analyses (
   image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,  -- latest run only
   engine_version TEXT NOT NULL, model TEXT,

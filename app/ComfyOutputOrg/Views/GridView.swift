@@ -166,6 +166,7 @@ private struct GroupHeader: View {
             .help(node.key == .folder ? node.id.components(separatedBy: "folder=").last ?? node.title : node.title)
             if node.key == .source, let first = node.allItems.first { GroupSources(imageID: first) }
             Spacer()
+            if node.key == .versions, node.children.isEmpty { VersionActions(node: node).controlSize(.small) }
             Button("Select Group") { model.toggleGroupSelection(node) }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
@@ -259,6 +260,7 @@ struct ImageCell: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .foregroundStyle(isSelected ? .primary : .secondary)
+            if model.showsVersions { VersionSize(item: item) }
         }
         .frame(width: size)
         .contentShape(.rect)
@@ -276,7 +278,7 @@ struct ImageCell: View {
         .contextMenu { ImageMenu(ids: model.targets(for: item.id)) }
         .help(item.filename)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(item.spokenDescription)
+        .accessibilityLabel(model.showsVersions ? "\(item.spokenDescription), \(item.sizeText)" : item.spokenDescription)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { model.click(item.id, command: false, shift: false) }
         .accessibilityAction(named: "Open") { model.openViewer(item.id) }

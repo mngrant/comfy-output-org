@@ -7,7 +7,7 @@ struct SidebarView: View {
         @Bindable var model = model
         List(selection: Binding(get: { model.query.scope }, set: { select($0) })) {
             Section("Review") {
-                ForEach([SmartList.all, .recentlyAnalyzed, .notReviewed, .keep, .reject]) { row($0) }
+                ForEach([SmartList.all, .recentlyAnalyzed, .notReviewed, .versions, .keep, .reject]) { row($0) }
             }
             Section("Grades") {
                 ForEach([SmartList.passed, .needsLook, .failed, .likenessFailed, .likenessNotGraded, .notAnalyzed]) { row($0) }

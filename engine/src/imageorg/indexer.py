@@ -10,7 +10,7 @@ from pathlib import Path
 
 from sqlcipher3 import dbapi2 as sqlite3
 
-from . import db, grouping, sealed, workflow
+from . import db, grouping, sealed, versions, workflow
 from .common import EngineError, emit, is_dataless, library
 
 IMAGE_EXTS = {"png", "jpg", "jpeg", "webp"}
@@ -75,6 +75,7 @@ def _read(path: str, include_cloud: bool) -> dict:
         meta = workflow.read_embedded(Path(path))
         rec.update(width=meta["width"], height=meta["height"], has_workflow=int(bool(meta["prompt"] or meta["workflow"])))
         rec["parsed"] = workflow.parse(meta["prompt"], rec["filename"])
+        rec["look"] = versions.of_file(path, meta["prompt"], read=True)  # while it is here: a copy from iCloud may not stay
     except Exception as e:  # a damaged file must not stop the scan
         rec["problem"] = f"Could not read this image's details: {type(e).__name__}"
         rec["parsed"] = workflow.parse(None, rec["filename"])
@@ -83,7 +84,7 @@ def _read(path: str, include_cloud: bool) -> dict:
 
 
 def _store(conn, rec: dict, root_id: int, existing_id: int | None) -> int:
-    parsed = rec.pop("parsed", None)
+    parsed, look = rec.pop("parsed", None), rec.pop("look", None)
     values = {**(parsed or {}), **rec, "root_id": root_id, "indexed_at": time.time()}
     cols = [c for c in IMAGE_COLUMNS if c in values]
     args = [values[c] for c in cols]
@@ -92,6 +93,8 @@ def _store(conn, rec: dict, root_id: int, existing_id: int | None) -> int:
         iid = existing_id
     else:
         iid = conn.execute(f"INSERT INTO images({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", args).lastrowid
+    if look:
+        versions.save(conn, iid, rec["mtime"], look)
     if parsed is not None:
         conn.execute("DELETE FROM image_models WHERE image_id=?", (iid,))
         conn.execute("DELETE FROM image_sources WHERE image_id=?", (iid,))
@@ -200,6 +203,8 @@ def index(conn, paths: list[str], source_dirs: list[str], include_cloud: bool, s
             conn.execute("UPDATE roots SET last_indexed_at=? WHERE path=?", (time.time(), f))
     resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1", stopped)
     regroup(conn)
+    if found := versions.update(conn, stopped):
+        counts["versions"] = found["sets"]
     return counts
 
 
@@ -229,6 +234,7 @@ def arrived(conn, ids: list[int]) -> list[int]:
             pass  # its details are odd, but it can still be looked at
         here.append(iid)
     if here:
+        versions.take_arrived(conn, here)
         try:
             resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1", only=set(here))
         finally:

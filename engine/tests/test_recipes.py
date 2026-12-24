@@ -219,3 +219,17 @@ def test_recipes_come_along_when_the_library_moves_or_is_encrypted(tmp_path, enc
     copied = db.open_file(to / "library.sqlite", sealed.box(to, "new_library_key") if encrypts else None)
     assert tuple(all_recipes(copied)[0]) == before
     copied.close()
+
+
+def test_a_workflow_with_a_great_many_seed_links_is_still_quick():
+    import json
+    import time
+
+    big = {f"v{n}": n for n in range(200_000)}
+    prompt = {"1": {"class_type": "Seeds", "inputs": big}}
+    prompt |= {str(n): {"class_type": "S", "inputs": {f"{i}_seed": ["1", 0] for i in range(20)}} for n in range(2, 4000)}
+    started = time.monotonic()
+    first = recipes.fingerprint({"prompt": json.dumps(prompt)}, {})
+    assert time.monotonic() - started < 5
+    big["v7"] = -1  # the seed node's numbers don't count
+    assert recipes.fingerprint({"prompt": json.dumps(prompt)}, {}) == first

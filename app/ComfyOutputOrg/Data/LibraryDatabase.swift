@@ -40,27 +40,39 @@ actor LibraryDatabase {
             },
             sourceDirs: try connection.query("SELECT path FROM source_dirs ORDER BY path") { $0.text(0) ?? "" },
             settings: try settings(),
-            latestBatch: try latestBatch())
+            latestBatch: try latestBatch(),
+            notCompared: notCompared())
+    }
+
+    /// An older library has no such tables until the engine runs.
+    private func notCompared() -> [Int64]? {
+        guard let count = (try? connection.query("SELECT count(*) FROM image_looks") { $0.int(0) })?.first, count > 0 else { return nil }
+        return try? connection.query("""
+            SELECT i.id FROM images i LEFT JOIN image_looks l ON l.image_id = i.id AND l.mtime = i.mtime
+            WHERE i.status IN ('present', 'cloud_only') AND l.image_id IS NULL ORDER BY i.id
+            """) { $0.int(0) }
     }
 
     func items() throws -> [ImageItem] {
-        try loadItems(filter: "", loraFilter: "")
+        try loadItems(filter: "", byImage: "")
     }
 
     func items(ids: [Int64]) throws -> [ImageItem] {
         guard !ids.isEmpty else { return [] }
         // Integers only, so building the list into the SQL is safe.
         let list = ids.map(String.init).joined(separator: ",")
-        return try loadItems(filter: "AND i.id IN (\(list))", loraFilter: "AND image_id IN (\(list))")
+        return try loadItems(filter: "AND i.id IN (\(list))", byImage: "AND image_id IN (\(list))")
     }
 
-    private func loadItems(filter: String, loraFilter: String) throws -> [ImageItem] {
+    private func loadItems(filter: String, byImage: String) throws -> [ImageItem] {
         var loras: [Int64: [String]] = [:]
         _ = try connection.query(
-            "SELECT image_id, name FROM image_models WHERE kind = 'lora' \(loraFilter) ORDER BY image_id, name"
+            "SELECT image_id, name FROM image_models WHERE kind = 'lora' \(byImage) ORDER BY image_id, name"
         ) { row in
             if let name = row.text(1) { loras[row.int(0), default: []].append(name) }
         }
+        var sets: [Int64: Int64] = [:]
+        _ = try? connection.query("SELECT image_id, set_id FROM image_versions WHERE 1 \(byImage)") { sets[$0.int(0)] = $0.int(1) }
         return try connection.query("""
             SELECT i.id, i.root_id, i.path, i.filename, i.folder, i.size_bytes, i.width, i.height, i.mtime,
                    i.created_at, i.status, i.is_composite, i.positive_prompt, i.model_name, i.model_family,
@@ -109,6 +121,7 @@ actor LibraryDatabase {
                                  subjectOverride: row.text(32), notes: row.text(33))
             item.analyzedAt = row.optDouble(34)
             item.analysisSeconds = row.optDouble(35)
+            item.versionSet = sets[item.id]
             item.finalize()
             return item
         }

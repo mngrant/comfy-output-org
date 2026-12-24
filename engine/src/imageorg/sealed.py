@@ -49,6 +49,15 @@ class Box:
         nonce = os.urandom(12)
         return (nonce + self._previews.encrypt(nonce, stem.encode(), None)).hex() + ENDING
 
+    def preview_stem(self, name: str) -> str | None:
+        """The other way round. None for a file that isn't one of this library's previews."""
+        from cryptography.exceptions import InvalidTag
+        try:
+            data = bytes.fromhex(name.removesuffix(ENDING))
+            return self._previews.decrypt(data[:12], data[12:], None).decode() if name.endswith(ENDING) else None
+        except (InvalidTag, ValueError):
+            return None
+
     def seal(self, data: bytes, name: str) -> bytes:
         nonce = os.urandom(12)
         return MAGIC + nonce + self._files.encrypt(nonce, data, name.encode())
