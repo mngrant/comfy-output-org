@@ -166,6 +166,7 @@ private struct GroupHeader: View {
             .help(node.key == .folder ? node.id.components(separatedBy: "folder=").last ?? node.title : node.title)
             if node.key == .source, let first = node.allItems.first { GroupSources(imageID: first) }
             Spacer()
+            if node.key == .versions, node.children.isEmpty { VersionActions(node: node).controlSize(.small) }
             Button("Select Group") { model.toggleGroupSelection(node) }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
@@ -247,7 +248,7 @@ struct ImageCell: View {
                 .overlay(alignment: .topLeading) { GradeBadge(item: item, showsNumber: size >= 130).padding(6) }
                 .overlay(alignment: .topTrailing) { DecisionMark(decision: item.review.decision).padding(5) }
                 .overlay(alignment: .bottomLeading) { marks.padding(6) }
-                .overlay(alignment: .bottomTrailing) { rating.padding(6) }
+                .overlay(alignment: .bottomTrailing) { HStack(spacing: 4) { RecipeMark(imageID: item.id); rating }.padding(6) }
                 .clipShape(.rect(cornerRadius: 6))
                 .padding(3)
                 .overlay {
@@ -259,6 +260,7 @@ struct ImageCell: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .foregroundStyle(isSelected ? .primary : .secondary)
+            if model.showsVersions { VersionSize(item: item) }
         }
         .frame(width: size)
         .contentShape(.rect)
@@ -276,7 +278,7 @@ struct ImageCell: View {
         .contextMenu { ImageMenu(ids: model.targets(for: item.id)) }
         .help(item.filename)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(item.spokenDescription)
+        .accessibilityLabel(model.showsVersions ? "\(item.spokenDescription), \(item.sizeText)" : item.spokenDescription)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { model.click(item.id, command: false, shift: false) }
         .accessibilityAction(named: "Open") { model.openViewer(item.id) }
@@ -415,6 +417,8 @@ struct ImageMenu: View {
         Button("Reject") { model.review(ReviewChange(decision: .reject), for: ids, named: "Reject") }
         Button("Clear Decision") { model.review(ReviewChange(decision: Decision.none), for: ids, named: "Clear Decision") }
         Button("Set Subject…") { model.sheet = .subject(ids) }
+        Divider()
+        RecipeCommands(model: model, ids: ids)
         Divider()
         if !model.cloudOnly(ids).isEmpty {
             Button("Analyze from iCloud, Then Remove Copy") { model.requestCloudAnalysis(ids) }

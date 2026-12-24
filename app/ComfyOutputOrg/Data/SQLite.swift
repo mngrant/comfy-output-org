@@ -22,7 +22,7 @@ struct DatabaseError: Error, LocalizedError {
 }
 
 enum SQLValue: Sendable {
-    case int(Int64), double(Double), text(String), null
+    case int(Int64), double(Double), text(String), data(Data), null
 
     init(_ value: String?) { self = value.map(SQLValue.text) ?? .null }
 }
@@ -37,6 +37,10 @@ struct SQLRow {
     func isNull(_ i: Int32) -> Bool { sqlite3_column_type(statement, i) == SQLITE_NULL }
     func optInt(_ i: Int32) -> Int64? { isNull(i) ? nil : int(i) }
     func optDouble(_ i: Int32) -> Double? { isNull(i) ? nil : double(i) }
+    func data(_ i: Int32) -> Data? {
+        guard !isNull(i) else { return nil }
+        return sqlite3_column_blob(statement, i).map { Data(bytes: $0, count: Int(sqlite3_column_bytes(statement, i))) } ?? Data()
+    }
     func text(_ i: Int32) -> String? {
         guard let pointer = sqlite3_column_text(statement, i) else { return nil }
         return String(cString: pointer)
@@ -103,6 +107,7 @@ final class SQLiteConnection {
             case .int(let v): try check(sqlite3_bind_int64(statement, index, v))
             case .double(let v): try check(sqlite3_bind_double(statement, index, v))
             case .text(let v): try check(sqlite3_bind_text(statement, index, v, -1, Self.transient))
+            case .data(let v): try check(v.withUnsafeBytes { sqlite3_bind_blob64(statement, index, $0.baseAddress, UInt64($0.count), Self.transient) })
             case .null: try check(sqlite3_bind_null(statement, index))
             }
         }

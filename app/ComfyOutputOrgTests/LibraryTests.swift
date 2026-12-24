@@ -187,10 +187,10 @@ struct ArrangementTests {
         let items = [
             ImageItem.make(1) { $0.hasAnalysis = true; $0.grade = 90; $0.verdict = .pass; $0.likeness = .notGraded; $0.hasLikenessTransfer = true },
             .make(2) { $0.hasAnalysis = true; $0.grade = 20; $0.verdict = .fail; $0.likeness = .fail; $0.review.decision = .reject },
-            .make(3) { $0.hasAnalysis = true; $0.analysisFailed = true; $0.likeness = .notGraded },
+            .make(3) { $0.hasAnalysis = true; $0.analysisFailed = true; $0.likeness = .notGraded; $0.versionSet = 3 },
             .make(4) { $0.status = .cloudOnly; $0.review.decision = .keep },
             .make(5) { $0.status = .missing },
-            .make(6) { $0.hasAnalysis = true; $0.grade = 60; $0.verdict = .review; $0.likeness = .notGraded },
+            .make(6) { $0.hasAnalysis = true; $0.grade = 60; $0.verdict = .review; $0.likeness = .notGraded; $0.versionSet = 3 },
         ]
         func ids(_ list: SmartList) -> [Int64] {
             Arrangement.make(items: items, query: ViewQuery(scope: .smart(list), sort: .name)).flat
@@ -208,6 +208,7 @@ struct ArrangementTests {
         #expect(ids(.notAnalyzed) == [3])
         #expect(ids(.cloudOnly) == [4])
         #expect(ids(.missing) == [5])
+        #expect(ids(.versions) == [3, 6])
         let counts = Arrangement.make(items: items, query: ViewQuery()).smartCounts
         for list in SmartList.allCases { #expect(counts[list] == ids(list).count) }
     }

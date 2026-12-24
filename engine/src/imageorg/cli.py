@@ -14,7 +14,7 @@ from pathlib import Path
 
 from sqlcipher3 import dbapi2 as sqlite3
 
-from . import __version__, calibrate, db, indexer, organize, relocate, sealed, sidecar, tidy
+from . import __version__, calibrate, db, indexer, organize, recipes, relocate, sealed, sidecar, tidy, versions
 from .common import AWAY, EngineError, emit, is_away, keys
 
 _stop = False
@@ -245,6 +245,8 @@ def cmd_remote(conn, a) -> dict:
         return rental.check(key["api_key"], settings)
     if settings["remote_enabled"] != "1":
         raise EngineError("Using a rented GPU is turned off in Settings.")
+    # What the person agreed to for this one pod. The same highest values apply.
+    settings.update({k: v for k, v in (("remote_max_minutes", a.minutes), ("remote_spend_limit", a.spend)) if v is not None})
     return rental.rent(key["api_key"], key.get("pod_key", ""), settings, stopped)
 
 
@@ -367,7 +369,7 @@ def parser() -> argparse.ArgumentParser:
         g.add_argument("--all", action="store_true")
         g.add_argument("--ids-file")
 
-    for name in ("init", "doctor", "setup", "calibrate", "models", "regrade"):
+    for name in ("init", "doctor", "setup", "calibrate", "models", "regrade", "versions"):
         add(name)
     q = add("index")
     q.add_argument("paths", nargs="+")
@@ -382,7 +384,10 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--limit", type=int)
     q.add_argument("--wait", action="store_true", help="with --follow: images in the list that are only in iCloud are on their way, so wait until they arrive or are taken out of the list")
     q.add_argument("--remote", metavar="IDS_FILE", help="only for these images, close-ups may go to the rented GPU; the pod's key comes on standard input")
-    add("remote", help="rent, delete or check a GPU on Runpod; keys come on standard input").add_argument("action", choices=("run", "resume", "stop", "check"))
+    q = add("remote", help="rent, delete or check a GPU on Runpod; keys come on standard input")
+    q.add_argument("action", choices=("run", "resume", "stop", "check"))
+    q.add_argument("--minutes", help="with run: the longest time for this pod, instead of the setting")
+    q.add_argument("--spend", help="with run: the most to spend on this pod in US dollars, instead of the setting")
     q = add("plan")
     q.add_argument("--template", required=True)
     q.add_argument("--dest", required=True)
@@ -391,6 +396,12 @@ def parser() -> argparse.ArgumentParser:
     scope(q)
     add("apply").add_argument("--plan", required=True)
     add("trash").add_argument("--ids-file", required=True)
+    q = add("save-recipes", help="keep the workflow, prompt, settings and a small preview of these images, whatever happens to the files")
+    q.add_argument("--ids-file", required=True)
+    q.add_argument("--picked", action="store_true", help="the person chose each of these: the recipe shows it, and is one to try again")
+    q = q.add_mutually_exclusive_group()
+    q.add_argument("--include-cloud", action="store_true", help="download images that are only in iCloud, because the workflow is inside the file")
+    q.add_argument("--without-file", action="store_true", help="save images that are only in iCloud without their workflow")
     add("undo").add_argument("--batch", type=int)
     q = add("remove-folder")
     q.add_argument("path")
@@ -445,12 +456,16 @@ def run(a) -> dict | None:
                 return organize.apply(conn, a.plan, stopped)
             case "trash":
                 return organize.trash(conn, db.read_ids(conn, a.ids_file), stopped)
+            case "save-recipes":
+                return recipes.save(conn, db.read_ids(conn, a.ids_file), stopped, a.picked, a.include_cloud, a.without_file)
             case "undo":
                 return organize.undo(conn, a.batch)
             case "sidecars":
                 return cmd_sidecars(conn, a)
             case "remove-folder":
                 return cmd_remove_folder(conn, a)
+            case "versions":
+                return versions.update(conn, stopped) or emit("cancelled", done=None)
             case "regrade":
                 return cmd_regrade(conn, a)
             case "probe-cloud":

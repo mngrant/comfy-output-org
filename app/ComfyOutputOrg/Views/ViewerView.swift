@@ -94,6 +94,7 @@ struct ViewerView: View {
                 model.review(ReviewChange(rating: rating), for: [item.id], named: "Rating")
             }
             DecisionButtons(decision: item.review.decision) { model.decide($0) }
+            RecipeButton(imageID: item.id)
             Toggle("Go to next after deciding", isOn: $model.autoAdvance)
                 .toggleStyle(.checkbox)
                 .help("Move to the next image after Keep or Reject")
@@ -196,6 +197,7 @@ struct CompareView: View {
                     LikenessMark(item: item)
                     Text(item.filename).font(.caption).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
+                    RecipeMark(imageID: id)
                     DecisionButtons(decision: item.review.decision, showsTitles: false) { decision in
                         model.cursor = id
                         model.review(ReviewChange(decision: decision), for: [id], named: decision.label)

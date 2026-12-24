@@ -7,10 +7,16 @@ struct SidebarView: View {
         @Bindable var model = model
         List(selection: Binding(get: { model.query.scope }, set: { select($0) })) {
             Section("Review") {
-                ForEach([SmartList.all, .recentlyAnalyzed, .notReviewed, .keep, .reject]) { row($0) }
+                ForEach([SmartList.all, .recentlyAnalyzed, .notReviewed, .versions, .keep, .reject]) { row($0) }
             }
             Section("Grades") {
                 ForEach([SmartList.passed, .needsLook, .failed, .likenessFailed, .likenessNotGraded, .notAnalyzed]) { row($0) }
+            }
+            Section("Try Again") {
+                Label("Recipes", systemImage: "bookmark")
+                    .badge(model.recipes.all.count { $0.state == .toTry })
+                    .help("Workflows, prompts and settings you saved to try again. They stay when the images are deleted.")
+                    .tag(Scope.recipes)
             }
             Section("Files") {
                 ForEach([SmartList.cloudOnly, .missing]) { row($0) }

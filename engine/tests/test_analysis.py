@@ -252,7 +252,7 @@ def test_a_serious_complaint_has_to_be_confirmed_by_a_neutral_look(conn, picture
     gone = {**CLEAN, "issues": [issue("limbs", 5, box=(600, 600, 700, 800), description="A purple third arm.")]}
     row = add(conn, picture)
     for second, verdict, severity in (
-            (spot("defect", "An arm grows out of the hip.", 5), "fail", [5]), (spot("fine"), "pass", []), (spot("unsure"), "pass", [2]), ("junk", "review", [3])):
+            (spot("defect", "An arm grows out of the hip.", 5), "fail", [5]), (spot("fine"), "pass", []), (spot("unsure"), "review", [3]), ("junk", "review", [3])):
         fake.replies[:] = [gone, second]
         fake.chats.clear()
         told = []

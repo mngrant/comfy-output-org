@@ -30,7 +30,12 @@ From then on the app asks before every run of 20 images or more. Smaller runs st
 ### An analysis that is already running
 **Use a Rented GPU…**, beside **Stop** and in the live view, moves everything that still waits in the queue to a rented GPU, whatever its number. You see the price first. The current image is finished, and this Mac goes on alone until the pod is ready. When you add images while a pod is in use, the app asks whether they may go there too. Without a yes they are checked on this Mac.
 
-If the queue needs longer than your limits allow, the question says so. Limits can't change while a pod exists or a run uses one, so raise them first.
+### A queue that needs longer than your limits allow
+- **Before:** the question offers enough time for this one rental, for example "Rent for up to 1.5 hours (at most $0.90)", beside your own limits. Your settings stay as they are. The time comes from how fast your last run with a rented GPU really was. Before there was one, it is a guess with more room to spare. No rental is longer than 12 hours.
+- **During:** the app measures how fast images are finished and shows how long the queue still takes and how long the GPU can stay. If that isn't enough, a bar offers **Rent Another Then**, with the most it can cost. Nothing is rented until the first one has used up its time or money. Then the app rents one more for the images you had already agreed to send, and this Mac goes on meanwhile. One yes is for one more GPU. It doesn't count if you stop the analysis or delete the pod, if the pod fails, or if only a few images are left.
+- **After:** if the GPU's time is up and images still wait, the bar says how long this Mac would need and offers **Rent Another GPU…**.
+
+A pod that is already running can't be given more time: it was told its limit when it was made, so that it ends even without this Mac.
 
 ### Whole images
 Without whole images, the rented GPU mostly waits: this Mac looks at each whole image itself, and that takes the longest. With **Send whole images too**, the pod does it, and the app prepares up to six images ahead, so there is always something waiting for the pod. This Mac keeps the work it is quick at or that must stay here: finding faces and hands and cutting the close-ups takes it about 0.1 seconds per image, and the hand checker and the likeness comparison run here too. When eight or more pictures are waiting, the vision model on this Mac also takes some from the end of the line.
@@ -41,7 +46,7 @@ The pod stays on for 15 minutes, so the next batch starts at once, whatever its 
 - **Quitting** warns you when a pod would stay on, and offers to delete it. If you leave it on, the next launch goes on with it.
 - **Stop and Delete Pod** in the orange bar is always there. The bar also shows how long the pod still waits.
 
-The pod costs its hourly price while it waits. The limits for money and time apply to its whole life, not to each run, so raise them if you want several batches from one pod. If the app was updated in a way that changes the program in the pod, the pod is deleted and the next run rents a new one.
+The pod costs its hourly price while it waits. The limits for money and time apply to its whole life, not to each run, so raise them, or choose the longer time in the question, if you want several batches from one pod. If the app was updated in a way that changes the program in the pod, the pod is deleted and the next run rents a new one.
 
 ## What it costs
 Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15, 2026 (Secure Cloud, per hour). The app shows the current price before each run.

@@ -125,8 +125,10 @@ extension AppModel {
 
     /// Waits for every change to be saved and every quiet job to end.
     private func quiet() async {
+        await versions.stop()
         while let task = backgroundTask { await task.value }
         await finishWrites()
+        await recipes.finish()
     }
 
     private func closeDatabase() async {
@@ -137,6 +139,7 @@ extension AppModel {
 
     /// Called at quit, after a running job was asked to stop. Lets go of the drive, so it can be ejected.
     func closeLibraryFile(patience: Duration = .seconds(90)) async {
+        await versions.stop()
         guard store.isMoved || phase == .moving else { return }
         libraryWatch?.cancel()
         // The engine finishes its current image first.
@@ -172,6 +175,7 @@ extension AppModel {
         closeViewer()
         sheet = nil
         await engine.kill()
+        await recipes.engine.kill()
         await previews.close()
         database = nil
     }

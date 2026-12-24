@@ -170,7 +170,7 @@ def counted_too_many(full_answer: dict) -> set[str]:
 def settle(found: list[Issue], records: list[dict], faces: Iterable[Box], too_many: set[str] = frozenset()) -> tuple[list[Issue], list[Issue]]:
     """(kept, dropped) after the spot checks. A complaint that nobody checked, as in grades from before there were such
     checks, asks for a look. It can't fail an image, however many there are. The same goes for one that was found to be
-    fine although the first look had also counted `too_many`: then two looks disagree, and a person should decide."""
+    fine although the first look had also counted `too_many`, and for one the model wasn't sure about: a person should decide."""
     checks = [((r["about"], tuple(r["spot"])), r["answer"]) for r in records if r["kind"] == "spot" and isinstance(r.get("answer"), dict)]
     kept, dropped, unchecked = [], [], []
     for issue in found:
@@ -189,9 +189,7 @@ def settle(found: list[Issue], records: list[dict], faces: Iterable[Box], too_ma
             severity = max(3, min(issue["severity"], int(_finite(answer.get("severity")) or 3) + 1))
             what = " ".join(str(answer.get("what") or "").split())[:300]
             kept.append({**issue, "severity": severity, "confidence": max(issue["confidence"], 0.8), "description": what or issue["description"]})
-        elif answer:
-            kept.append(_soften(issue, 2))
-        else:
+        else:  # nobody asked, or the model couldn't tell
             unchecked.append(issue)
             kept.append(issue)
     if unchecked:
