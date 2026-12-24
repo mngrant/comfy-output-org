@@ -5,8 +5,10 @@ different things are never put together. No AI model is used, file names are not
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -15,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 from . import db, grouping, sealed, workflow
-from .common import emit, is_dataless, library
+from .common import IMAGE_FORMATS, emit, is_dataless, library
 
 METHOD = 1  # raise this when a look has to be taken again
 _SIDE, _TINTS = 64, 16  # what is kept of a picture: its brightness in 64 x 64 squares and its colors in 16 x 16
@@ -32,6 +34,8 @@ _REPAINTED = 0.06  # the part of a picture that may be redone completely, such a
 _TINT = 16.0
 _ASPECT = 0.05  # models round sizes, so the shape may change a little
 _WORTH_A_LOOK = 0.5
+_LARGE = 40_000_000  # pixels. Several threads read images, but only one of them such a large one, which takes hundreds of megabytes
+_one_large = threading.Lock()
 
 
 # ---------- one picture ----------
@@ -48,18 +52,22 @@ def look(im: Image.Image) -> bytes:
 
 def of_file(path: str, prompt: dict | None = None, read: bool = False) -> dict:
     """What is kept of an image on this Mac. `read` says that `prompt`, its workflow, was read already."""
-    from .analysis.images import ImageProblem, load_rgb
+    from .analysis.images import load_rgb
 
     if not read:
         try:
             prompt = workflow.read_embedded(Path(path))["prompt"]
         except Exception:  # noqa: BLE001 - a damaged file is still an image without a workflow
             prompt = None
+    found = {"origin": "file", "run": workflow.run_key(prompt), "aspect": None, "look": b""}
     try:
-        im = load_rgb(path)
-        return {"origin": "file", "run": workflow.run_key(prompt), "aspect": im.width / im.height, "look": look(im)}
-    except (ImageProblem, OSError, ValueError, cv2.error):
-        return {"origin": "file", "run": workflow.run_key(prompt), "aspect": None, "look": b""}
+        with Image.open(path, formats=IMAGE_FORMATS) as header:
+            large = header.width * header.height > _LARGE
+        with _one_large if large else contextlib.nullcontext():
+            im = load_rgb(path)
+            return {**found, "aspect": im.width / im.height, "look": look(im)}
+    except Exception:  # noqa: BLE001 - whatever is wrong with one file, it is noted as not comparable and never holds up the rest
+        return found
 
 
 def save(conn, image_id: int, mtime: float, found: dict) -> None:
@@ -131,9 +139,9 @@ def take_missing(conn, stopped=lambda: False) -> bool:
                 return None if is_dataless(st) or st.st_mtime != r["mtime"] else of_file(r["path"])
             file = previews[r["id"]][1]
             im = read(box.read(file) if box else file.read_bytes())
-        except OSError:
+            return im and {"origin": "preview", "run": None, "aspect": im.width / im.height, "look": look(im)}
+        except Exception:  # noqa: BLE001 - one odd file must not stop the rest
             return None
-        return im and {"origin": "preview", "run": None, "aspect": im.width / im.height, "look": look(im)}
 
     emit("progress", done=0, total=len(rows))
     with ThreadPoolExecutor(max_workers=6) as pool:

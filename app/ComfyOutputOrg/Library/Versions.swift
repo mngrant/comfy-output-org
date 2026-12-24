@@ -42,7 +42,8 @@ enum VersionSets {
 extension ImageItem {
     var pixels: Int? {
         guard let width, let height, width > 0, height > 0 else { return nil }
-        return width * height
+        let (count, isTooMuch) = width.multipliedReportingOverflow(by: height)  // the file itself says how large it is
+        return isTooMuch ? nil : count
     }
     var sizeText: String {
         guard pixels != nil, let width, let height else { return "Size not known" }
@@ -91,8 +92,9 @@ final class VersionFinder {
 
     /// What was compared so far is kept.
     func stop() async {
+        let deadline = ContinuousClock.now + .seconds(5)
         while let task {
-            await engine.cancel()  // more than once, because it may not have started yet
+            if ContinuousClock.now > deadline { await engine.kill() } else { await engine.cancel() }  // more than once, because it may not have started yet
             if await Self.ends(task, within: .milliseconds(100)) { return }
         }
     }

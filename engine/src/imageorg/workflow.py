@@ -48,6 +48,8 @@ def _png_text(path: Path) -> tuple[int | None, int | None, dict[str, str]]:
                 break
             if kind == b"IHDR":
                 w, h = struct.unpack(">II", f.read(n)[:8])
+                if not (0 < w < 2**31 and 0 < h < 2**31):  # more than the format allows
+                    w = h = None
                 f.seek(4, 1)
             elif kind in (b"tEXt", b"iTXt", b"zTXt") and n <= room:
                 start = f.tell()
@@ -231,6 +233,10 @@ class Graph:
         self._chars = 0
         self._lookups = 0
         self._deadline = time.monotonic() + MAX_SECONDS
+
+    def check_time(self) -> None:
+        if time.monotonic() > self._deadline:
+            raise ValueError("This workflow takes too long to read")
 
     def cls(self, nid: str) -> str:
         return self.nodes[nid]["class_type"]
@@ -497,6 +503,7 @@ def run_key(prompt: dict | None) -> str | None:
             return None
 
         def plain(v: Any) -> Any:
+            g.check_time()
             if isinstance(v, str):
                 name = _base(v) if len(v) <= MAX_NAME and "\n" not in v and re.search(r"\.\w{2,12}$", v) else v
                 return clean_model_name(name).lower() if name.lower().endswith(MODEL_EXTS) else name.strip()

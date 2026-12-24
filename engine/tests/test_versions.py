@@ -261,3 +261,30 @@ def test_a_file_that_left_again_is_never_opened(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(versions, "of_file", lambda *a, **k: pytest.fail("it would be downloaded"))
     versions.update(conn)
     assert conn.execute("SELECT COUNT(*) FROM image_looks").fetchone()[0] == 0
+
+
+def test_a_damaged_file_or_an_endless_workflow_is_only_skipped(tmp_path, monkeypatch):
+    import struct
+    import time
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    good = io.BytesIO()
+    picture(1, (64, 64)).save(good, "PNG")
+    raw = good.getvalue()
+    odd = tmp_path / "odd.png"
+    odd.write_bytes(raw[:33] + chunk(b"eXIf", b"II*\0") + raw[33:])
+    assert set(versions.of_file(str(odd))) == {"origin", "run", "aspect", "look"}
+    monkeypatch.setattr(versions, "look", lambda im: 1 / 0)
+    assert versions.of_file(str(odd))["look"] == b""
+
+    huge = tmp_path / "huge.png"
+    huge.write_bytes(raw[:8] + chunk(b"IHDR", struct.pack(">IIBBBBB", 2**32 - 1, 2**32 - 1, 8, 2, 0, 0, 0)) + raw[33:])
+    assert workflow._png_text(huge)[:2] == (None, None)
+
+    monkeypatch.setattr(workflow, "MAX_SECONDS", 0.2)
+    slow = {str(n): {"class_type": "L", "inputs": {f"m{i}": "x" + "_fp8" * 250 + ".safetensors" for i in range(900)}} for n in range(200)}
+    started = time.monotonic()
+    assert workflow.run_key(slow) is None and time.monotonic() - started < 5

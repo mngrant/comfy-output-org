@@ -159,4 +159,9 @@ struct VersionReviewTests {
         await model.start()
         #expect(model.phase == .ready && model.items.count == 1 && model.versions.notCompared == nil)
     }
+
+    @Test func anImpossibleSizeCountsAsUnknown() {
+        #expect(ImageItem.make(1) { $0.width = 4_294_967_295; $0.height = 4_294_967_295 }.pixels == nil)
+        #expect(ImageItem.make(1) { $0.width = 4096; $0.height = 4096 }.pixels == 16_777_216)
+    }
 }
