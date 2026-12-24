@@ -1,10 +1,10 @@
 import Foundation
 
-/// The shared library. The engine owns the schema; the app writes only `reviews` and `settings`.
+/// The shared library. The engine owns the schema; the app writes only `reviews`, `settings` and parts of `recipes`.
 actor LibraryDatabase {
     static let supportedVersion: Int64 = 1
 
-    private let connection: SQLiteConnection
+    let connection: SQLiteConnection
 
     enum OpenFailure: Error, LocalizedError {
         case notInitialized, newerVersion

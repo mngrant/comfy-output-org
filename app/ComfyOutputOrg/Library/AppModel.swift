@@ -196,6 +196,7 @@ final class AppModel {
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored let engine = EngineClient()
     let rented: RentedGPU
+    let recipes = RecipeBook()
     @ObservationIgnored var database: LibraryDatabase?
     @ObservationIgnored private var arrangeTask: Task<Void, Never>?
     @ObservationIgnored private var writeTask: Task<Void, Never>?
@@ -223,6 +224,7 @@ final class AppModel {
         let saved = Self.savedArrangement(.smart(.all), defaults)
         query = ViewQuery(groups: saved.groups, sort: saved.sort)
         rented.model = self
+        recipes.app = self
     }
 
     // MARK: Starting and loading
@@ -249,6 +251,7 @@ final class AppModel {
             if !location.isFixed { await previews.open(location.library, seal: seal) }
             await reload()
             readQueue()
+            recipes.removeDraggedFiles()
             if isLibraryEncrypted {
                 setSetting("sidecar_location", "off")  // in the library, so the engine follows it in Terminal too
                 await finishWrites()
@@ -283,6 +286,7 @@ final class AppModel {
             // First, so that images on screen right after this can be saved.
             await previews.update(Dictionary(uniqueKeysWithValues: snapshot.items.map { ($0.id, $0.modifiedAt) }),
                                   isOn: (snapshot.settings["app_keep_previews"] ?? Self.settingDefaults["app_keep_previews"]) == "1")
+            await recipes.load()
             items = snapshot.items
             indexOf = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) })
             for (id, review) in freshReviews { indexOf[id].map { items[$0].review = review } }
@@ -511,6 +515,10 @@ final class AppModel {
         case .compare:
             guard canCompare, !isViewing else { return false }
             openCompare()
+        case .saveRecipe(let rejects):
+            guard !reviewTargets.isEmpty else { return false }
+            recipes.save(reviewTargets)
+            if rejects { decide(.reject) }
         }
         return true
     }
@@ -888,6 +896,7 @@ final class AppModel {
             await engine.cancel()
         }
         await rented.endBeforeQuitting(deleting: deletingPod)
+        await recipes.stop()
         await finishWrites()
         // Usually instant. The engine finishes on its own if it needs longer.
         let deadline = ContinuousClock.now + .seconds(3)
@@ -1064,7 +1073,7 @@ final class AppModel {
     }
 
     /// Says why these files don't fit, keeping 5 GB spare.
-    private func spaceProblem(for files: [ImageItem], in destination: String? = nil) -> String? {
+    func spaceProblem(for files: [ImageItem], in destination: String? = nil) -> String? {
         guard let first = files.first, case let folder = destination ?? first.folder,
               let free = try? URL(fileURLWithPath: folder).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                   .volumeAvailableCapacityForImportantUsage else { return nil }
@@ -1285,7 +1294,7 @@ final class AppModel {
     }
 
     /// Removes the borrowed copies that have arrived. Edited files are kept, and ones still downloading wait for the next try.
-    private func returnBorrowed(_ paths: [String]? = nil) {
+    func returnBorrowed(_ paths: [String]? = nil) {
         var left = borrowed
         for (path, stamp) in left where paths?.contains(path) ?? true {
             guard let now = cloudDownload.stamp(path), now == stamp else { left[path] = nil; continue }  // gone, moved or edited

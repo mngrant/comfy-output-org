@@ -81,10 +81,10 @@ struct LibraryView: View {
         } detail: {
             content
                 .frame(minWidth: 420)
-                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); SavedQueueBar(); StatusBar() } }
+                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); SavedQueueBar(); RecipeBar(); StatusBar() } }
                 .inspector(isPresented: Binding(get: { model.showInspector && model.viewer != .live },
                                                 set: { if model.viewer != .live { model.showInspector = $0 } })) {
-                    InspectorView()
+                    Group { if model.query.scope == .recipes { RecipeInspector() } else { InspectorView() } }
                         .inspectorColumnWidth(min: 260, ideal: 310, max: 440)
                 }
         }
@@ -94,8 +94,10 @@ struct LibraryView: View {
         .searchable(text: $model.query.search, placement: .toolbar, prompt: "Name, prompt, model, LoRA, subject")
         .background(KeyMonitor(model: model))
         .modifier(RentedGPUQuestion())
+        .modifier(RecipeQuestions())
         .confirmationDialog(trashTitle, isPresented: $model.isConfirmingTrash, titleVisibility: .visible) {
             let ids = model.trashable
+            Button("Save Recipes, Then Move to Trash") { Task { await model.recipes.saveAndTrash(ids) } }
             Button("Move \(AppModel.count(ids.count, "Image")) to Trash", role: .destructive) {
                 Task { await model.trash(ids) }
             }
@@ -138,7 +140,9 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if model.roots.isEmpty && model.items.isEmpty {
+        if model.query.scope == .recipes {
+            RecipesView()  // also when every folder was removed
+        } else if model.roots.isEmpty && model.items.isEmpty {
             WelcomeView()
         } else {
             VStack(spacing: 0) {
@@ -164,10 +168,12 @@ struct LibraryView: View {
         switch model.query.scope {
         case .smart(let list): list.label
         case .root(let id): model.roots.first { $0.id == id }?.name ?? "Folder"
+        case .recipes: "Recipes"
         }
     }
 
     private var subtitle: String {
+        if model.query.scope == .recipes { return AppModel.count(model.recipes.shown(search: model.query.search).count, "recipe") }
         let total = AppModel.count(model.arrangement.count, "image")
         return model.selection.count > 1 ? "\(total), \(model.selection.count.formatted()) selected" : total
     }
@@ -178,11 +184,13 @@ struct LibraryView: View {
 
     private var trashMessage: String {
         let ids = model.trashable
+        let saved = ids.count { model.recipes.ofImage[$0] != nil }
         var text = "They go to the Trash, not deleted for good. You can put them back with Undo until you empty the Trash."
         if ids.contains(where: { ICloud.contains(model.item($0)?.path ?? "") }) {
             text += " Some of these are in iCloud Drive, so they will also disappear from your other devices."
         }
-        return text
+        return text + "\n\nA recipe keeps an image’s workflow, prompt, settings and a small preview, so you can try it again later."
+            + (saved == 0 ? "" : " \(saved == ids.count ? "All" : saved.formatted()) of these already have one, and it stays either way.")
     }
 
     private var undoTitle: String {

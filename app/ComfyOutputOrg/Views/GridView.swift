@@ -247,7 +247,7 @@ struct ImageCell: View {
                 .overlay(alignment: .topLeading) { GradeBadge(item: item, showsNumber: size >= 130).padding(6) }
                 .overlay(alignment: .topTrailing) { DecisionMark(decision: item.review.decision).padding(5) }
                 .overlay(alignment: .bottomLeading) { marks.padding(6) }
-                .overlay(alignment: .bottomTrailing) { rating.padding(6) }
+                .overlay(alignment: .bottomTrailing) { HStack(spacing: 4) { RecipeMark(imageID: item.id); rating }.padding(6) }
                 .clipShape(.rect(cornerRadius: 6))
                 .padding(3)
                 .overlay {
@@ -415,6 +415,8 @@ struct ImageMenu: View {
         Button("Reject") { model.review(ReviewChange(decision: .reject), for: ids, named: "Reject") }
         Button("Clear Decision") { model.review(ReviewChange(decision: Decision.none), for: ids, named: "Clear Decision") }
         Button("Set Subject…") { model.sheet = .subject(ids) }
+        Divider()
+        RecipeCommands(model: model, ids: ids)
         Divider()
         if !model.cloudOnly(ids).isEmpty {
             Button("Analyze from iCloud, Then Remove Copy") { model.requestCloudAnalysis(ids) }

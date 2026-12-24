@@ -70,6 +70,8 @@ enum SmartList: String, CaseIterable, Sendable, Identifiable {
 enum Scope: Hashable, Sendable {
     case smart(SmartList)
     case root(Int64)
+    /// Not a list of images: see `RecipesView`.
+    case recipes
 
     /// This list keeps its own grouping and sorting, because the usual ones would hide what it is for.
     var hasOwnArrangement: Bool { self == .smart(.recentlyAnalyzed) }
@@ -78,6 +80,7 @@ enum Scope: Hashable, Sendable {
         switch self {
         case .smart(let list): list.contains(item)
         case .root(let id): item.rootID == id && SmartList.all.contains(item)
+        case .recipes: false
         }
     }
 }
@@ -99,6 +102,8 @@ struct SearchText: Sendable {
         let subject = item.effectiveSubject.map(Self.bytes) ?? []
         return words.allSatisfy { Self.contains(item.searchBytes, $0) || Self.contains(subject, $0) }
     }
+
+    func matches(_ bytes: [UInt8]) -> Bool { words.allSatisfy { Self.contains(bytes, $0) } }
 
     private static func contains(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
         guard haystack.count >= needle.count, !needle.isEmpty else { return needle.isEmpty }

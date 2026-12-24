@@ -135,6 +135,8 @@ struct AppCommands: Commands {
             Button("Clear Decision (U)") { model.decide(.none) }.disabled(targets.isEmpty)
             Button("Set Subject…") { model.sheet = .subject(targets) }.disabled(targets.isEmpty)
             Divider()
+            RecipeCommands(model: model, ids: targets, showsKeys: true)
+            Divider()
             Button(model.queueIsOpen ? "Add Selected Images to Analysis Queue" : "Analyze Selected Images") { model.analyze(targets) }
                 .keyboardShortcut("l")
                 .disabled(model.queueIsOpen ? model.queueable(targets).isEmpty : isBusy || targets.isEmpty)

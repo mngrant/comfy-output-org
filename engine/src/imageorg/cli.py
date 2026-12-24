@@ -14,7 +14,7 @@ from pathlib import Path
 
 from sqlcipher3 import dbapi2 as sqlite3
 
-from . import __version__, calibrate, db, indexer, organize, relocate, sealed, sidecar, tidy
+from . import __version__, calibrate, db, indexer, organize, recipes, relocate, sealed, sidecar, tidy
 from .common import AWAY, EngineError, emit, is_away, keys
 
 _stop = False
@@ -389,6 +389,12 @@ def parser() -> argparse.ArgumentParser:
     scope(q)
     add("apply").add_argument("--plan", required=True)
     add("trash").add_argument("--ids-file", required=True)
+    q = add("save-recipes", help="keep the workflow, prompt, settings and a small preview of these images, whatever happens to the files")
+    q.add_argument("--ids-file", required=True)
+    q.add_argument("--picked", action="store_true", help="the person chose each of these: the recipe shows it, and is one to try again")
+    q = q.add_mutually_exclusive_group()
+    q.add_argument("--include-cloud", action="store_true", help="download images that are only in iCloud, because the workflow is inside the file")
+    q.add_argument("--without-file", action="store_true", help="save images that are only in iCloud without their workflow")
     add("undo").add_argument("--batch", type=int)
     q = add("remove-folder")
     q.add_argument("path")
@@ -443,6 +449,8 @@ def run(a) -> dict | None:
                 return organize.apply(conn, a.plan, stopped)
             case "trash":
                 return organize.trash(conn, db.read_ids(conn, a.ids_file), stopped)
+            case "save-recipes":
+                return recipes.save(conn, db.read_ids(conn, a.ids_file), stopped, a.picked, a.include_cloud, a.without_file)
             case "undo":
                 return organize.undo(conn, a.batch)
             case "sidecars":
