@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4F7CFF"/>
+      <stop offset="1" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <clipPath id="front">
+      <rect x="352" y="300" width="320" height="400" rx="30"/>
+    </clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g transform="rotate(-13 330 510)">
+    <rect x="190" y="310" width="280" height="400" rx="30" fill="#0B1B4D" opacity="0.35"/>
+    <rect x="190" y="300" width="280" height="400" rx="30" fill="#93A7E6"/>
+  </g>
+  <g transform="rotate(13 690 510)">
+    <rect x="554" y="310" width="280" height="400" rx="30" fill="#0B1B4D" opacity="0.35"/>
+    <rect x="554" y="300" width="280" height="400" rx="30" fill="#B4C4F2"/>
+  </g>
+  <rect x="352" y="310" width="320" height="400" rx="30" fill="#0B1B4D" opacity="0.35"/>
+  <rect x="352" y="300" width="320" height="400" rx="30" fill="#FFFFFF"/>
+  <g clip-path="url(#front)">
+    <circle cx="560" cy="402" r="52" fill="#FFC53D"/>
+    <path d="M352 700 L352 548 Q462 452 572 548 Q642 604 672 548 L672 700 Z" fill="#2E9E6B"/>
+    <path d="M352 700 L352 604 Q472 512 592 604 Q632 636 672 604 L672 700 Z" fill="#1F7A4D"/>
+  </g>
+  <circle cx="628" cy="652" r="60" fill="#0B1B4D" opacity="0.35"/>
+  <circle cx="628" cy="644" r="60" fill="#22C55E"/>
+  <path d="M598 646 L618 668 L662 616" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

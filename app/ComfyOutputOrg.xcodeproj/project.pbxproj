@@ -293,6 +293,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				PRODUCT_BUNDLE_IDENTIFIER = "io.github.mngrant.comfy-output-org";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
@@ -309,6 +310,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				PRODUCT_BUNDLE_IDENTIFIER = "io.github.mngrant.comfy-output-org";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
