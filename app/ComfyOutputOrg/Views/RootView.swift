@@ -81,7 +81,7 @@ struct LibraryView: View {
         } detail: {
             content
                 .frame(minWidth: 420)
-                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); SavedQueueBar(); StatusBar() } }
+                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); GPUTimeBar(); SavedQueueBar(); StatusBar() } }
                 .inspector(isPresented: Binding(get: { model.showInspector && model.viewer != .live },
                                                 set: { if model.viewer != .live { model.showInspector = $0 } })) {
                     InspectorView()
@@ -328,7 +328,7 @@ struct StatusBar: View {
                     Button("Watch Live", systemImage: "eye") { model.openLive() }
                         .help("See what the vision model is looking at and what it finds")
                 }
-                if job.isAnalysis { JoinGPUButton() }
+                if job.isAnalysis, !model.rented.isTimeUp { JoinGPUButton() }  // the bar above has one then
                 Button("Stop") { model.requestStop() }
                     .disabled(job.isStopping)
             }
@@ -357,6 +357,7 @@ struct StatusBar: View {
     private func label(_ job: Job) -> String {
         guard let total = job.total, total > 0 else { return job.done > 0 ? "\(job.title): \(job.done.formatted())" : "\(job.title)…" }
         return "\(job.title): \(job.done.formatted()) of \(total.formatted())" + (job.step.map { ", \($0)" } ?? "")
+            + (job.isAnalysis ? model.rented.timeLeft().map { ". About \(RentedGPU.time($0)) left" } ?? "" : "")
     }
 
     private func bar(@ViewBuilder _ content: () -> some View) -> some View {

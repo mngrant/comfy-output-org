@@ -75,7 +75,7 @@ struct RemoteSettings: View {
             } header: {
                 Text("Limits")
             } footer: {
-                note("The rented computer needs several minutes to start, so small runs are quicker on this Mac.\n\nWhen a run ends, the computer stays on for the time you chose, even after you quit the app, and costs money while it waits. It is deleted when it stayed unused that long, or when a limit is reached. Stopping an analysis always asks what to do with it. Runs of any size can use it.")
+                note("The rented computer needs several minutes to start, so small runs are quicker on this Mac.\n\nWhen a run needs longer than these limits allow, the question before it offers more time for that one rental, with the price.\n\nWhen a run ends, the computer stays on for the time you chose, even after you quit the app, and costs money while it waits. It is deleted when it stayed unused that long, or when a limit is reached. Stopping an analysis always asks what to do with it. Runs of any size can use it.")
             }
             .disabled(hasPod)
             Section {
@@ -198,7 +198,9 @@ struct RentedGPUBadge: View {
     }
 
     private func deletion(_ status: RentedGPU.Status, at now: Date) -> String {
-        guard model.rented.isWaiting, let end = status.unusedUntil else { return "" }
+        guard model.rented.isWaiting, let end = status.unusedUntil else {
+            return status.state == .ending ? "" : ", \(RentedGPU.time(status.ends.timeIntervalSince(now))) left"
+        }
         return ". Deleted in \(Duration.seconds(max(0, end.timeIntervalSince(now))).formatted(.time(pattern: .minuteSecond))) if it stays unused"
     }
 
@@ -209,6 +211,61 @@ struct RentedGPUBadge: View {
         case .ready where model.rented.sendsWholeImages: "Whole images are being sent to a rented GPU (\(status.gpu))"
         case .ready: "Close-ups are being sent to a rented GPU (\(status.gpu))"
         case .ending: "Deleting the rented GPU…"
+        }
+    }
+}
+
+/// Under the pod's bar: the queue needs longer than the pod may stay, or the pod is gone already.
+struct GPUTimeBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if model.queueIsOpen, model.rented.status != nil || model.rented.isTimeUp {
+            TimelineView(.periodic(from: .now, by: 5)) { context in
+                if let outlook = model.rented.outlook(at: context.date) {
+                    VStack(spacing: 0) {
+                        Divider()
+                        HStack(spacing: 12) {
+                            Image(systemName: "clock.badge.exclamationmark").foregroundStyle(.orange).accessibilityHidden(true)
+                            Text(Self.text(outlook, model, at: context.date)).fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            button(outlook)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                    }
+                    .background(.bar)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func button(_ outlook: RentedGPU.Outlook) -> some View {
+        switch outlook {
+        case .short(_, let terms):
+            Button("Rent Another Then (at Most \(RentedGPU.money(terms.spend)))") { model.rented.rentAnother(terms) }
+                .help("Nothing is rented until this GPU’s time is up, and you can change your mind.")
+        case .planned:
+            Button("Don’t Rent Another") { model.rented.dontRentAnother() }
+        case .timeUp:
+            Button("Rent Another GPU…", systemImage: "network") { model.rented.offerToRunning() }
+                .help("For the images that still wait in the queue. You see the price first.")
+                .disabled(!model.rented.canJoin)
+        }
+    }
+
+    static func text(_ outlook: RentedGPU.Outlook, _ model: AppModel, at now: Date = .now) -> String {
+        let price = model.rented.status?.price ?? 0
+        switch outlook {
+        case .short(let images, let terms):
+            let left = RentedGPU.time(model.rented.status?.ends.timeIntervalSince(now) ?? 0)
+            return "The GPU has \(left) left. About \(AppModel.count(images, "image")) won’t be done by then. Another GPU could take them, for up to \(RentedGPU.time(terms.seconds(at: price)))."
+        case .planned(let terms):
+            return "When this GPU’s time is up, another one is rented for up to \(terms.text(at: price)), if images are left."
+        case .timeUp(let images):
+            let time = model.rented.timeLeft(at: now).map { " This Mac needs about \(RentedGPU.time($0)) for \(images == 1 ? "it" : "them")." } ?? ""
+            let why = model.rented.explanation.map { $0.hasPrefix("No other GPU") ? " \($0)" : "" } ?? ""
+            return "The rented GPU’s time is up, and \(AppModel.count(images, "image")) \(images == 1 ? "is" : "are") left.\(time)\(why)"
         }
     }
 }
@@ -239,6 +296,9 @@ struct RentedGPUPanel: View {
                         }
                     }
                     Text("\(status.gpu) on Runpod, \(RentedGPU.money(status.price)) an hour")
+                    if let left = rented.timeLeft(), rented.isUsedByRun {
+                        Text("Queue: about \(RentedGPU.time(left)). GPU: \(RentedGPU.time(status.ends.timeIntervalSinceNow)) left.").monospacedDigit()
+                    }
                     if let pod = status.pod {
                         HStack(spacing: 6) {
                             Text("Pod \(pod)").monospaced().textSelection(.enabled)
@@ -307,7 +367,12 @@ struct RentedGPUQuestion: ViewModifier {
         content.confirmationDialog(model.rented.sendsWholeImages ? "Send whole images to a rented GPU?" : "Send close-ups to a rented GPU?", isPresented: Binding(
             get: { model.rented.question != nil }, set: { if !$0 { model.rented.question = nil } }),
             titleVisibility: .visible, presenting: model.rented.question) { question in
-            Button(question.isRunning ? "Use Rented GPU" : question.isForRunning ? "Rent GPU for the Queue" : "Rent GPU and Analyze") { model.rented.answer(question, useGPU: true) }
+            if let enough = question.enough {
+                Button("Rent for up to \(enough.text(at: question.offer.price))") { model.rented.answer(question, useGPU: true, longer: true) }
+                Button("Keep My Limits: \(question.terms.text(at: question.offer.price))") { model.rented.answer(question, useGPU: true) }
+            } else {
+                Button(question.isRunning ? "Use Rented GPU" : question.isForRunning ? "Rent GPU for the Queue" : "Rent GPU and Analyze") { model.rented.answer(question, useGPU: true) }
+            }
             if question.isForRunning {
                 Button("Keep Them on This Mac", role: .cancel) { model.rented.answer(question, useGPU: false) }
             } else {
@@ -330,9 +395,9 @@ struct RentedGPUQuestion: ViewModifier {
     }
 
     static func text(_ question: RentedGPU.Question, _ model: AppModel) -> String {
-        let faces = model.rented.sendsFaces, whole = model.rented.sendsWholeImages, limit = Double(model.setting("remote_spend_limit")) ?? 0
+        let faces = model.rented.sendsFaces, whole = model.rented.sendsWholeImages, limit = question.terms.spend
         let each = RentedGPU.closeUpsPerImage(withFaces: faces, withWhole: whole), images = question.images.count
-        let cost = RentedGPU.estimate(images: images, withFaces: faces, withWhole: whole, checksScene: model.checksScene, price: question.offer.price, limit: limit)
+        let cost = RentedGPU.estimate(images: images, withFaces: faces, withWhole: whole, checksScene: model.checksScene, pace: model.rented.gpuPace.isMeasured ? model.rented.gpuPace.seconds : nil, price: question.offer.price, limit: question.enough?.spend ?? limit)
         let low = RentedGPU.money(cost.lowerBound), high = RentedGPU.money(cost.upperBound)
         let what = whole
             ? "\(AppModel.count(images, "whole image")) and close-ups from them will leave this Mac and go to Runpod. They show every face and everything in the background."
@@ -342,22 +407,24 @@ struct RentedGPUQuestion: ViewModifier {
             """
         let keep = model.rented.keepMinutes
         let after = keep > 0 ? "it is deleted when it was unused for \(AppModel.count(model.rented.waitMinutes, "minute"))" : "it is deleted when the run ends"
-        let minutes = Double(model.setting("remote_max_minutes")) ?? 0
-        let tooLong = RentedGPU.overrun(images: images, withWhole: whole, checksScene: model.checksScene, price: question.offer.price, limit: limit, minutes: minutes, used: question.used).map {
-            "\n\nThis is more than your limits allow: it needs at least about \(duration($0)), but the GPU is deleted after \(Int(minutes)) minutes or \(RentedGPU.money(limit)), whichever comes first. This Mac does the rest. To raise the limits first, cancel and open Settings > Rented GPU."
-        } ?? ""
+        let pace = model.rented.gpuPace.seconds, needed = Double(images) * pace, allowed = question.terms.seconds(at: question.offer.price)
         if question.isRunning {
+            let left = allowed - question.used * 3600
+            let tooLong = needed > left ? "\n\nIt has about \(RentedGPU.time(left)) left and this needs about \(RentedGPU.time(needed)). The app will offer to rent another one for the rest." : ""
             return "\(what)\n\nThe GPU (\(question.offer.gpu)) is already rented for \(RentedGPU.money(question.offer.price)) an hour. It is never used beyond \(RentedGPU.money(limit)) in all, and \(after).\(tooLong)"
         }
-        return """
-            \(what)
+        let price = "The GPU (\(question.offer.gpu)) costs \(RentedGPU.money(question.offer.price)) an hour. A rough guess for this run is \(low == high ? low : "\(low) to \(high)")."
+        if let enough = question.enough {
+            let rest = enough.seconds(at: question.offer.price) < needed + RentedGPU.startTime ? " Even then, some images are left over." : ""
+            return """
+                \(what)
 
-            The GPU (\(question.offer.gpu)) costs \(RentedGPU.money(question.offer.price)) an hour. A rough guess for this run is \(low == high ? low : "\(low) to \(high)"). \
-            It is never used beyond \(RentedGPU.money(limit)), and \(after).\(tooLong)
-            """
-    }
+                \(price) It needs about \(RentedGPU.time(needed)) and a few minutes to start, but your limits allow \(RentedGPU.time(allowed)). \
+                You can rent this one for longer. Your settings stay as they are.\(rest)
 
-    private static func duration(_ hours: Double) -> String {
-        hours < 1.5 ? "\(Int((hours * 60).rounded(.up))) minutes" : "\(hours.formatted(.number.precision(.fractionLength(0...1)))) hours"
+                With either choice \(after), and never costs more than the amount on the button.
+                """
+        }
+        return "\(what)\n\n\(price) It is never used beyond \(RentedGPU.money(limit)), and \(after)."
     }
 }
