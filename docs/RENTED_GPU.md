@@ -60,7 +60,7 @@ Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15,
 | RTX 4090 / RTX 3090 (smaller model, see below) | 24 GB | $0.89 / $0.50 |
 
 - You pay from the moment the pod starts, including the start itself. Expect 4 to 10 minutes and $0.05 to $0.15 per start. The first real one took 8 minutes on an RTX 6000 Ada: 5:20 until Runpod had downloaded and unpacked the software, half a minute to download the model, and about 2 minutes to start the server, load the model and warm up. Runpod's console already shows a green light after the first part. The app shows which step it is at. Close-ups are checked on this Mac until it is ready.
-- The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac, 10 more to check the whole scene (at best 5 in all when whole images go to the pod too), while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.57 to $0.91. **These are our estimates**, not measurements.
+- The question before each run gives a rough guess for the whole run. It assumes about 15 seconds per image on this Mac, 10 more to check the whole scene (12 in all when whole images go to the pod too, as in the first long run), while the pod waits or works alongside, and up to 1.5 seconds more for each close-up. For 100 images on an L40 that is $0.57 to $0.91. **These are our estimates**, not measurements.
 - The standard limits are $1.20 an hour, $1.00 per rental and 60 minutes. The amount shown is an estimate. Disk space adds less than one cent an hour.
 - Nothing costs anything once the pod is deleted, unless you add a network volume. A pod that waits 10 minutes on an L40 costs about $0.14.
 

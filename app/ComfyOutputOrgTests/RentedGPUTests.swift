@@ -530,10 +530,12 @@ struct RentedGPUTests {
     // MARK: A queue that needs longer than the pod may stay
 
     @Test func enoughTimeForARun() {
-        // 642 images at $0.59 an hour. 5 seconds each is a guess, so it gets more room than something measured.
+        // 642 images at $0.59 an hour. A guess gets more room than something measured.
         #expect(RentedGPU.terms(images: 642, pace: 5, isMeasured: false, price: 0.59) == .init(minutes: 120, spend: 1.2))
         #expect(RentedGPU.terms(images: 642, pace: 9, isMeasured: true, price: 0.59) == .init(minutes: 150, spend: 1.5))
         #expect(RentedGPU.terms(images: 50_000, pace: 9, isMeasured: true, price: 0.59).minutes == 720)  // the engine allows no more
+        #expect(RentedGPU.usualPace(withWhole: true, checksScene: true) == 12)  // the first long run needed 12 to 14, not 5
+        #expect(RentedGPU.estimate(images: 642, withFaces: true, withWhole: true, price: 0.59, limit: 5).lowerBound > 1.2)
         #expect(RentedGPU.Terms(minutes: 60, spend: 1).text(at: 0.59) == "1 hour (at most $1.00)")
         #expect(RentedGPU.Terms(minutes: 180, spend: 1).seconds(at: 2) == 1800)  // the money ends first
         #expect(["0", "3000", "3600", "5400", "6300", "7200", "36000"].map { RentedGPU.time(Double($0)!) } == ["1 minute", "50 minutes", "1 hour", "1.5 hours", "1.8 hours", "2 hours", "10 hours"])

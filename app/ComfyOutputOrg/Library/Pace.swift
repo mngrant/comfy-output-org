@@ -66,8 +66,8 @@ extension RentedGPU {
         return Terms(minutes: hours * 60, spend: min(500, (hours * price * 1.005 * 10).rounded(.up) / 10))  // deleting takes a moment too
     }
 
-    /// Seconds per image before anything was measured. Guesses, the first apart from the rest because then the pod does nearly everything.
-    nonisolated static func usualPace(withWhole: Bool, checksScene: Bool) -> Double { withWhole ? 5 : checksScene ? 25 : 15 }
+    /// Seconds per image before anything was measured. With whole images, from the first long run: 12 to 14, although the pod could do more. The others are guesses.
+    nonisolated static func usualPace(withWhole: Bool, checksScene: Bool) -> Double { withWhole ? 12 : checksScene ? 25 : 15 }
 
     /// "50 minutes", "1.5 hours"
     nonisolated static func time(_ seconds: Double) -> String {
