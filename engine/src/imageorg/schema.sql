@@ -97,3 +97,29 @@ CREATE TABLE IF NOT EXISTS file_ops (
   state TEXT NOT NULL CHECK (state IN ('pending','done','failed','undone')), error TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- What it takes to try an image again. Kept here on its own, so it outlives the file, the image's row and its folder.
+CREATE TABLE IF NOT EXISTS recipes (
+  id INTEGER PRIMARY KEY,
+  fingerprint TEXT NOT NULL UNIQUE,     -- of the workflow without its seeds, so another seed joins the same recipe
+  created_at REAL NOT NULL, updated_at REAL NOT NULL,
+  state TEXT NOT NULL DEFAULT 'try' CHECK (state IN ('try','done')),   -- written by the app, like `note`
+  note TEXT,                            -- what to try next
+  -- Everything below is about one image, the one the recipe shows.
+  filename TEXT NOT NULL, made_at REAL, subject TEXT, width INTEGER, height INTEGER,
+  positive_prompt TEXT, negative_prompt TEXT, model_name TEXT, model_family TEXT,
+  seed INTEGER, steps INTEGER, cfg REAL, sampler TEXT, scheduler TEXT,
+  grade REAL, letter TEXT, summary TEXT,
+  details TEXT NOT NULL,                -- JSON: {"models":[{kind,name,strength}],"sources":[{role,filename}],"issues":[{category,severity,description}]}
+  prompt_data BLOB, workflow_data BLOB, -- the texts ComfyUI put into the file, unchanged, as UTF-8 in raw DEFLATE
+  preview BLOB                          -- JPEG from the engine or HEIC from the app, at most 640 or 1024 pixels
+);
+CREATE TABLE IF NOT EXISTS recipe_images (  -- every image a recipe was saved from
+  id INTEGER PRIMARY KEY,
+  recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+  image_id INTEGER REFERENCES images(id) ON DELETE SET NULL,
+  is_shown INTEGER NOT NULL DEFAULT 0,  -- the one the recipe shows
+  sha256 TEXT, filename TEXT NOT NULL, seed INTEGER, width INTEGER, height INTEGER, grade REAL, letter TEXT, added_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recipe_images_recipe ON recipe_images(recipe_id);
+CREATE INDEX IF NOT EXISTS idx_recipe_images_image ON recipe_images(image_id);
+CREATE INDEX IF NOT EXISTS idx_recipe_images_sha ON recipe_images(sha256);

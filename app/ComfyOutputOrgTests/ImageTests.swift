@@ -230,6 +230,7 @@ struct KeyCommandTests {
 
     @Test func keysMapToActions() {
         #expect(key("k") == .decide(.keep))
+        #expect(key("s") == .saveRecipe(rejects: false) && key("r") == .saveRecipe(rejects: true) && key("r", 15, .command) == nil)
         #expect(key("x") == .decide(.reject))
         #expect(key("u") == .decide(Decision.none))
         #expect(key("3") == .rate(3))

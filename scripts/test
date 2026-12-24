@@ -26,6 +26,7 @@ only() { local a=() t; for t in "$@"; do a+=("-only-testing:$T/$t"); done; xcode
 if part build xcode build-for-testing -quiet; then
   part grid only "LayoutSnapshotTests/drawGrid()" &
   part viewer only "LayoutSnapshotTests/drawViewer()" "LayoutSnapshotTests/drawOtherLibraries()" &
+  part recipes only "LayoutSnapshotTests/drawRecipes()" &
   part live-view only "LayoutSnapshotTests/drawLive()" &
   part sheets only "LayoutSnapshotTests/drawSheets()" &
   part moving xcode test-without-building -resultBundlePath "$logs/moving.xcresult" -only-testing:$T/LibraryMoveTests "-skip-testing:$DISK" &

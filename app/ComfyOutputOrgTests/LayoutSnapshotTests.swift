@@ -89,6 +89,53 @@ struct LayoutSnapshotTests {
         try await draw(ArrangedNarrow().environment(model), "narrow", dark: false, size: CGSize(width: 440, height: 400))
     }
 
+    @Test(.enabled(if: directory != nil)) func drawRecipes() async throws {
+        let (library, model) = try await filled()
+        defer { library.remove() }
+        do {
+            let db = try SQLiteConnection(path: library.database.path, create: true)
+            let prompts = ["Studio portrait, soft window light, 85mm lens, neutral background", "A lighthouse at dusk, long exposure, heavy clouds over the sea",
+                           "Product shot of a ceramic teapot on linen, top light", "Paper cut-out of a mountain village in winter"]
+            for id in 1...7 {
+                let hue = Double(id) / 7, picture = library.folder.appending(path: "recipe-\(id).jpg")
+                try Synthetic.write(picture, width: id % 3 == 0 ? 640 : 420, height: id % 3 == 0 ? 400 : 600,
+                                    left: CGColor(red: hue, green: 0.4, blue: 0.7, alpha: 1), right: CGColor(red: 0.9, green: hue, blue: 0.4, alpha: 1))
+                let workflow: SQLValue = id == 5 ? .null : .data(try (Data("{}".utf8) as NSData).compressed(using: .zlib) as Data)
+                let details = #"{"models":[{"kind":"lora","name":"film_grain_v3","strength":0.8}],"sources":[{"role":"face","filename":"Teal and orange.png"}],"issues":[{"category":"hands","severity":5,"description":"The left hand has six fingers."},{"category":"text","severity":2,"description":"The sign behind the subject can’t be read."}]}"#
+                try db.run("""
+                    INSERT INTO recipes (id, fingerprint, created_at, updated_at, state, note, filename, made_at, width, height, positive_prompt, negative_prompt, model_name, model_family,
+                                         seed, steps, cfg, sampler, scheduler, grade, letter, details, prompt_data, workflow_data, preview)
+                    VALUES (?1, ?1, 1, ?1, ?2, ?3, ?4, 1766000000, 1024, 1536, ?5, 'blurry, low quality', ?6, 'Flux', 123456789, 28, 3.5, 'euler', 'simple', ?7, ?8, ?9, ?10, ?10, ?11)
+                    """, [.int(Int64(id)), .text(id == 2 ? "done" : "try"), id % 2 == 1 ? .text("Same prompt with Qwen, and hands out of frame") : .null, .text("ComfyUI_0004\(id)_.png"),
+                          .text(prompts[id % 4]), .text(id % 2 == 0 ? "Flux 2 dev" : "Qwen Image Edit 2511"), .double(70 - Double(id) * 4), .text(id < 4 ? "D" : "F"),
+                          .text(details), workflow, .data(try Data(contentsOf: picture))])
+                try db.run("INSERT INTO recipe_images (recipe_id, image_id, is_shown, filename, seed, grade, letter, added_at) VALUES (?1, ?2, 1, ?3, 123456789, 62, 'D', 1)",
+                           [.int(Int64(id)), id < 4 || id == 7 ? .int(id == 7 ? 9 : Int64(id)) : .null, .text("ComfyUI_0004\(id)_.png")])
+            }
+            try db.execute("INSERT INTO recipe_images (recipe_id, filename, seed, grade, letter, added_at) VALUES (7, 'ComfyUI_00051_.png', 987654321, 55, 'F', 1)")
+        }
+        await model.reload()
+        try await draw(RootView().environment(model), "recipes-marks", dark: false)
+        model.show(.recipes)
+        await model.settle()
+        model.recipes.selection = [7]
+        model.recipes.message = Notice(text: "Saved 5 recipes from 12 images. 1 image had no readable workflow, so only what the library knows was saved for it.")
+        try await draw(RootView().environment(model), "recipes-light", dark: false)
+        model.recipes.message = nil
+        model.recipes.state = nil
+        try await draw(RootView().environment(model), "recipes-dark", dark: true)
+        try await draw(RecipeInspector().environment(model), "recipes-inspector", dark: false, size: CGSize(width: 310, height: 1250))
+        try await draw(SidebarView().environment(model), "recipes-sidebar", dark: false, size: CGSize(width: 230, height: 680))
+        try await draw(RecipesView().environment(model), "recipes-narrow", dark: false, size: CGSize(width: 440, height: 500))
+        model.recipes.selection = []
+        await model.recipes.delete(Array(1...7))
+        try await draw(RootView().environment(model), "recipes-empty", dark: false)
+        model.show(.smart(.all))
+        await model.settle()
+        model.openViewer(first)
+        try await draw(RootView().environment(model), "recipes-viewer", dark: false)
+    }
+
     @Test(.enabled(if: directory != nil)) func drawViewer() async throws {
         let (library, model) = try await filled()
         defer { library.remove() }

@@ -55,6 +55,17 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 - Likeness is graded only when the source photo is a certain match. Otherwise the app says why it was not graded.
 - Face embeddings are used in memory and never saved.
 
+## Recipes: delete the image, keep the way to make it
+Some images fail, but the idea is worth another try. A recipe keeps what you need for that: the complete ComfyUI workflow, the prompt and settings, the grade and what was wrong, and a small preview. It stays when you delete the image, empty the Trash or remove its folder.
+
+- **Save:** select images and press **S**. **R** rejects them and saves their recipes in one go. A bookmark marks images that have a recipe.
+- **Clean up:** **Move Rejects to Trash** offers **Save Recipes, Then Move to Trash**. An image goes only once its recipe is saved.
+- **Try again:** open **Recipes** in the sidebar. Note what to try next, copy the prompt, or drag the workflow into ComfyUI's window. Mark a recipe as done when you're finished with it.
+- **One recipe per workflow:** images that differ only in their seed share a recipe, which lists every seed. It shows the best graded image, or the one you saved last by hand.
+- **Images in iCloud:** the workflow is inside the file, so the app asks before it downloads anything, and removes the copy afterwards. You can also save the recipe without its workflow.
+
+Recipes are in the library, so they move with it and are encrypted with it. A workflow you copy, save or drag out is plain text. Source photos aren't part of a recipe, only their names.
+
 ## Moving the library
 The library holds your prompts, descriptions, grades, reviews, copies of your source photos and small previews of your images. To keep it somewhere else, open **Settings > Library**, choose **Move Library…** and pick a folder, a connected drive, or a disk image you have opened. The app copies the library into a folder named `Comfy Output Org Library`, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. The old copy then goes to the Trash, unless you untick that.
 
@@ -112,6 +123,7 @@ The first of these that gives a readable name. No face recognition or image anal
 | Library | `~/Library/Application Support/ImageOrg/library.sqlite` |
 | Moved library | `Comfy Output Org Library` in the folder you chose. `library.json` in the support folder says where |
 | Previews | `previews.noindex` next to the library file |
+| Recipes | Inside the library file |
 | Face models | `~/Library/Application Support/ImageOrg/models` |
 | Sidecars | Off for new libraries. When on, `IMAGE.png.imageorg.json` beside each image or in a hidden folder. These are plain text, and anyone who can open the folder can read them |
 | Design and contract | `docs/CONTRACT.md` |

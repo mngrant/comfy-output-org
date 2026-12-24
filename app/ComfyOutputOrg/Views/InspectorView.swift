@@ -23,10 +23,12 @@ struct InspectorView: View {
                             let detail = detail?.id == item.id ? detail : nil
                             SingleImageDetails(part: .grading, item: item, detail: detail)
                             ReviewEditor(ids: ids).id(ids)
+                            RecipeSection(ids: ids)
                             SingleImageDetails(part: .workflow, item: item, detail: detail)
                         } else {
                             SelectionSummary(ids: ids)
                             ReviewEditor(ids: ids).id(ids)
+                            RecipeSection(ids: ids)
                         }
                     }
                     .padding(14)
@@ -41,7 +43,7 @@ struct InspectorView: View {
     }
 }
 
-private struct InspectorSection<Content: View>: View {
+struct InspectorSection<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content
 
@@ -275,7 +277,7 @@ private struct SingleImageDetails: View {
     }
 }
 
-private struct FactGrid: View {
+struct FactGrid: View {
     let rows: [(String, String)]
 
     var body: some View {

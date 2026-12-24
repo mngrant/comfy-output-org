@@ -11,7 +11,7 @@ Review, grade, group, organize, and purge ComfyUI outputs on one Mac. All AI is 
 | Part | Path | Owns |
 |---|---|---|
 | Engine | `engine/` (uv, Python 3.12, package `imageorg`) | schema, indexing, analysis, all file operations, sidecars |
-| App | `app/ComfyOutputOrg.xcodeproj` (SwiftUI, macOS 15+, no third-party packages) | UI, `reviews` table |
+| App | `app/ComfyOutputOrg.xcodeproj` (SwiftUI, macOS 15+, no third-party packages) | UI, `reviews` table, and the note and state of `recipes` |
 
 Database: `~/Library/Application Support/ImageOrg/library.sqlite` (WAL, busy timeout 5000 ms, foreign keys ON). Override: `--db` or env `IMAGEORG_DB`.
 Support folder override: env `IMAGEORG_HOME` (holds `library.sqlite`, `models/`, `sources/`, `config.json`).
@@ -73,6 +73,7 @@ Every line has `event`:
 | `plan --template T --dest DIR (--all \| --ids-file F) --out PLAN.json [--dedupe]` | `moves, duplicates, unchanged, conflicts, plan`. With `--dedupe` the plan also lists extra copies for the Trash |
 | `apply --plan PLAN.json` | `batch_id, moved, duplicates, failed`. An extra copy goes to the Trash only when its SHA-256 matches the copy that stays. Files only in iCloud are downloaded first when they move out of it, then their workflows are read |
 | `trash --ids-file F` | `batch_id, trashed, failed` |
+| `save-recipes --ids-file F [--picked] [--include-cloud \| --without-file]` | `saved, recipes, new, no_workflow` (counts) and `left, failed, no_preview` (image ids). `left` are only in iCloud and weren't read. See Recipes |
 | `undo [--batch ID]` (default: latest not undone) | `batch_id, restored, failed` |
 | `sidecars [--all \| --ids-file F]` | `written` |
 | `trash-sidecars [--count]` | `found, trashed, kept`. Moves a sidecar to the Trash only when the library holds the same content. Each kept file is a `warning`. `--count` only counts, by name |
@@ -93,6 +94,15 @@ Fields: `schema:1, image{filename,sha256,width,height}, generation{model,family,
 
 ## Previews
 `previews.noindex/` beside `library.sqlite`. Made, used and removed by the app only (`Images/PreviewStore.swift`); the engine just copies them in `copy-library`. `{image id}-{mtime in milliseconds}.heic`, at most 1024 pixels, no metadata. With a `c` before `.heic` it was made from iCloud's thumbnail and is replaced once the original is on this Mac. A preview is used only when both numbers match the `images` row. Everything here can be made again: a missing or damaged preview is never an error, one that can't be read is left out of a move, and the check after a move doesn't look at them. Not used with `IMAGEORG_DB`, because one folder can hold several of those. Setting `app_keep_previews` = `1` (default) | `0`.
+
+## Recipes
+What it takes to try an image again, in `recipes` and `recipe_images` only, so they move with the library and are encrypted with it. No row there depends on the image: deleting an `images` row only empties `recipe_images.image_id`. Older versions ignore both tables, and every command adds them to a library that lacks them.
+- `prompt_data` and `workflow_data` are the two texts ComfyUI put into the file, unchanged, as UTF-8 in raw DEFLATE. They are never run. The other columns are a copy of what the library knew about the image when it was saved. `preview` is a JPEG of at most 640 pixels without metadata; when the file couldn't be read, the app puts its own saved preview there.
+- `fingerprint` decides what is the same recipe: the API prompt without seeds, titles and file name prefixes, or else the editor's workflow, or else the image itself. Each image is in one recipe, with its own seed and grade in `recipe_images`. `is_shown` marks the image that the recipe's other columns are about: the best graded one of those saved together. With `--picked` it replaces the one shown before and sets `state` to `try`; without, it stays.
+- A new recipe's `note` starts as the image's review notes. After that only the app writes `note` and `state`, and deletes recipes.
+- A file that is only in iCloud is never read without `--include-cloud`. `--without-file` saves what the library knows. If its workflow turns up later, the same recipe is completed.
+- The app saves with an engine process of its own, beside a running analysis (`Library/RecipeBook.swift`). Before the Trash, an image whose recipe couldn't be saved is held back.
+- Dragging a workflow out writes a plain `.json` to `imageorg-dragged-workflows` in the work folder. It is removed after two minutes, at quit, and at the next launch.
 
 ## Settings (`settings` table; engine applies defaults)
 `vision_model` (default `qwen3.8:27b-mxfp8`), `hand_model` (default `clef-2:35b-a3b-nvfp4`; `off` to do without; ignored when it is not installed), `scene_check` 1 (0 = never ask whether the whole scene looks real), `pass_at` 80, `fail_below` 55, `likeness_pass_cosine` 0.50, `likeness_fail_cosine` 0.32, `sidecar_location` beside (new libraries start with `off`), `keep_source_copies` 1. The app may write this table too. With an encrypted library it also keeps `app_organize_template` and `app_organize_destination` here. For the rented GPU: `remote_enabled` 0, `remote_faces` 0, `remote_whole` 0, `remote_keep_minutes` 15 (0 = delete the pod when a run ends), `remote_max_price` 1.20 (USD per hour), `remote_spend_limit` 1.00 (USD per pod), `remote_idle_minutes` 5, `remote_max_minutes` 60, `remote_min_images` 20 (used by the app), `remote_model`, `remote_model_revision`, `remote_gpus` (comma-separated, best first), `remote_image` (empty for the one in `template.json`; only `vllm/vllm-openai:` tags), `remote_volume`, `remote_data_center`. The app may write this table too.

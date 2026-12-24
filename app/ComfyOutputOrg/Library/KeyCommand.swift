@@ -8,6 +8,7 @@ enum KeyCommand: Equatable, Sendable {
     case rate(Int)
     case selectAll
     case compare
+    case saveRecipe(rejects: Bool)
 
     enum FocusKind { case text, list, otherControl, none }
 
@@ -36,6 +37,8 @@ enum KeyCommand: Equatable, Sendable {
         case "x": self = .decide(.reject)
         case "u": self = .decide(.none)
         case "c": self = .compare
+        case "s": self = .saveRecipe(rejects: false)
+        case "r": self = .saveRecipe(rejects: true)
         case let digit where digit.count == 1 && ("0"..."5").contains(digit): self = .rate(Int(digit)!)
         default: return nil
         }
