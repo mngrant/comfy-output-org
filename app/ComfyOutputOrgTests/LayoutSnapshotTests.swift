@@ -320,7 +320,7 @@ struct LayoutSnapshotTests {
         late.analyze(Array(1...60))
         while late.rented.question == nil { try await Task.sleep(for: .milliseconds(20)) }
         let question = try #require(late.rented.question)
-        try await draw(Text(RentedGPUQuestion.text(question, late)).padding(), "gpu-question", dark: false, size: CGSize(width: 440, height: 420))
+        try await draw(GPUQuestionSheet(question: question).environment(late), "gpu-question", dark: false, size: CGSize(width: 460, height: 560))
         late.rented.answer(question, useGPU: true)
         while late.rented.status?.state != .ready || late.live?.current == nil { try await Task.sleep(for: .milliseconds(20)) }
         // Bars with see-through backgrounds don't draw inside the full window.
@@ -336,6 +336,23 @@ struct LayoutSnapshotTests {
         try await draw(bars, "gpu-time-up", dark: false, size: CGSize(width: 1000, height: 640))
         try FileManager.default.removeItem(at: long.folder.appending(path: "hold"))
         while late.job != nil { try await Task.sleep(for: .milliseconds(20)) }
+
+        // Several side by side.
+        FileManager.default.createFile(atPath: long.folder.appending(path: "hold").path, contents: nil)
+        late.setSetting("app_gpu_speed_whole", "300.00 150.00 0.00")
+        late.setSetting("remote_max_minutes", "60")
+        late.analyze(Array(1...60), again: true)
+        while late.rented.question == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let many = try #require(late.rented.question)
+        #expect(many.plans.count == 2 && many.limit != nil)
+        try await draw(GPUQuestionSheet(question: many).environment(late), "gpu-question-slider", dark: false, size: CGSize(width: 460, height: 620))
+        try await draw(GPUQuestionSheet(question: many, position: 1).environment(late), "gpu-question-two", dark: true, size: CGSize(width: 460, height: 620))
+        late.rented.answer(many, useGPU: true, plan: many.plans[1])
+        while late.rented.readyCount != 2 || late.live?.current == nil { try await Task.sleep(for: .milliseconds(20)) }
+        try await draw(bars, "gpu-two", dark: false, size: CGSize(width: 1000, height: 640))
+        try FileManager.default.removeItem(at: long.folder.appending(path: "hold"))
+        while late.job != nil { try await Task.sleep(for: .milliseconds(20)) }
+        await late.rented.end()
 
         let empty = try TestLibrary()
         defer { empty.remove() }

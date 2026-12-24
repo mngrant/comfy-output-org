@@ -1,9 +1,12 @@
 import Foundation
 
-/// How fast the analysis really is, from when it opened its latest images. Measured apart for this Mac alone and with a
-/// rented GPU, because those differ a lot.
+/// How fast the analysis really is, from when it opened its latest images. Measured apart for this Mac alone and with
+/// each number of rented GPUs, because those differ a lot.
 struct Pace: Equatable, Sendable {
-    enum Place: Sendable { case mac, gpu }
+    enum Place: Hashable, Sendable {
+        case mac, gpus(Int)
+        static let gpu = gpus(1)
+    }
 
     private static let window = 40, enough = 6
 
@@ -59,10 +62,10 @@ extension RentedGPU {
     /// Until a new pod is ready. The first real ones took 4 to 8 minutes.
     nonisolated static let startTime = 600.0
 
-    /// Enough for a run, with room to spare. In half hours, and never more than the engine allows.
-    nonisolated static func terms(images: Int, pace: Double, isMeasured: Bool, price: Double) -> Terms {
+    /// Enough for a run, with room to spare. In half hours or another `step`, and never more than the engine allows.
+    nonisolated static func terms(images: Int, pace: Double, isMeasured: Bool, price: Double, step: Double = 1800) -> Terms {
         let seconds = Double(images) * pace * (isMeasured ? 1.25 : 1.5) + startTime
-        let hours = min(12, (seconds / 1800).rounded(.up) / 2)
+        let hours = min(12, (seconds / step).rounded(.up) * step / 3600)
         return Terms(minutes: hours * 60, spend: min(500, (hours * price * 1.005 * 10).rounded(.up) / 10))  // deleting takes a moment too
     }
 

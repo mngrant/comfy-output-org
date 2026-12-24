@@ -17,8 +17,8 @@ struct RemoteSettings: View {
         Form {
             if let pod = rented.status {
                 Section {
-                    LabeledContent("A GPU (\(pod.gpu)) is rented") {
-                        Button("Stop and Delete Pod") { rented.stop() }.disabled(pod.state == .ending)
+                    LabeledContent(rented.pods.count > 1 ? "\(rented.pods.count) GPUs are rented" : "A GPU (\(pod.gpu)) is rented") {
+                        Button(rented.pods.count > 1 ? "Stop and Delete All" : "Stop and Delete Pod") { rented.stop() }.disabled(pod.state == .ending)
                     }
                 } footer: {
                     note("What is grayed out below can be changed once the pod is deleted.")
@@ -75,7 +75,7 @@ struct RemoteSettings: View {
             } header: {
                 Text("Limits")
             } footer: {
-                note("The rented computer needs several minutes to start, so small runs are quicker on this Mac.\n\nWhen a run needs longer than these limits allow, the question before it offers more time for that one rental, with the price.\n\nWhen a run ends, the computer stays on for the time you chose, even after you quit the app, and costs money while it waits. It is deleted when it stayed unused that long, or when a limit is reached. Stopping an analysis always asks what to do with it. Runs of any size can use it.")
+                note("The rented computer needs several minutes to start, so small runs are quicker on this Mac.\n\nWhen a run needs longer than these limits allow, the question before it offers more time for that one rental, with the price. For a large queue it also offers several GPUs side by side, each with a limit of its own. These limits stay as they are.\n\nWhen a run ends, the computer stays on for the time you chose, even after you quit the app, and costs money while it waits. It is deleted when it stayed unused that long, or when a limit is reached. Stopping an analysis always asks what to do with it. Runs of any size can use it.")
             }
             .disabled(hasPod)
             Section {
@@ -171,14 +171,14 @@ struct RentedGPUBadge: View {
                     TimelineView(.periodic(from: status.since, by: 1)) { context in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(title(status)).fontWeight(.medium)
-                            Text("\(Duration.seconds(max(0, context.date.timeIntervalSince(status.since))).formatted(.time(pattern: .minuteSecond))), about \(RentedGPU.money(status.cost(at: context.date))) of at most \(RentedGPU.money(status.limit))\(deletion(status, at: context.date))")
+                            Text("\(Duration.seconds(max(0, context.date.timeIntervalSince(status.since))).formatted(.time(pattern: .minuteSecond))), about \(RentedGPU.money(model.rented.cost(at: context.date))) of at most \(RentedGPU.money(model.rented.limit))\(deletion(status, at: context.date))")
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
                     }
                     Spacer()
-                    Button("Stop and Delete Pod") { model.rented.stop() }
-                        .disabled(status.state == .ending)
+                    Button(model.rented.pods.count > 1 ? "Stop and Delete All" : "Stop and Delete Pod") { model.rented.stop() }
+                        .disabled(!model.rented.pods.contains(where: \.isUsable))
                         .help("Ends the rental now. The analysis goes on with the model on this Mac.")
                 }
                 .padding(.horizontal, 14)
@@ -199,13 +199,20 @@ struct RentedGPUBadge: View {
 
     private func deletion(_ status: RentedGPU.Status, at now: Date) -> String {
         guard model.rented.isWaiting, let end = status.unusedUntil else {
-            return status.state == .ending ? "" : ", \(RentedGPU.time(status.ends.timeIntervalSince(now))) left"
+            return status.state == .ending ? "" : ", \(RentedGPU.time((model.rented.ends ?? status.ends).timeIntervalSince(now))) left"
         }
         return ". Deleted in \(Duration.seconds(max(0, end.timeIntervalSince(now))).formatted(.time(pattern: .minuteSecond))) if it stays unused"
     }
 
     private func title(_ status: RentedGPU.Status) -> String {
-        switch status.state {
+        if model.rented.pods.count > 1 {
+            let states = RentedGPU.Status.State.allCases.compactMap { state in
+                let count = model.rented.pods.count { $0.status.state == state }
+                return count == 0 ? nil : "\(count) \(state.text)"
+            }
+            return "\(model.rented.pods.count) rented GPUs work side by side: \(states.formatted(.list(type: .and, width: .narrow).locale(Locale(identifier: "en_US"))))"
+        }
+        return switch status.state {
         case .starting: "Rented GPU (\(status.gpu)) is starting. \(status.step.number): \(status.step.text)."
         case .ready where model.rented.isWaiting: "A rented GPU (\(status.gpu)) is waiting for the next run"
         case .ready where model.rented.sendsWholeImages: "Whole images are being sent to a rented GPU (\(status.gpu))"
@@ -243,6 +250,7 @@ struct GPUTimeBar: View {
     @ViewBuilder private func button(_ outlook: RentedGPU.Outlook) -> some View {
         switch outlook {
         case .short(_, let terms):
+            AddGPUButton()
             Button("Rent Another Then (at Most \(RentedGPU.money(terms.spend)))") { model.rented.rentAnother(terms) }
                 .help("Nothing is rented until this GPU’s time is up, and you can change your mind.")
         case .planned:
@@ -258,8 +266,8 @@ struct GPUTimeBar: View {
         let price = model.rented.status?.price ?? 0
         switch outlook {
         case .short(let images, let terms):
-            let left = RentedGPU.time(model.rented.status?.ends.timeIntervalSince(now) ?? 0)
-            return "The GPU has \(left) left. About \(AppModel.count(images, "image")) won’t be done by then. Another GPU could take them, for up to \(RentedGPU.time(terms.seconds(at: price)))."
+            let left = RentedGPU.time(model.rented.ends?.timeIntervalSince(now) ?? 0)
+            return "The \(model.rented.pods.count > 1 ? "GPUs have" : "GPU has") \(left) left. About \(AppModel.count(images, "image")) won’t be done by then. Another GPU could take them, for up to \(RentedGPU.time(terms.seconds(at: price)))."
         case .planned(let terms):
             return "When this GPU’s time is up, another one is rented for up to \(terms.text(at: price)), if images are left."
         case .timeUp(let images):
@@ -295,14 +303,20 @@ struct RentedGPUPanel: View {
                             .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    Text("\(status.gpu) on Runpod, \(RentedGPU.money(status.price)) an hour")
+                    Text("\(status.gpu) on Runpod, \(RentedGPU.money(status.price)) an hour\(rented.pods.count > 1 ? " each" : "")")
                     if let left = rented.timeLeft(), rented.isUsedByRun {
-                        Text("Queue: about \(RentedGPU.time(left)). GPU: \(RentedGPU.time(status.ends.timeIntervalSinceNow)) left.").monospacedDigit()
+                        Text("Queue: about \(RentedGPU.time(left)). \(rented.pods.count > 1 ? "GPUs" : "GPU"): \(RentedGPU.time((rented.ends ?? status.ends).timeIntervalSinceNow)) left.").monospacedDigit()
                     }
-                    if let pod = status.pod {
-                        HStack(spacing: 6) {
-                            Text("Pod \(pod)").monospaced().textSelection(.enabled)
-                            if let console = URL(string: "https://console.runpod.io/pods") { Link("Open Runpod", destination: console) }
+                    ForEach(rented.pods) { pod in
+                        if let name = pod.status.pod {
+                            HStack(spacing: 6) {
+                                Text("Pod \(name)").monospaced().textSelection(.enabled)
+                                if rented.pods.count > 1 {
+                                    Text(pod.status.state.text)
+                                    Button("Delete") { rented.stop(pod) }.controlSize(.small).disabled(!pod.isUsable).help("The others go on.")
+                                }
+                                if pod === rented.pods.first, let console = URL(string: "https://console.runpod.io/pods") { Link("Open Runpod", destination: console) }
+                            }
                         }
                     }
                 } else if let explanation = rented.explanation {
@@ -319,6 +333,8 @@ struct RentedGPUPanel: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     JoinGPUButton()
+                } else {
+                    AddGPUButton()
                 }
             }
             .font(.callout)
@@ -330,7 +346,8 @@ struct RentedGPUPanel: View {
     }
 
     private var title: String {
-        switch model.rented.status?.state {
+        if model.rented.pods.count > 1 { return "\(model.rented.pods.count) rented GPUs" }
+        return switch model.rented.status?.state {
         case nil: "Rented GPU: not in use"
         case .starting: "Rented GPU: starting"
         case .ready: "Rented GPU: ready"
@@ -359,28 +376,26 @@ struct JoinGPUButton: View {
     }
 }
 
+/// Only there when another GPU would really make the queue faster.
+struct AddGPUButton: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if model.rented.canAdd {
+            Button("Add a GPU…", systemImage: "plus") { model.rented.offerMore() }
+                .help("Rents more GPUs that share the rest of the queue. You see time and cost first.")
+        }
+    }
+}
+
 /// The question before each run.
 struct RentedGPUQuestion: ViewModifier {
     @Environment(AppModel.self) private var model
 
     func body(content: Content) -> some View {
-        content.confirmationDialog(model.rented.sendsWholeImages ? "Send whole images to a rented GPU?" : "Send close-ups to a rented GPU?", isPresented: Binding(
-            get: { model.rented.question != nil }, set: { if !$0 { model.rented.question = nil } }),
-            titleVisibility: .visible, presenting: model.rented.question) { question in
-            if let enough = question.enough {
-                Button("Rent for up to \(enough.text(at: question.offer.price))") { model.rented.answer(question, useGPU: true, longer: true) }
-                Button("Keep My Limits: \(question.terms.text(at: question.offer.price))") { model.rented.answer(question, useGPU: true) }
-            } else {
-                Button(question.isRunning ? "Use Rented GPU" : question.isForRunning ? "Rent GPU for the Queue" : "Rent GPU and Analyze") { model.rented.answer(question, useGPU: true) }
-            }
-            if question.isForRunning {
-                Button("Keep Them on This Mac", role: .cancel) { model.rented.answer(question, useGPU: false) }
-            } else {
-                Button("Analyze on This Mac Only") { model.rented.answer(question, useGPU: false) }
-                Button("Cancel", role: .cancel) {}
-            }
-        } message: { Text(Self.text($0, model)) }
-        .background {  // a view of its own, because one view shows only one dialog
+        @Bindable var rented = model.rented
+        content.sheet(item: $rented.question) { GPUQuestionSheet(question: $0) }
+        .background {
             @Bindable var model = model
             Color.clear.confirmationDialog("Leave the rented GPU on for another batch?", isPresented: $model.isAskingAboutPod, titleVisibility: .visible) {
                 Button("Stop and Leave GPU On") { model.stopJob(keepingPod: true) }
@@ -391,40 +406,55 @@ struct RentedGPUQuestion: ViewModifier {
     }
 
     static func stopText(_ model: AppModel) -> String {
-        "Finished grades are saved. If you leave the GPU on, the next batch starts right away. It costs \(RentedGPU.money(model.rented.status?.price ?? 0)) an hour and deletes itself when it was unused for \(AppModel.count(model.rented.waitMinutes, "minute"))."
+        "Finished grades are saved. If you leave the GPU on, the next batch starts right away. It costs \(RentedGPU.money(model.rented.status?.price ?? 0)) an hour and deletes itself when it was unused for \(AppModel.count(model.rented.waitMinutes, "minute")).\(model.rented.pods.count > 1 ? " Only one GPU stays. The others are deleted now." : "")"
     }
 
-    static func text(_ question: RentedGPU.Question, _ model: AppModel) -> String {
-        let faces = model.rented.sendsFaces, whole = model.rented.sendsWholeImages, limit = question.terms.spend
-        let each = RentedGPU.closeUpsPerImage(withFaces: faces, withWhole: whole), images = question.images.count
-        let cost = RentedGPU.estimate(images: images, withFaces: faces, withWhole: whole, checksScene: model.checksScene, pace: model.rented.gpuPace.isMeasured ? model.rented.gpuPace.seconds : nil, price: question.offer.price, limit: question.enough?.spend ?? limit)
-        let low = RentedGPU.money(cost.lowerBound), high = RentedGPU.money(cost.upperBound)
-        let what = whole
+    static func text(_ question: RentedGPU.Question, _ model: AppModel) -> String { "\(what(question, model))\n\n\(price(question, model))" }
+
+    /// What leaves this Mac.
+    static func what(_ question: RentedGPU.Question, _ model: AppModel) -> String {
+        let faces = model.rented.sendsFaces, whole = model.rented.sendsWholeImages, images = question.images.count
+        let each = RentedGPU.closeUpsPerImage(withFaces: faces, withWhole: whole)
+        if question.isAdding { return "\(AppModel.count(images, "image")) \(images == 1 ? "waits" : "wait") that may already be sent. More GPUs would share them. Nothing else is sent, and each image is still sent only once unless a GPU fails." }
+        return whole
             ? "\(AppModel.count(images, "whole image")) and close-ups from them will leave this Mac and go to Runpod. They show every face and everything in the background."
             : """
             \(AppModel.count(images, "image")) may send close-ups of \(faces ? "faces, hands and mouths" : "hands and mouths") to Runpod. \
             Each hand is sent twice, the second time from closer. That is at most \(each) close-ups per image, \((each * images).formatted()) in total.
             """
-        let keep = model.rented.keepMinutes
+    }
+
+    /// What it costs, and what happens to the pod afterwards. With `more`, about several side by side.
+    static func price(_ question: RentedGPU.Question, _ model: AppModel, _ more: RentedGPU.Plan? = nil) -> String {
+        let limit = question.terms.spend, images = question.images.count, hourly = RentedGPU.money(question.offer.price), keep = model.rented.keepMinutes
         let after = keep > 0 ? "it is deleted when it was unused for \(AppModel.count(model.rented.waitMinutes, "minute"))" : "it is deleted when the run ends"
+        if let more {
+            let each = "Each new one runs for at most \(more.terms.text(at: question.offer.price))"
+            let guess = "Time and cost are \(model.rented.isSpeedMeasured ? "worked out from what was measured" : "rough guesses, because nothing was measured yet")."
+            if question.isRunning {
+                return "Another GPU (\(question.offer.gpu)) costs \(hourly) an hour. \(each). That comes on top of what you agreed to for the one\(more.gpus - more.new == 1 ? "" : "s") already there. The new ones are deleted as soon as nothing is left for them. \(guess)"
+            }
+            return "Each GPU (\(question.offer.gpu)) costs \(hourly) an hour. \(each), and together they never cost more than \(RentedGPU.money(more.most)). They are deleted as soon as nothing is left for them\(keep > 0 ? ", except one, which waits \(AppModel.count(model.rented.waitMinutes, "minute")) for the next run" : ""). \(guess)"
+        }
         let pace = model.rented.gpuPace.seconds, needed = Double(images) * pace, allowed = question.terms.seconds(at: question.offer.price)
         if question.isRunning {
             let left = allowed - question.used * 3600
             let tooLong = needed > left ? "\n\nIt has about \(RentedGPU.time(left)) left and this needs about \(RentedGPU.time(needed)). The app will offer to rent another one for the rest." : ""
-            return "\(what)\n\nThe GPU (\(question.offer.gpu)) is already rented for \(RentedGPU.money(question.offer.price)) an hour. It is never used beyond \(RentedGPU.money(limit)) in all, and \(after).\(tooLong)"
+            return "The GPU (\(question.offer.gpu)) is already rented for \(hourly) an hour. It is never used beyond \(RentedGPU.money(limit)) in all, and \(after).\(tooLong)"
         }
-        let price = "The GPU (\(question.offer.gpu)) costs \(RentedGPU.money(question.offer.price)) an hour. A rough guess for this run is \(low == high ? low : "\(low) to \(high)")."
+        let cost = RentedGPU.estimate(images: images, withFaces: model.rented.sendsFaces, withWhole: model.rented.sendsWholeImages, checksScene: model.checksScene,
+                                      pace: model.rented.gpuPace.isMeasured ? pace : nil, price: question.offer.price, limit: question.enough?.spend ?? limit)
+        let low = RentedGPU.money(cost.lowerBound), high = RentedGPU.money(cost.upperBound)
+        let price = "The GPU (\(question.offer.gpu)) costs \(hourly) an hour. A rough guess for this run is \(low == high ? low : "\(low) to \(high)")."
         if let enough = question.enough {
             let rest = enough.seconds(at: question.offer.price) < needed + RentedGPU.startTime ? " Even then, some images are left over." : ""
             return """
-                \(what)
-
                 \(price) It needs about \(RentedGPU.time(needed)) and a few minutes to start, but your limits allow \(RentedGPU.time(allowed)). \
                 You can rent this one for longer. Your settings stay as they are.\(rest)
 
                 With either choice \(after), and never costs more than the amount on the button.
                 """
         }
-        return "\(what)\n\n\(price) It is never used beyond \(RentedGPU.money(limit)), and \(after)."
+        return "\(price) It is never used beyond \(RentedGPU.money(limit)), and \(after)."
     }
 }

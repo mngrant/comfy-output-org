@@ -5,6 +5,9 @@ lets the next start delete it, and the pod also ends itself (see pod/gatekeeper.
 
 The one exception is chosen by the person: with `remote_keep_minutes`, a pod outlives the app, so that `resume` can pick
 it up at the next launch. It never lives longer than the same limits allow, because the pod counts the time itself.
+
+Several pods can work side by side. Each has a place from 1 to MOST_PODS with its own process, note, lock and limits, so
+whatever happens to one leaves the others alone. Only the pod in the first place is ever kept.
 """
 from __future__ import annotations
 
@@ -24,7 +27,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from ..common import EngineError, emit, home
-from .remote import PREFIX, RemoteProblem, call_api, call_pod, note_path, pod_name, read_note
+from .remote import PREFIX, RemoteProblem, call_api, call_pod, note_path, places, pod_name, read_note
 
 POLL = 5.0
 STEPS = ("software", "model", "loading")  # of starting. Nothing answers during the first, and Runpod calls the pod running after it
@@ -102,7 +105,7 @@ def _plainly():
 # ---- the note, and deleting ----
 
 def _write_note(note: dict) -> None:
-    path = note_path()
+    path = note_path(note.get("place", 1))
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".new")
     with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -154,7 +157,7 @@ def delete(key: str, note: dict) -> None:
                     call_api(key, "DELETE", f"/pods/{quote(pod_id, safe='')}", timeout=20)
                     left = left or _look(key, pod_id) is not None
             if not left:
-                note_path().unlink(missing_ok=True)
+                note_path(note.get("place", 1)).unlink(missing_ok=True)
                 return
         except RemoteProblem as e:
             problem = e
@@ -166,10 +169,10 @@ def delete(key: str, note: dict) -> None:
 
 
 @contextlib.contextmanager
-def _only_one(wait: float):
-    """Two processes must not look after pods at the same time."""
+def _only_one(wait: float, place: int = 1):
+    """Two processes must not look after the same pod at the same time."""
     home().mkdir(parents=True, exist_ok=True)
-    with open(home() / "rented-pod.lock", "w") as lock:
+    with open(note_path(place).with_suffix(".lock"), "w") as lock:
         end = time.monotonic() + wait
         while True:
             try:
@@ -182,13 +185,21 @@ def _only_one(wait: float):
         yield
 
 
-def clean_up(key: str, wait: float = 60) -> dict:
-    """Deletes a pod that an earlier run left behind."""
-    with _only_one(wait):
-        note = read_note()
-        if note:
-            delete(key, note)
-        return {"deleted": int(bool(note))}
+def clean_up(key: str, wait: float = 60, place: int | None = None) -> dict:
+    """Deletes the pod that an earlier run left behind in this place, or in all of them. One that can't be deleted doesn't
+    keep the others."""
+    deleted, problem, end = 0, None, time.monotonic() + wait
+    for spot in [place] if place else places():
+        try:
+            with _only_one(max(0.0, end - time.monotonic()), spot):
+                if note := read_note(spot):
+                    delete(key, note)
+                    deleted += 1
+        except EngineError as e:
+            problem = problem or e
+    if problem:
+        raise problem
+    return {"deleted": deleted}
 
 
 # ---- renting ----
@@ -260,22 +271,22 @@ def _tell(**fields) -> None:
         emit("remote", **fields)
 
 
-def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) -> dict:
+def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool], place: int = 1) -> dict:
     """Owns one pod from creation to deletion. Returns why it ended and about what it cost."""
     limit, idle = _number(settings, "remote_spend_limit", 0.01, 500), _number(settings, "remote_idle_minutes", 1, 60) * 60
     longest, most = _number(settings, "remote_max_minutes", 5, 720) * 60, _number(settings, "remote_max_price", 0.01, 20)
-    keep = _number(settings, "remote_keep_minutes", 0, 120) * 60
+    keep = _number(settings, "remote_keep_minutes", 0, 120) * 60 if place == 1 else 0.0
     unused, silence = max(idle, keep), max(SILENCE, keep)
     if len(pod_key) < 32:
         raise EngineError("The rented GPU needs a longer key.")
     if settings.get("remote_volume") and not settings.get("remote_data_center"):
         raise EngineError("A network volume also needs its data center. Add it in Settings, or clear the volume.")
     watch = _Watch(stopped)
-    with _only_one(60), _plainly():
-        if old := read_note():
+    with _only_one(60, place), _plainly():
+        if old := read_note(place):
             delete(key, old)
         options = choices(key, settings)
-        note = {"name": pod_name(pod_key), "id": None, "state": "starting", "model": settings["remote_model"], "created": time.time(),
+        note = {"place": place, "name": pod_name(pod_key), "id": None, "state": "starting", "model": settings["remote_model"], "created": time.time(),
                 "limit": limit, "longest": longest, "unused": unused, "keep": bool(keep), "program": _version(),
                 "compact": "zstd" in (settings.get("remote_image") or template()["request"]["image"])}
         started, price, why, failure, maybe = time.monotonic(), 0.0, "stopped", None, False
@@ -314,7 +325,7 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
                 if maybe:
                     delete(key, note)
                 else:
-                    note_path().unlink(missing_ok=True)
+                    note_path(place).unlink(missing_ok=True)
             cost = (time.monotonic() - started) / 3600 * price if note["id"] else 0.0
         if failure:
             raise failure

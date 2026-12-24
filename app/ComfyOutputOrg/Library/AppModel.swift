@@ -1239,7 +1239,7 @@ final class AppModel {
             lost = []
         }
         forget()
-        let wanted = queue.prefix(Self.cloudAhead).compactMap(item).filter {
+        let wanted = queue.prefix(max(Self.cloudAhead, 8 + 8 * rented.pods.count)).compactMap(item).filter {
             cloudRun.arriving[$0.id] == nil && !cloudDownload.isLocal($0.path)
         }
         let next = Array(wanted.prefix(cloudDownload.window - cloudRun.arriving.count))

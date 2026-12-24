@@ -1,13 +1,16 @@
 import CryptoKit
 import Foundation
 
-/// The opt-in that sends close-ups to a GPU rented on Runpod (see docs/RENTED_GPU.md). One engine process looks after
-/// the pod. When a run ends, the pod waits a while for the next one, also while this app is closed, unless the person
-/// has chosen to have it deleted.
+/// The opt-in that sends close-ups to GPUs rented on Runpod (see docs/RENTED_GPU.md). One engine process looks after
+/// each pod. Usually there is one, and up to four for a large queue. When a run ends, the first pod waits a while for the next one, also while this app is closed, unless the person
+/// has chosen to have it deleted. The others go as soon as nothing is left for them.
 @MainActor @Observable
 final class RentedGPU {
     struct Status: Equatable {
-        enum State: String { case starting, ready, ending }
+        enum State: String, CaseIterable {
+            case starting, ready, ending
+            var text: String { self == .ending ? "being deleted" : rawValue }
+        }
         var state = State.starting
         /// What the start is waiting for, in this order. Runpod already calls the pod running after the first.
         enum Step: String, CaseIterable {
@@ -61,6 +64,12 @@ final class RentedGPU {
         var terms = Terms(minutes: 0, spend: 0)
         /// Enough for this run, when those limits are not. For this one pod, if the person says so.
         var enough: Terms?
+        /// From the GPUs that are there already (or one) to as many as really help.
+        var plans: [Plan] = []
+        /// Why there are no more of them.
+        var limit: String?
+        /// Only about more GPUs for images that the person has agreed to send already.
+        var isAdding = false
         /// Starts the analysis. Nil when one is running already, which then goes on with the GPU.
         fileprivate let work: (@MainActor () async -> Void)?
         var isForRunning: Bool { work == nil }
@@ -82,8 +91,10 @@ final class RentedGPU {
 
     enum Connection: Equatable { case untested, testing, works(Offer), failed(String) }
 
-    /// Set while a pod exists or is about to.
-    private(set) var status: Status?
+    /// Everything that exists or is about to, the one that can stay for the next run first.
+    private(set) var pods: [RentedPod] = []
+    /// Set while a pod exists or is about to. With several, about the first of them.
+    var status: Status? { pods.first?.status }
     /// This run, or the last one.
     private(set) var tally = Tally()
     /// Why this run doesn't use a rented GPU, or how the rental ended.
@@ -101,25 +112,27 @@ final class RentedGPU {
     /// The last pod of this run used up its time or money.
     private(set) var isTimeUp = false
     private(set) var pace = Pace()
-    /// What the pods of this run have cost, without the one that is there now.
-    @ObservationIgnored private var costs: [Double] = []
+    /// What the engine measured in this run.
+    private(set) var speed: Speed?
+    /// How the pods of this run that are gone have ended.
+    @ObservationIgnored private var endings: [(reason: String, cost: Double)] = []
 
     @ObservationIgnored weak var model: AppModel?
     @ObservationIgnored private let keys: any KeyStore
-    @ObservationIgnored private let pod = EngineClient()
     @ObservationIgnored private let tools = EngineClient()
-    @ObservationIgnored private var watching: Task<Void, Never>?
-    @ObservationIgnored private var podKey: String?
-    /// The current pod's own key, only while that pod may be picked up by the next launch.
+    /// For pods that are rented later in this run. The analysis gets them at its start, so it needn't start again then.
+    @ObservationIgnored private var spareKeys: [String] = []
+    /// What the running analysis got.
+    @ObservationIgnored private var givenKeys: Set<String> = []
+    /// The first pod's own key, only while that pod may be picked up by the next launch.
     @ObservationIgnored private let podKeys: any KeyStore
-    /// The current pod can wait for the next launch when the app quits.
+    /// The first pod can wait for the next launch when the app quits.
     private(set) var isKept = false
-    /// The current pod stays when this run ends. The person can also decide that when stopping.
+    /// The first pod stays when this run ends. The person can also decide that when stopping.
     private var staysAfterRun = false
     /// From the answer to the question until the run has ended.
     private var runIsOpen = false
     @ObservationIgnored private var agreedFile: URL?
-    @ObservationIgnored private var ending: (reason: String, cost: Double)?
 
     init(keys: any KeyStore, podKeys: any KeyStore) {
         self.keys = keys
@@ -136,15 +149,23 @@ final class RentedGPU {
     /// There is a pod, and no run is using it.
     var isWaiting: Bool { status?.state == .ready && !runIsOpen }
     /// Stopping the analysis now raises the question of what happens to the pod.
-    var isUsedByRun: Bool { runIsOpen && status != nil && status?.state != .ending }
+    var isUsedByRun: Bool { runIsOpen && pods.contains(where: \.isUsable) }
+    /// The one that can stay.
+    private var first: RentedPod? { pods.first { $0.place == 1 } }
     /// Quitting now would leave a pod on that costs money.
-    var wouldOutliveApp: Bool { isKept && status != nil && status?.state != .ending }
+    var wouldOutliveApp: Bool { isKept && first?.isUsable == true }
+    var readyCount: Int { pods.count { $0.status.state == .ready } }
+    /// The most that everything rented now can cost.
+    var limit: Double { pods.reduce(0) { $0 + $1.status.limit } }
+    /// When the last of them has to go.
+    var ends: Date? { pods.map(\.status.ends).max() }
+    func cost(at now: Date) -> Double { pods.reduce(0) { $0 + $1.status.cost(at: now) } }
     /// How long the pod really waits: the engine takes the longer of the two times.
     var waitMinutes: Int { max(keepMinutes, Int(model?.setting("remote_idle_minutes") ?? "") ?? 0) }
 
     /// The pod that is there can also take the next run.
     private var canReuse: Bool {
-        guard let status, staysAfterRun, status.state != .ending else { return false }
+        guard let status = first?.status, staysAfterRun, status.state != .ending else { return false }
         return status.model == nil || status.model == model?.setting("remote_model")
     }
 
@@ -196,7 +217,7 @@ final class RentedGPU {
     func offerToRunning() {
         guard canJoin else { return }
         if isUsedByRun, let status {
-            question = Question(images: notAgreed, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), terms: terms(of: status), work: nil)
+            question = about(status, notAgreed, nil)
         } else {
             ask(about: notAgreed, nil)
         }
@@ -206,12 +227,45 @@ final class RentedGPU {
 
     private func terms(of status: Status) -> Terms { Terms(minutes: status.longest.map { $0 / 60 } ?? usualTerms.minutes, spend: status.limit) }
 
-    /// Seconds per image with a rented GPU: measured in this run or an earlier one, or else a guess.
+    /// About the pod that is there already.
+    private func about(_ status: Status, _ images: [Int64], _ work: (@MainActor () async -> Void)?) -> Question {
+        var question = Question(images: images, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), terms: terms(of: status), work: work)
+        if work != nil { (question.plans, question.limit) = plans(images.count, having: 1, price: status.price) }  // while a run goes on, more GPUs are a question of their own
+        return question
+    }
+
+    /// Seconds per image with the rented GPUs that are there, or one: measured in this run or an earlier one, or else a guess.
     var gpuPace: (seconds: Double, isMeasured: Bool) { gpuPace(at: .now) }
 
     private func gpuPace(at now: Date) -> (seconds: Double, isMeasured: Bool) {
-        if let measured = pace.seconds(on: .gpu, at: now) ?? Double(model?.setting(paceKey) ?? "").flatMap({ $0 > 0 ? $0 : nil }) { return (measured, true) }
-        return (Self.usualPace(withWhole: sendsWholeImages, checksScene: model?.checksScene ?? false), false)
+        let count = max(1, readyCount)
+        if let measured = pace.seconds(on: .gpus(count), at: now) { return (measured, true) }
+        if count == 1, let saved { return (saved, true) }
+        let known = knownSpeed(at: now)
+        return (known.speed.pace(with: count), known.isMeasured)
+    }
+
+    /// With one GPU, from an earlier run.
+    private var saved: Double? { Double(model?.setting(paceKey) ?? "").flatMap { $0 > 0 ? $0 : nil } }
+
+    /// What decides how many GPUs are worth it.
+    private func knownSpeed(at now: Date = .now) -> (speed: Speed, isMeasured: Bool) {
+        let count = max(1, readyCount), measured = pace.seconds(on: .gpus(count), at: now)
+        if sendsWholeImages, let speed { return (measured.map { speed.seeing($0, with: count) } ?? speed, true) }
+        if sendsWholeImages, let speed = Speed(model?.setting(Self.speedKey) ?? "") { return (speed, true) }
+        let one = measured.map { $0 * Double(count) } ?? saved
+        let usual = Self.usualPace(withWhole: sendsWholeImages, checksScene: model?.checksScene ?? false)
+        // Whether this Mac or the GPU takes that long was never measured, and a second GPU must not be a gamble.
+        return (Speed(gpu: one ?? usual, mac: one ?? usual), false)
+    }
+
+    var isSpeedMeasured: Bool { knownSpeed().isMeasured }
+
+    private static let speedKey = "app_gpu_speed_whole"
+
+    private func plans(_ images: Int, having: Int, price: Double) -> ([Plan], String?) {
+        let known = knownSpeed()
+        return Self.plans(images: images, having: having, price: price, isMeasured: known.isMeasured, sendsWhole: sendsWholeImages, speed: known.speed)
     }
 
     /// Kept for the question before the next run.
@@ -230,7 +284,7 @@ final class RentedGPU {
             explanation = nil
             if let status, canReuse {
                 isPreparing = false
-                question = Question(images: images, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), terms: terms(of: status), work: work)
+                question = about(status, images, work)
                 return
             }
             do {
@@ -239,8 +293,9 @@ final class RentedGPU {
                 let pace = gpuPace, usual = usualTerms
                 let enough = Double(images.count) * pace.seconds + Self.startTime > usual.seconds(at: offer.price)
                     ? Self.terms(images: images.count, pace: pace.seconds, isMeasured: pace.isMeasured, price: offer.price) : nil
+                let (plans, limit) = plans(images.count, having: 0, price: offer.price)
                 question = Question(images: images, offer: offer, terms: usual,
-                                    enough: enough.flatMap { $0.seconds(at: offer.price) > usual.seconds(at: offer.price) ? $0 : nil }, work: work)
+                                    enough: enough.flatMap { $0.seconds(at: offer.price) > usual.seconds(at: offer.price) ? $0 : nil }, plans: plans, limit: limit, work: work)
             } catch {
                 isPreparing = false
                 explanation = "No GPU was rented. \(AppModel.plain(error))"
@@ -263,26 +318,33 @@ final class RentedGPU {
     /// Counts what the analysis reports about its close-ups.
     func note(_ event: JSONValue) {
         if event["kind"]?.string == "checked" { tally.add(event) }
-        if event["kind"]?.string == "open" { pace.open(on: isUsedByRun && status?.state == .ready ? .gpu : .mac) }
+        if event["kind"]?.string == "speed", let gpu = event["gpu"]?.double, let mac = event["mac"]?.double, gpu > 0 { speed = Speed(gpu: gpu, mac: mac) }
+        if event["kind"]?.string == "open" {
+            pace.open(on: isUsedByRun && readyCount > 0 ? .gpus(readyCount) : .mac)
+            dropUnneeded(opening: event["image_id"]?.int.map(Int64.init))
+        }
     }
 
-    /// `longer` takes the time that the question found to be enough, instead of the limits from Settings.
-    func answer(_ question: Question, useGPU: Bool, longer: Bool = false) {
+    /// `longer` takes the time that the question found to be enough, instead of the limits from Settings. With a `plan` for
+    /// more GPUs than there are, its limits count for each new one.
+    func answer(_ question: Question, useGPU: Bool, longer: Bool = false, plan: Plan? = nil) {
         self.question = nil
-        let terms = longer ? question.enough : nil
+        let more = plan.flatMap { $0.gpus > 1 && $0.new > 0 ? $0 : nil }
+        let terms = longer ? question.enough : question.isRunning ? nil : more?.terms
         guard let work = question.work else {
-            if useGPU { join(question, terms) }
+            if useGPU, question.isAdding { if let more, isUsedByRun, runGoesOn { rentMore(more, question.offer) } }
+            else if useGPU { join(question, terms, more) }
             return
         }
         if !useGPU { explanation = "You chose to analyze this run on this Mac only." }
         Task {
-            if useGPU { begin(question, terms) }
+            if useGPU { begin(question, terms, more) }
             await run(work)
         }
     }
 
     /// The running analysis goes on with the GPU, for the images that were asked about and still wait.
-    private func join(_ question: Question, _ terms: Terms?) {
+    private func join(_ question: Question, _ terms: Terms?, _ more: Plan?) {
         guard let model else { return }
         let left = Set(notAgreed), images = question.images.filter(left.contains)
         guard !images.isEmpty else {  // it went on meanwhile, and a pod must never start for nothing
@@ -299,7 +361,7 @@ final class RentedGPU {
             return
         }
         let old = agreedFile
-        begin(Question(images: images, offer: question.offer, isRunning: question.isRunning, work: nil), terms)
+        begin(Question(images: images, offer: question.offer, isRunning: question.isRunning, work: nil), terms, more)
         if let old, old != agreedFile { try? FileManager.default.removeItem(at: old) }
         if isUsedByRun { model.switchToRentedGPU() }
     }
@@ -307,27 +369,33 @@ final class RentedGPU {
     /// Does the work, then decides what happens to the pod. The analysis may get one only while it runs.
     private func run(_ work: @MainActor () async -> Void) async {
         pace.restart()
-        costs = []
+        endings = []
+        speed = nil
         isTimeUp = false
         await work()
         isTimeUp = false
         guard runIsOpen else { return }
         defer { runIsOpen = false; next = nil }
-        if let model, let measured = pace.seconds(on: .gpu) { model.setSetting(paceKey, String(format: "%.1f", locale: Locale(identifier: "en_US"), measured)) }
+        if let model {
+            if let measured = pace.seconds(on: .gpu) { model.setSetting(paceKey, String(format: "%.1f", locale: Locale(identifier: "en_US"), measured)) }
+            if sendsWholeImages, speed != nil { model.setSetting(Self.speedKey, knownSpeed().speed.text) }
+        }
         agreed = []
-        let stays = staysAfterRun && status != nil && status?.state != .ending
-        if !stays { await end() }
+        let stays = staysAfterRun && first?.isUsable == true
+        await end(onlyOthers: stays)
         // Kept until now, because the analysis may still have been about to read it when the pod ended.
         if let agreedFile {
             try? FileManager.default.removeItem(at: agreedFile)
             self.agreedFile = nil
         }
+        let total = endings.reduce(0) { $0 + $1.cost }
         if stays {
-            model?.notice?.text += " The rented GPU waits up to \(AppModel.count(waitMinutes, "minute")) for the next run."
-        } else if let ending {
-            let text = ending.reason == "stopped" ? "" : " \(ending.reason)"
-            model?.notice?.text += costs.count > 1 ? "\(text) The \(costs.count) rented GPUs are deleted. They cost about \(Self.money(costs.reduce(0, +))) in all."
-                : "\(text) The rented GPU is deleted. It cost about \(Self.money(ending.cost))."
+            model?.notice?.text += (endings.isEmpty ? "" : " \(endings.count == 1 ? "Another rented GPU is" : "\(endings.count) other rented GPUs are") deleted. \(endings.count == 1 ? "It" : "They") cost about \(Self.money(total)).")
+                + " The rented GPU waits up to \(AppModel.count(waitMinutes, "minute")) for the next run."
+        } else if let last = endings.last {
+            let text = last.reason == "stopped" ? "" : " \(last.reason)"
+            model?.notice?.text += endings.count > 1 ? "\(text) The \(endings.count) rented GPUs are deleted. They cost about \(Self.money(total)) in all."
+                : "\(text) The rented GPU is deleted. It cost about \(Self.money(last.cost))."
         }
     }
 
@@ -353,21 +421,28 @@ final class RentedGPU {
 
     /// For `analyze`: only the images from the question may send close-ups, even if more join the queue later.
     var analyzeArguments: [String] {
-        guard status != nil, let agreedFile else { return [] }
+        guard !pods.isEmpty, let agreedFile else { return [] }
         return ["--remote", agreedFile.path]
     }
 
-    /// The analysis gets the pod's own key, never the Runpod key.
-    var analyzeKeys: [String: String] { podKey.map { ["pod_key": $0] } ?? [:] }
+    /// The analysis gets the pods' own keys, never the Runpod key.
+    var analyzeKeys: [String: String] {
+        let keys = pods.map(\.key) + spareKeys
+        givenKeys = Set(keys)
+        return ["pod_key": keys.joined(separator: " ")]
+    }
 
-    private func begin(_ question: Question, _ terms: Terms? = nil) {
+    private static func newKey() -> String { SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() } }
+
+    private func begin(_ question: Question, _ terms: Terms? = nil, _ more: Plan? = nil) {
         guard let model else { return }
-        ending = nil
         next = nil
         isTimeUp = false
+        givenKeys = []
+        spareKeys = (0..<2 * RentedPod.most).map { _ in Self.newKey() }
         do {
             if question.isRunning {
-                guard status != nil, podKey != nil else {
+                guard status != nil else {
                     explanation = "The rented GPU was gone before this run started."
                     return
                 }
@@ -375,34 +450,52 @@ final class RentedGPU {
                 agreed = Set(question.images)
                 staysAfterRun = keepMinutes > 0
                 runIsOpen = true
+                if let more { rentMore(more, question.offer) }
                 return
             }
-            let new = SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
-            let keys = ["api_key": try accountKey(), "pod_key": new]
+            _ = try accountKey()
             agreedFile = try model.writeIDs(question.images)
-            podKey = new
             agreed = Set(question.images)
             runIsOpen = true
-            isKept = keepMinutes > 0 && (try? podKeys.save(new)) != nil  // without its key, nobody could use it again
             staysAfterRun = keepMinutes > 0
-            let limits = terms ?? usualTerms
-            status = Status(gpu: question.offer.gpu, price: question.offer.price, limit: limits.spend, longest: limits.minutes * 60)
-            let own = terms.map { ["--minutes", String(Int($0.minutes)), "--spend", String(format: "%.2f", locale: Locale(identifier: "en_US"), $0.spend)] } ?? []
-            watching = Task { await watch(["run"] + own, keys) }
+            try rent(question.offer, terms)
+            if let more { for _ in 1..<more.gpus { try rent(question.offer, more.terms) } }
         } catch {
             explanation = "No GPU was rented. \(AppModel.plain(error))"
             model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) The images are analyzed on this Mac instead.")
         }
     }
 
-    private func watch(_ action: [String], _ keys: [String: String]) async {
+    /// Starts one pod in the first free place. Without `terms`, the limits from Settings count.
+    private func rent(_ offer: Offer, _ terms: Terms?) throws {
+        guard let place = (1...RentedPod.most).first(where: { place in !pods.contains { $0.place == place } }) else { return }
+        let new = spareKeys.isEmpty ? Self.newKey() : spareKeys.removeFirst(), limits = terms ?? usualTerms
+        let keys = ["api_key": try accountKey(), "pod_key": new]
+        if place == 1 { isKept = keepMinutes > 0 && (try? podKeys.save(new)) != nil }  // without its key, nobody could use it again
+        let pod = RentedPod(place: place, key: new, status: Status(gpu: offer.gpu, price: offer.price, limit: limits.spend, longest: limits.minutes * 60))
+        pods = (pods + [pod]).sorted { $0.place < $1.place }
+        let own = terms.map { ["--minutes", String(Int($0.minutes)), "--spend", String(format: "%.2f", locale: Locale(identifier: "en_US"), $0.spend)] } ?? []
+        pod.watching = Task { await watch(pod, ["run"] + (place > 1 ? ["--place", String(place)] : []) + own, keys) }
+    }
+
+    /// More pods beside the ones that are there. The analysis knows their keys already, unless very many were rented.
+    private func rentMore(_ plan: Plan, _ offer: Offer) {
+        do {
+            for _ in 0..<plan.new { try rent(offer, plan.terms) }
+        } catch {
+            model?.alert = AlertMessage(title: "No other GPU was rented", text: AppModel.plain(error))
+        }
+        if !givenKeys.isEmpty, !givenKeys.isSuperset(of: pods.map(\.key)) { model?.switchToRentedGPU() }
+    }
+
+    private func watch(_ pod: RentedPod, _ action: [String], _ keys: [String: String]) async {
         guard let model else { return }
-        var metLimit = false
+        var metLimit = false, ending: (reason: String, cost: Double)?, problem: String?
         do {
             await model.finishWrites()
-            for try await event in try await model.launch(["remote"] + action, on: pod, keys: keys) {
+            for try await event in try await model.launch(["remote"] + action, on: pod.engine, keys: keys) {
                 switch event {
-                case .remote(let e): apply(e)
+                case .remote(let e): apply(e, to: pod)
                 case .result(let r):
                     ending = (r["ended"]?.string ?? "stopped", r["cost"]?.double ?? 0)
                     metLimit = r["limit"]?.bool == true
@@ -410,29 +503,86 @@ final class RentedGPU {
                 }
             }
         } catch {
-            model.alert = AlertMessage(title: "The rented GPU had a problem", text: "\(AppModel.plain(error)) Close-ups are checked on this Mac.")
-            explanation = "The rented GPU had a problem. \(AppModel.plain(error))"
+            problem = AppModel.plain(error)
         }
         // When the engine broke, its note is still there. Also after a stop: an engine that breaks while it is stopping
         // looks as if it had stopped as asked.
-        await deleteLeftover()
+        await deleteLeftover(in: pod.place)
+        pods.removeAll { $0 === pod }
+        if let ending, ending.reason != "none" { endings.append(ending) }
+        if pod.place == 1 {
+            try? podKeys.remove()
+            isKept = false
+            staysAfterRun = false
+        }
+        let reason = ending.map { $0.reason == "stopped" ? "" : "\($0.reason) " } ?? ""
+        guard pods.isEmpty else {  // the others go on
+            let rest = pods.count == 1 ? "One is still there." : "\(pods.count) are still there."
+            if let problem { explanation = "One of the rented GPUs had a problem. \(problem) \(rest)" }
+            else if let ending { explanation = "\(reason)One rented GPU is deleted. It cost about \(Self.money(ending.cost)). \(rest)" }
+            return
+        }
+        if let problem {
+            model.alert = AlertMessage(title: "The rented GPU had a problem", text: "\(problem) Close-ups are checked on this Mac.")
+            explanation = "The rented GPU had a problem. \(problem)"
+        }
         if let ending, ending.reason != "none" {
-            let reason = ending.reason == "stopped" ? "" : "\(ending.reason) "
             explanation = "\(reason)The pod is deleted. It cost about \(Self.money(ending.cost))."
             if !runIsOpen, let explanation { model.notice = Notice(text: explanation) }  // otherwise the run's own notice says it
         }
-        if let ending { costs.append(ending.cost) }
         let left = agreed, terms = next
-        try? podKeys.remove()
-        status = nil
-        podKey = nil
-        isKept = false
-        staysAfterRun = false
         agreed = []
         next = nil
         guard metLimit, runIsOpen, runGoesOn else { return }
         isTimeUp = true
         if let terms { Task { await rentNext(terms, for: left) } }
+    }
+
+    // MARK: Several pods
+
+    /// More GPUs would finish the queue noticeably sooner.
+    var canAdd: Bool {
+        guard isUsedByRun, runGoesOn, isOn, hasKey, !isPreparing, question == nil, next == nil, let status, pods.allSatisfy({ $0.status.state == .ready }) else { return false }
+        return plans(waitingForPod, having: pods.count, price: status.price).0.count > 1
+    }
+
+    /// Asks how many more, for the images that may be sent already.
+    func offerMore() {
+        guard canAdd else { return }
+        isPreparing = true
+        Task {
+            defer { isPreparing = false }
+            do {
+                let offer = try await check(), images = (model?.queue ?? []).filter(agreed.contains)
+                guard isUsedByRun, runGoesOn, question == nil else { return }
+                let (plans, limit) = plans(images.count, having: pods.count, price: offer.price)
+                guard plans.count > 1 else {
+                    model?.notice = Notice(text: "The queue got so short that another GPU wouldn’t help any more.")
+                    return
+                }
+                question = Question(images: images, offer: offer, isRunning: true, plans: Array(plans.dropFirst()), limit: limit, isAdding: true, work: nil)
+            } catch {
+                model?.alert = AlertMessage(title: "No other GPU was rented", text: AppModel.plain(error))
+            }
+        }
+    }
+
+    /// Deletes the pods beside the first as soon as nothing is left for them, or when the queue ends before they are ready.
+    private func dropUnneeded(opening image: Int64?) {
+        let others = pods.filter { $0 !== pods.first && $0.isUsable }
+        guard runIsOpen, !others.isEmpty else { return }
+        let waiting = model?.queue.count { agreed.contains($0) && $0 != image } ?? 0, now = Date.now
+        for pod in others {
+            let toStart = max(60, Self.startTime / 2 - now.timeIntervalSince(pod.status.since))
+            if waiting == 0 || pod.status.state == .starting && readyCount > 0 && Double(waiting) * gpuPace(at: now).seconds < toStart { stop(pod) }
+        }
+    }
+
+    /// Deletes this one. The others go on.
+    func stop(_ pod: RentedPod) {
+        guard pod.isUsable else { return }
+        pod.status.state = .ending
+        Task { await end(pod) }
     }
 
     // MARK: When the pod's time is not enough
@@ -443,10 +593,15 @@ final class RentedGPU {
     /// Fewer images than this are done before another pod has started.
     private var worthwhile: Int { max(1, Int(model?.setting("remote_min_images") ?? "") ?? 20) }
 
-    /// What the pod can still do. While it starts, it does nothing yet.
-    private func capacity(_ status: Status, at now: Date) -> Int {
-        let start = status.state == .starting ? max(0, Self.startTime - now.timeIntervalSince(status.since)) : 0
-        return Int(max(0, min(1e6, (status.ends.timeIntervalSince(now) - start) / gpuPace(at: now).seconds)))
+    /// Until this pod is ready.
+    private func start(_ status: Status, at now: Date) -> Double {
+        status.state == .starting ? max(0, Self.startTime - now.timeIntervalSince(status.since)) : 0
+    }
+
+    /// What the pods can still do. While one starts, it does nothing yet.
+    private func capacity(at now: Date) -> Int {
+        let each = gpuPace(at: now).seconds * Double(max(1, readyCount))  // seconds per image of one of them
+        return Int(max(0, min(1e6, pods.filter(\.isUsable).reduce(0) { $0 + max(0, $1.status.ends.timeIntervalSince(now) - start($1.status, at: now)) / each })))
     }
 
     private var waitingForPod: Int { model?.queue.count { agreed.contains($0) } ?? 0 }
@@ -457,19 +612,19 @@ final class RentedGPU {
         if let next, status != nil { return .planned(next) }
         guard let status else { return isTimeUp && isOn && hasKey ? .timeUp(images: model.queue.count) : nil }
         guard isUsedByRun else { return nil }
-        let waiting = waitingForPod, short = waiting - capacity(status, at: now)
+        let waiting = waitingForPod, short = waiting - capacity(at: now)
         guard short >= max(worthwhile, waiting / 20) else { return nil }
-        let pace = gpuPace(at: now)
-        return .short(images: short, Self.terms(images: short, pace: pace.seconds, isMeasured: pace.isMeasured, price: status.price))
+        let pace = gpuPace(at: now), one = readyCount > 1 ? knownSpeed(at: now).speed.pace(with: 1) : pace.seconds  // one follows, however many there are
+        return .short(images: short, Self.terms(images: short, pace: one, isMeasured: pace.isMeasured, price: status.price))
     }
 
     /// Roughly how long the rest of the queue takes, with what this Mac has to do after the pod is gone.
     func timeLeft(at now: Date = .now) -> Double? {
         guard let model, runGoesOn else { return nil }
         let count = model.queue.count, mac = macPace(at: now)
-        guard let status, isUsedByRun else { return Double(count) * mac }
-        let gpu = gpuPace(at: now).seconds, waiting = waitingForPod, inTime = min(waiting, capacity(status, at: now)), late = waiting - inTime
-        let start = status.state == .starting ? max(0, Self.startTime - now.timeIntervalSince(status.since)) : 0
+        guard isUsedByRun else { return Double(count) * mac }
+        let gpu = gpuPace(at: now).seconds, waiting = waitingForPod, inTime = min(waiting, capacity(at: now)), late = waiting - inTime
+        let start = pods.filter(\.isUsable).map { start($0.status, at: now) }.min() ?? 0
         return start + Double(inTime) * gpu + (late > 0 && next != nil ? Self.startTime + Double(late) * gpu : Double(late) * mac) + Double(count - waiting) * mac
     }
 
@@ -504,8 +659,9 @@ final class RentedGPU {
         }
     }
 
-    private func apply(_ event: JSONValue) {
-        guard var new = status, let state = event["state"]?.string.flatMap(Status.State.init) else { return }
+    private func apply(_ event: JSONValue, to pod: RentedPod) {
+        var new = pod.status
+        guard let state = event["state"]?.string.flatMap(Status.State.init) else { return }
         if new.state != .ending { new.state = state }
         if let step = event["step"]?.string.flatMap(Status.Step.init) { new.step = step }
         if let gpu = event["gpu"]?.string { new.gpu = gpu }
@@ -516,14 +672,14 @@ final class RentedGPU {
         if let limit = event["limit"]?.double { new.limit = limit }
         if let longest = event["longest"]?.double { new.longest = longest }
         if let seconds = event["seconds"]?.double { new.since = Date.now - seconds }
-        status = new
+        pod.status = new
     }
 
-    /// Deletes the pod. A running analysis goes on with the model on this Mac.
+    /// Deletes every pod. A running analysis goes on with the model on this Mac.
     func stop() {
-        guard status != nil else { return }
+        guard !pods.isEmpty else { return }
         next = nil
-        status?.state = .ending
+        for pod in pods { pod.status.state = .ending }
         Task { await end() }
     }
 
@@ -532,28 +688,34 @@ final class RentedGPU {
         next = nil
         guard isUsedByRun else { return }
         if let keepingPod { staysAfterRun = keepingPod }
-        if !staysAfterRun { stop() }
+        if !staysAfterRun { return stop() }
+        for pod in pods where pod.place > 1 { stop(pod) }  // only the first one ever stays
     }
 
-    /// Deletes the pod and waits until that is done.
-    func end() async {
-        guard let watching else { return }
-        while status != nil {
-            status?.state = .ending
-            await pod.cancel()  // more than once, because the engine may not have started yet
+    /// Deletes the pods, or all but the one that can stay, and waits until that is done.
+    func end(onlyOthers: Bool = false) async {
+        await withTaskGroup { group in
+            for pod in pods where !onlyOthers || pod.place > 1 { group.addTask { await self.end(pod) } }
+        }
+    }
+
+    private func end(_ pod: RentedPod) async {
+        while pods.contains(where: { $0 === pod }) {
+            pod.status.state = .ending
+            await pod.engine.cancel()  // more than once, because the engine may not have started yet
             try? await Task.sleep(for: .milliseconds(100))
         }
-        await watching.value
-        self.watching = nil
+        await pod.watching?.value
     }
 
-    /// Before the app quits. The engine goes on deleting by itself if this takes longer.
+    /// Before the app quits. The engines go on deleting by themselves if this takes longer.
     func endBeforeQuitting(deleting: Bool, within limit: Duration = .seconds(20)) async {
-        guard status != nil else { return }
-        if wouldOutliveApp, !deleting { return }  // the engine notices that the app is gone, and leaves the pod for the next launch
-        let done = Task { await end() }
+        let stays = wouldOutliveApp && !deleting  // the engine notices that the app is gone, and leaves the first pod for the next launch
+        func left() -> Bool { pods.contains { !stays || $0.place > 1 } }
+        guard left() else { return }
+        let done = Task { await end(onlyOthers: stays) }
         let deadline = ContinuousClock.now + limit
-        while self.status != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+        while left(), ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
         done.cancel()
     }
 
@@ -562,31 +724,33 @@ final class RentedGPU {
         var id: String?, gpu: String?, model: String?, price: Double?, limit: Double?, created: Double?, longest: Double?, state: String?
     }
 
-    private var noteFile: URL? { model?.location.home.appending(path: "rented-pod.json") }
+    private func hasNote(_ place: Int) -> Bool {
+        model.map { FileManager.default.fileExists(atPath: RentedPod.note(place, in: $0.location.home).path) } ?? false
+    }
 
     /// At launch: goes on with a pod that was kept, and deletes any other.
     func pickUp() async {
-        guard watching == nil, let noteFile, let data = try? Data(contentsOf: noteFile) else { return }
+        guard pods.isEmpty, let model else { return }
+        for place in 2...RentedPod.most where hasNote(place) { Task { await deleteLeftover(in: place) } }
+        guard let data = try? Data(contentsOf: RentedPod.note(1, in: model.location.home)) else { return }
         guard let saved = try? podKeys.read(), !saved.isEmpty, let key = try? accountKey(), let note = try? JSONDecoder().decode(PodNote.self, from: data) else {
-            return await deleteLeftover()
+            return await deleteLeftover(in: 1)
         }
-        podKey = saved
         isKept = true
         staysAfterRun = true
-        status = Status(state: note.state == "ready" ? .ready : .starting, gpu: note.gpu ?? "", pod: note.id, model: note.model, price: note.price ?? 0,
-                        limit: note.limit ?? 0, since: note.created.map(Date.init(timeIntervalSince1970:)) ?? .now, longest: note.longest)
-        watching = Task {
-            await watch(["resume"], ["api_key": key, "pod_key": saved])
-            watching = nil
-        }
+        let pod = RentedPod(place: 1, key: saved, status: Status(
+            state: note.state == "ready" ? .ready : .starting, gpu: note.gpu ?? "", pod: note.id, model: note.model, price: note.price ?? 0,
+            limit: note.limit ?? 0, since: note.created.map(Date.init(timeIntervalSince1970:)) ?? .now, longest: note.longest))
+        pods = [pod]
+        pod.watching = Task { await watch(pod, ["resume"], ["api_key": key, "pod_key": saved]) }
     }
 
-    /// The engine keeps this note while a pod may exist. Finding it when nothing runs means that something ended badly.
-    func deleteLeftover() async {
-        guard let model, let noteFile, FileManager.default.fileExists(atPath: noteFile.path) else { return }
+    /// The engine keeps a note while a pod may exist. Finding it when nothing runs means that something ended badly.
+    func deleteLeftover(in place: Int) async {
+        guard let model, hasNote(place) else { return }
         do {
             var deleted = 0
-            for try await event in try await model.launch(["remote", "stop"], on: tools, keys: ["api_key": accountKey()]) {
+            for try await event in try await model.launch(["remote", "stop", "--place", String(place)], on: EngineClient(), keys: ["api_key": accountKey()]) {
                 if case .result(let r) = event { deleted = r["deleted"]?.int ?? 0 }
             }
             if deleted > 0 { model.notice = Notice(text: "A rented GPU was left over. It is deleted now.") }

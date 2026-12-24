@@ -37,6 +37,24 @@ From then on the app asks before every run of 20 images or more. Smaller runs st
 
 A pod that is already running can't be given more time: it was told its limit when it was made, so that it ends even without this Mac.
 
+### Several GPUs side by side
+Once a run with whole images has shown how the work divides, the question before a large run gets a slider for one to four GPUs. It shows when the queue would be done, what that would probably cost, and the most it can cost. It ends where another GPU would hardly help, and says why. During a run, **Add a GPU…** offers the same for the rest of the queue. The bar at the bottom always shows the GPUs together, and the live view each one with a **Delete** button.
+
+- **One amount for all.** The amount on the button is divided among the GPUs. Each has its own limit, so together they can't go over it. GPUs added later come on top of what you agreed to before, and the question says so.
+- **Whichever is free takes the next picture.** One that is slow, fails or is still starting holds nobody up. Another one or this Mac takes over. One that failed several times in a row gets a break of a minute.
+- **They go when they are done.** Each is deleted as soon as nothing is left for it. Only the first can wait for the next run.
+
+**More GPUs don't always help**, because some work stays on this Mac: the hand checker, and a second look at the scene or the main face when a GPU finds it artificial and your prompt may have asked for that (prompts are never sent). On an M2 Ultra a hand takes about 2 seconds and such a second look about 12, one after the other. Seconds per image in a simulation with these times:
+
+| | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs |
+|---|---|---|---|---|
+| No hands, no second looks | 2.4 | 1.3 | 0.8 | 0.6 |
+| 1.5 hands per image | 3.8 | 2.5 | no gain expected | no gain expected |
+| … and a second look for one image in five | 6.3 | 6.2 | 6.1 | |
+| … and a second look for every image | 14.5 | 13.8 | | |
+
+The simulation ran the app's real code on ComfyUI's sample images, but **how fast a pod answers was assumed**, and downloads from iCloud weren't part of it. The first long run took about 14 seconds per image while its GPU was mostly idle, which would fit the last row. We don't know how many of its images needed a second look.
+
 ### Whole images
 Without whole images, the rented GPU mostly waits: this Mac looks at each whole image itself, and that takes the longest. With **Send whole images too**, the pod does it, and the app prepares up to six images ahead, so there is always something waiting for the pod. This Mac keeps the work it is quick at or that must stay here: finding faces and hands and cutting the close-ups takes it about 0.1 seconds per image, and the hand checker and the likeness comparison run here too. When eight or more pictures are waiting, the vision model on this Mac also takes some from the end of the line.
 
@@ -47,6 +65,8 @@ The pod stays on for 15 minutes, so the next batch starts at once, whatever its 
 - **Stop and Delete Pod** in the orange bar is always there. The bar also shows how long the pod still waits.
 
 The pod costs its hourly price while it waits. The limits for money and time apply to its whole life, not to each run, so raise them, or choose the longer time in the question, if you want several batches from one pod. If the app was updated in a way that changes the program in the pod, the pod is deleted and the next run rents a new one.
+
+With several GPUs, all this is about the first one. The others are always deleted at the end of a run, on **Stop**, and when you quit.
 
 ## What it costs
 Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15, 2026 (Secure Cloud, per hour). The app shows the current price before each run.
@@ -68,7 +88,7 @@ Prices from [Runpod's price list](https://www.runpod.io/pricing) on December 15,
 Deleted, not just stopped, so nothing keeps costing money:
 - by the app: when it was unused for the time you chose, when a limit is reached, on **Stop and Delete Pod**, and when you choose it on **Stop** or when quitting. If you set **When a run ends** to delete, also at the end of the run and when you quit
 - by the engine, if the app crashes and **When a run ends** is set to delete
-- at the next launch, if both crashed. The app deletes only the pod it noted down, and only if the name matches too
+- at the next launch, if both crashed. The app deletes only pods it noted down, and only if the name matches too. With several, it finds each of them
 - by the pod itself: after 3 minutes without hearing from this Mac, after 5 minutes without a close-up (or, for both, the time you chose to leave it on, if that is longer), and at the maximum time. This works even if your Mac is off
 - by Runpod, which stops the pod at the maximum time in any case
 
@@ -104,4 +124,5 @@ These can only be checked with a real pod. Keep the Runpod console open.
 10. Turn on **Send whole images too** and run the same images again. Compare the time and the grades.
 11. Compare how long step 1 takes with the standard server software, which took 2 to 5 minutes.
 12. The image details say where the close-ups were checked, with two views for each hand, and grades are about the same as before.
-13. The next day, compare the charges under Billing with the guess in the question.
+13. After a run with whole images, start a large one and choose two GPUs. The console shows two pods. Force-quit the app: the second one disappears. Open the app: the first goes on or is deleted, whatever you chose under **When a run ends**.
+14. The next day, compare the charges under Billing with the guess in the question.

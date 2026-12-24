@@ -89,7 +89,7 @@ class Ahead:
     """Prepares the next images and gets their pictures on the way while the current one is finished. Worth it only when
     whole images may be sent: otherwise the model on this Mac is what everything waits for."""
 
-    IMAGES = 6  # about half a minute of work for the pod. What still waits in line when the person stops is never sent
+    IMAGES = 6  # for each pod, about half a minute of its work. What still waits in line when the person stops is never sent
 
     def __init__(self, away: remote.CloseUps, settings: dict):
         self._away, self._settings = away, settings
@@ -97,16 +97,24 @@ class Ahead:
         self._ready: dict[int, tuple[remote.Sending, Future]] = {}
         away.line.help_out()
 
+    @property
+    def count(self) -> int:
+        return self.IMAGES * max(1, len(self._away.pods()[0]))
+
     def plan(self, images: list) -> None:
-        """The image that is next, and up to `IMAGES` after it."""
+        """The image that is next, and up to `count` after it."""
         for image in images:
-            if not self._away.pod()[0]:
+            if not self._away.pods()[0]:
                 return
             if image["id"] not in self._ready:
                 sending = self._away.begin(image["id"])
                 here = functools.partial(_ask_here, self._settings["vision_model"], image["positive_prompt"])
                 self._ready[image["id"]] = sending, self._worker.submit(
-                    _prepare, image, False, sending, here, self._check_hand, self._settings["scene_check"] != "0")
+                    self._prepare, image, False, sending, here, self._check_hand, self._settings["scene_check"] != "0")
+
+    def _prepare(self, *how) -> Prepared:
+        with self._away.speed.during("images"):
+            return _prepare(*how)
 
     def _check_hand(self, view: View) -> Future:
         def check() -> dict | None:
@@ -365,7 +373,7 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
         if tell:
             tell(kind="again", text="The prompt may have asked for this look. Prompts stay on this Mac, so it checks that here.")
         record["checks"].append({"view": "prompt", "on": "mac", "sent": False})
-        with contextlib.suppress(ollama.BadReply):  # then the first answer stands
+        with contextlib.suppress(ollama.BadReply), away.only_here():  # then the first answer stands
             record["answer"] = _ask_here(model, prompt, wide, _listener(tell, categories, "vlm:scene", frame))
     if closer and (opinion := hand_check.result() if hand_check else judge.look(hand_model, closer[0])):
         record["judge"] = opinion
