@@ -464,9 +464,9 @@ final class RentedGPU {
     }
 
     /// The most pictures one image can send: four hands seen twice, two mouths, three faces if they may go, and the whole
-    /// image if that may go: once for mistakes, once for how real it looks, and once more when something looks wrong.
+    /// image if that may go: once for mistakes and once for how real it looks. Then up to three places are checked again.
     /// The numbers are those of the engine (pipeline.py), and its tests check that they agree.
-    nonisolated static func closeUpsPerImage(withFaces: Bool, withWhole: Bool = false) -> Int { 4 * 2 + 2 + (withFaces ? 3 : 0) + (withWhole ? 3 : 0) }
+    nonisolated static func closeUpsPerImage(withFaces: Bool, withWhole: Bool = false) -> Int { 4 * 2 + 2 + (withFaces ? 3 : 0) + (withWhole ? 2 + 3 : 0) }
 
     /// Roughly what a run costs. The pod exists for as long as the run takes: about 15 seconds per image for the whole
     /// picture on this Mac, 10 more to check the scene, or 5 in all when the pod does that too, and at worst 1.5 seconds more for each close-up. These are guesses.

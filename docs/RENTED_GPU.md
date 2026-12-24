@@ -8,9 +8,9 @@ Off by default. When you turn it on, close-ups are checked on a computer you ren
 | Close-ups of hands and mouths, as fresh JPEGs without metadata. Every hand goes twice: once with some space around it, once from closer and mirrored | Your prompts, file names, folders, workflows |
 | The app's own fixed question | Your Runpod key (it goes to Runpod's API only, never into the pod) |
 | Faces, only if you turn on **Send faces too** | |
-| Whole images, only if you turn on **Send whole images too**. At most 1536 pixels long, once to find mistakes and once to check whether everything looks real, and again mirrored when something looks badly wrong | |
+| Whole images, only if you turn on **Send whole images too**. At most 1536 pixels long, once to find mistakes and once to check whether everything looks real, and then up to three parts of it that need a second look | |
 
-- That is at most 10 close-ups per image (4 hands twice, 2 mouths), or 13 with faces. Whole images add up to three.
+- That is at most 10 close-ups per image (4 hands twice, 2 mouths), or 13 with faces. Whole images add up to five.
 - **Whole images show everything**: every face and the whole background. With that switch on, all close-ups may go too, whatever they show.
 - Without that switch, a hand close-up stays on this Mac if it shows more than a quarter of a face, or if a face fills more than a quarter of it. That goes for both of its views. This depends on the app finding the face.
 - A cropped face still shows who someone is. A mouth is part of a face, and a hand close-up can show clothing, background, or a face the app did not notice.

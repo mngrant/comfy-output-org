@@ -13,6 +13,10 @@ FACE_CATEGORIES = ("face", "eyes", "teeth", "skin", "seam", "lighting", "blur", 
 HAND_CATEGORIES = ("hands", "limbs", "anatomy", "skin", "blur", "other")
 MOUTH_CATEGORIES = ("teeth",)
 SCENE_CATEGORIES = ("skin", "background", "lighting", "other")
+# What a spot check is about, and which complaints it settles. Skin and light belong to the question about the whole scene.
+SPOTS = {
+    "body": ("limbs", "anatomy"), "hand": ("hands",), "head": ("face", "eyes", "teeth", "seam"), "thing": ("text", "background", "other"),
+}
 CATEGORIES = {"full": FULL_CATEGORIES, "scene": SCENE_CATEGORIES, "face": FACE_CATEGORIES, "hand": HAND_CATEGORIES, "mouth": MOUTH_CATEGORIES}
 
 SYSTEM = """You are a strict but fair quality inspector for AI-generated images. You look for \
@@ -65,7 +69,10 @@ _MAYBE_SHEET = """
 If this is clearly a grid or side-by-side sheet of separate pictures, then repeated people, borders between \
 pictures and labels are intended. Do not report them."""
 
-_FACE = """This is a close crop of one face from a larger image. Inspect the main face only.
+_FACE = """This is a close crop from a larger image, taken where a face may be. First set `shows`: a few words for what is in the \
+middle of the crop. Then set `is_face`: true when it is the face of a person or character, in any style and from any side, also when it is \
+badly drawn or damaged; false when it is something else, such as a back, a knee, a hand, hair, fabric, an object or a pattern. \
+If it is false, return an empty issues list. Otherwise inspect the main face only.
 Check: eyes level, equal in size and looking the same way, round pupils and matching irises; nose and mouth in place and \
 symmetrical for the head angle; teeth as separate, regular teeth and not a smear or too many; ears and glasses that match; \
 skin texture that is not waxy, plastic or smeared; hair that does not melt into skin.
@@ -103,6 +110,44 @@ Then report what is wrong with the teeth as issues in the category "teeth": teet
 or too many, a crooked midline, gums or lips that melt into the teeth. \
 Natural small gaps, slightly crooked teeth, a shadow at the corners of the mouth, lipstick and teeth partly covered by the lips are normal. \
 If no teeth show or they look like normal human teeth, return an empty issues list."""
+
+
+# Asked about one place after a serious complaint. It doesn't say what the complaint was: a model that is told "a third arm"
+# finds one. It names what is there first, because most false complaints are ordinary things taken for something else, and
+# argues both sides: asked only for the ordinary explanation, the model explained a pasted arm away.
+_SPOT = """This is part of a larger image. Look at the area from ({x1}, {y1}) to ({x2}, {y2}), on the same 0 to 1000 scale as boxes, and at \
+what surrounds it. It may be fine or it may hold a mistake of the image generator. Decide only from what you see.
+In `shows`, name what is in this area in a few words, such as a back, a shoulder, a bent knee, a sleeve, a fold of fabric, hair, another \
+person, a mirror image, a picture on a wall or an object.
+{about}
+In `for_fine`, give the best reason to call this area ordinary, and in `for_mistake` the best reason to call it a mistake, each in one short \
+sentence about something visible. Write "none" when there is no such reason.
+Then set `verdict`: "defect" when the reason for a mistake is plainly visible and the ordinary one does not explain it away, "fine" when the \
+ordinary one explains everything, and "unsure" when you can't tell.
+For a defect, say in `what` which part is wrong and how, and set `severity`. Otherwise leave `what` empty and set `severity` to 1."""
+_SPOT_ABOUT = {
+    "body": """In `trace`, in a few short sentences, take every arm, hand, leg and foot in or near this area one by one and follow it \
+back, joint by joint, to the shoulder or hip it comes from. Say where that line is visible, where something hides it, \
+and where it simply breaks off. Then count the arms and legs of each person here. A back, a shoulder blade, a hip, a \
+knee or a limb seen end-on can look like a limb of its own. A limb may be hidden behind the body, an object, clothing \
+or another person, or end at the edge of the picture. A mistake is a limb that joins nobody or joins in the wrong \
+place, more arms or legs than the people here can have, a limb that stops although nothing hides it, or a joint that \
+bends in an impossible way.""",
+    "hand": """In `trace`, in a few short sentences, go through each hand here finger by finger, and follow the hand back to its arm. \
+Fingers that are curled, tucked away, pressed together, seen end-on or behind something are ordinary, and so is a hand \
+that is small, blurred by motion or cut off by the edge. A mistake is a finger too many, fingers that have melted into \
+one mass or into what they hold, a hand without any structure, or a hand that joins no arm.""",
+    "head": """In `trace`, in a few short sentences, go through every face in this area: say whose head it is on and which neck that \
+sits on, then whether its eyes, nose and mouth are complete and in place. A turned or tilted head, a grimace, a \
+shadow, hair across the face, heavy make-up, a mask, a statue, a mirror image and a face in a picture or on a screen \
+are ordinary. Something that only resembles a face is ordinary too. A mistake is a second face or head on one person, \
+a face without a head or body of its own, features that are wavy or smeared, an eye, nose or mouth that is melted, \
+doubled or in the wrong place, or a head that visibly does not belong to its neck.""",
+    "thing": """In `trace`, in a few short sentences, say how the things in this area are built and what holds them, and read any \
+lettering out letter by letter. Decoration, abstract shapes, blur from depth of field, stylized or foreign lettering \
+and things partly behind others are ordinary. A mistake is lettering that is meant to be read but is not made of real \
+letters, or an object that melts into another, floats or could not exist.""",
+}
 
 
 # A question of its own. As one more line in _FULL, a picture with its textures wiped away was called "3d" and let through.
@@ -179,6 +224,12 @@ def mouth(positive_prompt: str | None, factor: float) -> str:
     return _MOUTH + _enlarged(factor) + _context(positive_prompt)
 
 
+def spot(positive_prompt: str | None, factor: float, about: str, mark: tuple[int, int, int, int]) -> str:
+    """`mark` is the place in the picture, 0 to 1000. Our own words only: the complaint itself may repeat the prompt."""
+    text = _SPOT.format(**dict(zip(("x1", "y1", "x2", "y2"), mark)), about=_SPOT_ABOUT[about])
+    return text + _enlarged(factor) + _context(positive_prompt)
+
+
 def _object(**properties) -> dict:
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
@@ -210,7 +261,12 @@ FULL_SCHEMA = _object(
     },
     issues=_issues(FULL_CATEGORIES),
 )
-FACE_SCHEMA = _object(issues=_issues(FACE_CATEGORIES))
+FACE_SCHEMA = _object(shows={"type": "string"}, is_face={"type": "boolean"}, issues=_issues(FACE_CATEGORIES))
+SPOT_SCHEMA = _object(
+    shows={"type": "string"}, trace={"type": "string"}, for_fine={"type": "string"}, for_mistake={"type": "string"},
+    verdict={"type": "string", "enum": ["fine", "unsure", "defect"]},
+    what={"type": "string"}, severity={"type": "integer", "minimum": 1, "maximum": 5},
+)
 HAND_SCHEMA = _object(
     hands={
         "type": "array",
@@ -236,8 +292,11 @@ SCENE_SCHEMA = _object(
 )
 
 
-def question(kind: str, factor: float, sheet: int | None, positive_prompt: str | None) -> tuple[str, dict]:
-    """The text and the answer's shape for a view of any kind."""
+def question(kind: str, factor: float, sheet: int | None, positive_prompt: str | None, about: str = "",
+             mark: tuple[int, int, int, int] = (0, 0, 1000, 1000)) -> tuple[str, dict]:
+    """The text and the answer's shape for a view of any kind. `about` and `mark` are for spot checks."""
+    if kind == "spot":
+        return spot(positive_prompt, factor, about, mark), SPOT_SCHEMA
     if kind in ("full", "scene"):
         return (full(positive_prompt, sheet), FULL_SCHEMA) if kind == "full" else (scene(positive_prompt, sheet), SCENE_SCHEMA)
     text = {"face": face, "hand": hand, "mouth": mouth}[kind](positive_prompt, factor)

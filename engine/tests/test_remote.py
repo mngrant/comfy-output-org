@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import signal
 import socket
 import ssl
@@ -27,7 +28,9 @@ API_KEY, POD_KEY = "account-key-for-tests", "p" * 43
 SETTINGS = {**DEFAULTS, "vision_model": MODEL, "scene_check": "0", "remote_enabled": "1", "remote_keep_minutes": "0"}
 HAND = {"hands": [{"fingers_visible": 5, "partly_hidden": False, "stray_fingertips": 0, "missing_in_plain_view": 0}], "issues": []}
 MOUTH = {"mouth": {"teeth_visible": True, "upper_teeth": 8, "separate": True, "regular": True}, "issues": []}
-FACE = {"issues": []}
+FACE = {"shows": "a face", "is_face": True, "issues": []}
+FINE = {"shows": "her back", "trace": "To her hips.", "for_fine": "She leans forward.", "for_mistake": "none", "verdict": "fine", "what": "", "severity": 1}
+ARM = [issue("limbs", severity=5, confidence=0.9, description="A third arm.")]
 SCENE = {"meant_as": "photo", "asked_for": "nothing", "surfaces": [{"what": "skin on the arms", "look": "natural"}], "issues": []}
 SECRET = "a secret prompt nobody else should read"
 FRAMES = [("face", (0.0, 0.0, 0.4, 0.4)), ("mouth", (0.1, 0.2, 0.2, 0.1)), ("hand", (0.6, 0.6, 0.3, 0.3)), ("hand", (0.1, 0.6, 0.3, 0.3))]
@@ -638,12 +641,63 @@ def test_whole_images_go_only_with_their_own_switch_and_without_the_prompt(conn,
     assert (first["part"], first["view"], first["on"]) == ("full", "whole", "runpod")
 
 
-def test_a_second_look_at_the_whole_image_goes_too(conn, image, runpod, ollama):
+def test_a_spot_check_goes_only_with_whole_images_and_without_the_complaint(conn, image, runpod, ollama):
     pod_is(runpod)
-    runpod.answers["full"] = {**CLEAN, "issues": [issue("limbs", severity=5, confidence=0.9, description="A third arm.")]}
-    result, _, _ = analyze(conn, image, WHOLE)
-    assert [c["view"] for c in json.loads(result["analysis"]["raw_json"])["whole"]["checks"]] == ["whole", "mirrored"]
-    assert asked_kinds(runpod).count("full") == 2 and not ollama.chats
+    secret_arm = [{**ARM[0], "description": f"A third arm, though it says {SECRET}."}]
+    runpod.answers.update(full={**CLEAN, "issues": secret_arm}, spot=FINE)
+    result, _, crops = analyze(conn, image, WHOLE)
+    assert asked_kinds(runpod).count("spot") == 1 and not ollama.chats and result["analysis"]["verdict"] == "pass"
+    assert (crops[-1]["kind"], crops[-1]["about"], crops[-1]["checks"]) == ("spot", "body", [{"view": "body", "on": "runpod", "sent": True, "model": "far-model"}])
+    text = next(b for _, b in runpod.asked if b["response_format"]["json_schema"]["name"] == "spot")["messages"][1]["content"][1]["text"]
+    assert text.split("\nThe crop was enlarged")[0] == prompts.spot(None, 1.0, "body", tuple(int(n) for n in re.findall(r"\d+", text)[:4]))
+    assert SECRET not in json.dumps([x[1:] for x in runpod.log]) and "hird arm" not in text
+
+    runpod.asked.clear()
+    ollama.replies = [{**CLEAN, "issues": secret_arm}, FACE, FINE]
+    result, _, crops = analyze(conn, image, SETTINGS)
+    assert "spot" not in asked_kinds(runpod) and crops[-1]["checks"][0]["on"] == "mac" and not crops[-1]["checks"][0]["sent"]
+    assert "hird arm" not in ollama.chats[-1]["messages"][1]["content"] and SECRET in ollama.chats[-1]["messages"][1]["content"]
+
+
+def test_a_spot_check_sent_for_nothing_stays_on_record(conn, image, runpod, ollama, monkeypatch):
+    pod_is(runpod)
+    runpod.answers.update(full={**CLEAN, "issues": ARM}, spot=FINE)
+    monkeypatch.setattr(pipeline, "_check_spots", lambda *a: None)
+    _, _, crops = analyze(conn, image, WHOLE)
+    assert asked_kinds(runpod).count("spot") == 1
+    assert (crops[-1]["kind"], crops[-1]["checks"]) == ("spot", [{"view": "body", "on": None, "sent": True}])
+
+
+def test_two_spots_with_the_same_surroundings_are_two_questions(conn, image, runpod, ollama):
+    pod_is(runpod)
+    two = [issue("limbs", 5, box=b, description="Wrong.") for b in ((0, 0, 450, 990), (550, 0, 1000, 990))]
+    runpod.answers.update(full={**CLEAN, "issues": two}, spot=FINE)
+    result, _, crops = analyze(conn, image, WHOLE)
+    asked = {b["messages"][1]["content"][1]["text"] for _, b in runpod.asked if b["response_format"]["json_schema"]["name"] == "spot"}
+    assert len(asked) == 2 and not result["issues"] and [c["checks"][0]["on"] for c in crops if c["kind"] == "spot"] == ["runpod"] * 2
+
+
+def test_what_was_sent_for_nothing_counts_towards_the_most(conn, image, runpod, ollama, monkeypatch):
+    pod_is(runpod)
+    spots = [("limbs", (0, 0, 60, 60)), ("text", (900, 0, 960, 60)), ("face", (0, 900, 60, 960))]
+    runpod.answers.update(full={**CLEAN, "issues": [issue(c, 5, box=b, description="Wrong.") for c, b in spots]}, spot=FINE)
+    ollama.replies = [FINE]
+    monkeypatch.setattr(pipeline.findings, "real_faces", lambda faces, records: [])
+    real, late = pipeline.findings.spots, []
+    # What is asked in the end is somewhere else than what was sent ahead.
+    monkeypatch.setattr(pipeline.findings, "spots", lambda found, faces, most: late.pop() if late else late.append([("body", (0.4, 0.4, 0.1, 0.1))]) or real(found, faces, most))
+    _, seen, crops = analyze(conn, image, WHOLE)
+    assert asked_kinds(runpod).count("spot") == 3 and len(ollama.chats) == 1
+    assert sum(k["sent"] for c in crops if c["kind"] == "spot" for k in c["checks"]) == 3 and any("Enough of this image" in e.get("text", "") for e in seen)
+
+
+def test_never_more_spot_checks_than_the_app_counts(conn, image, runpod, ollama):
+    pod_is(runpod)
+    many = [issue(c, severity=5, confidence=0.9, box=(x, y, x + 60, y + 60), description="Wrong.")
+            for c in ("limbs", "text") for x, y in ((0, 0), (900, 0), (0, 900), (900, 900))]
+    runpod.answers.update(full={**CLEAN, "issues": many}, face={**FACE, "issues": [issue("face", 5)]}, spot={**FINE, "verdict": "unsure"})
+    _, _, crops = analyze(conn, image, WHOLE)
+    assert asked_kinds(runpod).count("spot") == remote.SPOTS == 3 and not ollama.chats
 
 
 def test_a_whole_image_falls_back_to_this_mac(conn, image, runpod, ollama):
@@ -1289,10 +1343,12 @@ def test_the_app_shows_the_same_defaults():
     if not app.exists():
         pytest.skip("only in the full project")
     text = app.read_text()
-    # What the question before a run says: at most four hands, seen twice, two mouths and three faces.
+    # What the question before a run says: at most four hands, seen twice, two mouths and three faces, and with whole
+    # images those two questions about everything and three spot checks.
     assert (pipeline._MAX_HANDS, pipeline._MAX_MOUTHS, pipeline._MAX_FACES) == (4, 2, 3)
     assert len(pipeline.close_up_views("hand", Image.new("RGB", (99, 99)), (0, 0, 1, 1))) == 2
-    assert "4 * 2 + 2 + (withFaces ? 3 : 0)" in app.with_name("RentedGPU.swift").read_text()
+    assert remote.SPOTS == 3
+    assert "4 * 2 + 2 + (withFaces ? 3 : 0) + (withWhole ? 2 + 3 : 0)" in app.with_name("RentedGPU.swift").read_text()
     assert [k for k, v in DEFAULTS.items() if k.startswith("remote_") and f'"{k}": "{v}"' not in text] == []
 
 
@@ -1328,7 +1384,7 @@ def test_hand_checks_and_second_looks_do_not_hold_up_the_line(conn, image, image
     pod_is(runpod)
     ollama.models[HANDS] = {"capabilities": ["decision", "vision"]}
     monkeypatch.setattr(pipeline.judge, "_missing", set())
-    runpod.answers["full"] = {**CLEAN, "issues": [issue("limbs", severity=5, confidence=0.9, description="A third arm.")]}
+    runpod.answers.update(full={**CLEAN, "issues": ARM}, spot=FINE)
     main, real, by = threading.get_ident(), pipeline.judge.look, []
     monkeypatch.setattr(pipeline.judge, "look", lambda *a: by.append(threading.get_ident()) or real(*a))
     asks, ask = [], remote.Sending._send
@@ -1338,12 +1394,12 @@ def test_hand_checks_and_second_looks_do_not_hold_up_the_line(conn, image, image
     heard = events()
     assert heard[-1]["analyzed"] == 6 and not [e["text"] for e in heard if "instead" in e.get("text", "")]
     assert len(by) == 12 and main not in by
-    assert sum(names == ["mirrored"] for _, names in asks) == 6 and main not in {who for who, _ in asks}
+    assert sum(names == ["body"] for _, names in asks) == 6 and main not in {who for who, _ in asks}
     for r in conn.execute("SELECT raw_json FROM analyses"):
         raw = json.loads(r["raw_json"])
-        assert raw["again"] and [c["view"] for c in raw["whole"]["checks"]] == ["whole", "mirrored"]
+        assert [c["answer"]["verdict"] for c in raw["crops"] if c["kind"] == "spot"] == ["fine"]
         assert all(c["judge"] for c in raw["crops"] if c["kind"] == "hand")
-    assert asked_kinds(runpod).count("full") == 12
+    assert asked_kinds(runpod).count("spot") == asked_kinds(runpod).count("full") == 6
 
 
 def test_what_waits_in_line_is_not_sent_to_a_pod_that_is_ending(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):

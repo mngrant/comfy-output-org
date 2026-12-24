@@ -542,7 +542,9 @@ struct RentedGPUTests {
 
         let places = CloseUpPlace.read(#"{"whole":{"kind":"full","checks":[{"view":"whole","on":"runpod","sent":true},{"view":"mirrored","on":"runpod","sent":true}]},"crops":[{"kind":"face","checks":[{"on":"runpod","sent":true}]}]}"#)
         #expect(CloseUpPlace.summary(places) == "Pictures checked on a rented GPU: the whole image and 1 face.")
-        #expect(RentedGPU.closeUpsPerImage(withFaces: true, withWhole: true) == 16)
+        let spots = CloseUpPlace.read(#"{"crops":[{"kind":"spot","checks":[{"on":"mac","sent":false}]},{"kind":"spot","checks":[{"on":"mac","sent":false}]}]}"#)
+        #expect(CloseUpPlace.summary(spots) == "Close-ups checked on this Mac: 2 places checked again.")
+        #expect(RentedGPU.closeUpsPerImage(withFaces: true, withWhole: true) == 18)
     }
 
     @Test func aPodLeftByACrashIsDeletedAtLaunch() async throws {
