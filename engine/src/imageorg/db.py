@@ -53,7 +53,7 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     if version > SCHEMA_VERSION:
         raise EngineError("This library was made by a newer version of Comfy Output Org. Update the app to open it.")
     # Tables added since version 1 only need creating, and everything in the script is "IF NOT EXISTS".
-    complete = version and conn.execute("SELECT 1 FROM sqlite_master WHERE name='source_files'").fetchone()
+    complete = version and conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('source_files', 'image_looks', 'image_versions')").fetchone()[0] == 3
     if not complete:
         conn.executescript(Path(__file__).with_name("schema.sql").read_text())
         if not version:  # sidecars are plain text beside the images, so new libraries start without them

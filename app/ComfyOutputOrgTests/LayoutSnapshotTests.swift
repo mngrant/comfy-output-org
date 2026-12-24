@@ -74,6 +74,7 @@ struct LayoutSnapshotTests {
         model.show(.smart(.recentlyAnalyzed))
         await model.settle()
         try await draw(RootView().environment(model), "recently-analyzed", dark: false)
+        try await drawVersions(library, model)
         model.show(.smart(.all))
         model.query.groups = [.subject, .model]
         model.query.scope = .smart(.cloudOnly)
@@ -87,6 +88,23 @@ struct LayoutSnapshotTests {
         try await draw(InspectorView().environment(model), "inspector", dark: false, size: CGSize(width: 310, height: 1000))
         try await draw(SidebarView().environment(model), "sidebar", dark: false, size: CGSize(width: 230, height: 620))
         try await draw(ArrangedNarrow().environment(model), "narrow", dark: false, size: CGSize(width: 440, height: 400))
+    }
+
+    /// Three sets: sizes of one image, one with an unknown size, and one that is half decided.
+    private func drawVersions(_ library: TestLibrary, _ model: AppModel) async throws {
+        model.show(.smart(.versions))
+        await model.settle()
+        try await draw(RootView().environment(model), "versions-first", dark: false)
+        try SQLiteConnection(path: library.database.path, create: false).execute("""
+            INSERT INTO image_versions VALUES (1, 1), (4, 1), (5, 1), (2, 2), (7, 2), (3, 3), (6, 3);
+            INSERT INTO image_looks SELECT id, 1, mtime, 'file', NULL, 1, x'' FROM images WHERE id != 14;
+            UPDATE images SET width = 480 * (1 + id % 3), height = 640 * (1 + id % 3);
+            UPDATE images SET width = NULL WHERE id = 7;
+            """)
+        await model.reload()
+        await model.settle()
+        try await draw(RootView().environment(model), "versions", dark: false)
+        try await draw(ArrangedNarrow().environment(model), "versions-narrow", dark: true, size: CGSize(width: 560, height: 500))
     }
 
     @Test(.enabled(if: directory != nil)) func drawViewer() async throws {

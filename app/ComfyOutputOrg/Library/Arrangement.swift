@@ -2,7 +2,7 @@ import Foundation
 import Synchronization
 
 enum GroupKey: String, CaseIterable, Sendable, Identifiable {
-    case subject, model, family, date, month, source, prompt, lora, workflow, folder, verdict, batch
+    case subject, model, family, date, month, source, prompt, lora, workflow, folder, verdict, batch, versions
 
     var id: String { rawValue }
 
@@ -20,6 +20,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .folder: "Folder"
         case .verdict: "Verdict"
         case .batch: "Analysis Batch"
+        case .versions: "Versions"
         }
     }
 
@@ -35,6 +36,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .folder: "folder"
         case .verdict: "checkmark.seal"
         case .batch: "clock.arrow.circlepath"
+        case .versions: "square.on.square"
         }
     }
 
@@ -50,6 +52,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .workflow: "No workflow"
         case .folder: "Unknown folder"
         case .verdict, .batch: "Not analyzed"
+        case .versions: "No other versions"
         }
     }
 
@@ -68,6 +71,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .folder: item.folder
         case .verdict: item.verdict?.rawValue
         case .batch: item.batchStart.map { String($0) }
+        case .versions: item.versionSet.map(String.init)
         }
         return raw?.isEmpty == true ? nil : raw
     }
@@ -81,6 +85,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .verdict: item.verdict?.label ?? missingLabel
         case .batch: Date(timeIntervalSince1970: item.batchStart ?? 0)
             .formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().year().hour().minute())
+        case .versions: item.filename  // of the largest
         case .date: Self.format(value, dateStyle: "EEE, MMM d, yyyy", parse: "yyyy-MM-dd")
         case .month: Self.format(value, dateStyle: "LLLL yyyy", parse: "yyyy-MM")
         default: value
@@ -193,6 +198,8 @@ struct ViewQuery: Sendable, Equatable {
     var search = ""
     var groups: [GroupKey] = []
     var sort: SortOrder = .newest
+    /// Only for the list of versions, which holds undecided sets otherwise.
+    var showsDecidedVersions = false
 }
 
 /// The result of filtering, sorting and grouping the library.
@@ -203,6 +210,8 @@ struct Arrangement: Sendable, Equatable {
     var count = 0
     var smartCounts: [SmartList: Int] = [:]
     var rootCounts: [Int64: Int] = [:]
+    /// The images of each set of versions, best first, whatever this list shows.
+    var versionSets: [Int64: [Int64]] = [:]
 
     var order: [Int64] { groups.isEmpty ? flat : groups.flatMap(\.allItems) }
 
@@ -210,13 +219,18 @@ struct Arrangement: Sendable, Equatable {
         var items = items
         if query.groups.contains(.batch) { AnalysisBatches.assign(&items) }  // from all images, so filtering never splits one
         var result = Arrangement()
+        result.versionSets = VersionSets.assign(&items)
+        let isVersions = query.scope == .smart(.versions)
+        var found: Set<Int64> = []  // a search for one version shows its whole set
         let search = SearchText(query.search)
         var matching: [Int] = []
         for (index, item) in items.enumerated() {
             for list in SmartList.allCases where list.contains(item) { result.smartCounts[list, default: 0] += 1 }
             if SmartList.all.contains(item) { result.rootCounts[item.rootID, default: 0] += 1 }
-            if query.scope.contains(item) && search.matches(item) { matching.append(index) }
+            let isInScope = query.scope.contains(item) || isVersions && query.showsDecidedVersions && item.versionSet != nil
+            if isInScope && search.matches(item) { if isVersions { found.insert(item.versionSet!) } else { matching.append(index) } }
         }
+        if isVersions { matching = items.indices.filter { items[$0].versionSet.map(found.contains) ?? false } }
         matching.sort { query.sort.areInOrder(items[$0], items[$1]) }
         result.count = matching.count
         if query.groups.isEmpty {
@@ -233,6 +247,12 @@ struct Arrangement: Sendable, Equatable {
         var buckets: [String?: [Int]] = [:]
         for index in indices { buckets[key.value(for: items[index]), default: []].append(index) }
 
+        var first: [String: Int] = [:]
+        if key == .versions {
+            for (place, index) in indices.enumerated() { if let set = key.value(for: items[index]), first[set] == nil { first[set] = place } }
+            for set in first.keys { buckets[set]?.sort { VersionSets.isBetter(items[$0], items[$1]) } }
+        }
+
         struct Bucket { let value: String?; let title: String; let members: [Int] }
         let named = buckets.map { value, members in
             Bucket(value: value, title: value.map { key.title(for: items[members[0]], value: $0) } ?? key.missingLabel,
@@ -241,6 +261,9 @@ struct Arrangement: Sendable, Equatable {
         let ordered = named.sorted { a, b in
             guard let x = a.value, let y = b.value else { return a.value != nil && b.value == nil }
             switch key {
+            case .versions:  // as the list is sorted, by the image that comes first in each set, with decided sets at the end
+                let (one, two) = (items[a.members[0]].versionSetIsOpen, items[b.members[0]].versionSetIsOpen)
+                return one == two ? first[x]! < first[y]! : one
             case .date, .month:
                 return x > y
             case .batch:

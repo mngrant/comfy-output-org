@@ -85,6 +85,16 @@ To see a source photo, select an image, or group by Source Image. **Show in Find
 
 Matched photos are copied to the `sources` folder next to the library file, so later cleanups do not break the match. In an encrypted library those copies are encrypted, so **Show in Finder** needs the original.
 
+## Versions of the same picture
+**Versions** in the sidebar puts images side by side that show the same picture: copies in other sizes, a small result and its upscaled or refined one, and the same workflow run on this Mac and in the cloud. The largest comes first, with its size and grade.
+
+- **Keep Largest, Reject the Others** decides one set. Command-K does the same for the selected images, and the bar above decides many sets at once, after asking. With equal sizes the better grade wins, then the newer image. Images you already marked stay as they are, unless you choose to replace earlier decisions. **Reject All** is in the menu beside it.
+- These are suggestions. Nothing is decided, moved or deleted by itself, and one Undo takes a decision back. Sets leave the list once every image in them is marked. **Options > Show Decided Sets** brings them back.
+- The first time, press **Find Versions**. After that it stays up to date when folders are read and when you open the list. It can run during an analysis.
+- What images show is compared, never their names. Results from one workflow with different seeds stay apart, unless the pictures are nearly the same. A strongly changed second pass can be missed, and two results that differ only in a detail can end up together, so look before you decide.
+- Images only in iCloud are compared by their saved previews. The list says how many have none yet, and offers to analyze or download those. Until an image was analyzed or downloaded its size isn't known, and then its set can't be decided by size.
+- For this the library keeps a very small, blurred copy of each image, also when saved previews are off. It is encrypted when the library is.
+
 ## Saved previews
 The app saves a small copy of each image, up to 1024 pixels, as you browse and analyze. The grid then shows it faster, and images that are only in iCloud show without fetching anything. The viewer still opens the original when it is on this Mac.
 

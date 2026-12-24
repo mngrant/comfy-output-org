@@ -1,7 +1,7 @@
 import Foundation
 
 enum SmartList: String, CaseIterable, Sendable, Identifiable {
-    case all, recentlyAnalyzed, notReviewed, passed, needsLook, failed, likenessFailed, likenessNotGraded
+    case all, recentlyAnalyzed, notReviewed, versions, passed, needsLook, failed, likenessFailed, likenessNotGraded
     case keep, reject, notAnalyzed, cloudOnly, missing
 
     var id: String { rawValue }
@@ -11,6 +11,7 @@ enum SmartList: String, CaseIterable, Sendable, Identifiable {
         case .all: "All Images"
         case .recentlyAnalyzed: "Recently Analyzed"
         case .notReviewed: "Not Reviewed"
+        case .versions: "Versions"
         case .passed: "Passed"
         case .needsLook: "Needs a Look"
         case .failed: "Failed"
@@ -29,6 +30,7 @@ enum SmartList: String, CaseIterable, Sendable, Identifiable {
         case .all: "photo.on.rectangle"
         case .recentlyAnalyzed: "clock.arrow.circlepath"
         case .notReviewed: "circle.dashed"
+        case .versions: "square.on.square"
         case .passed: "checkmark.seal"
         case .needsLook: "eye"
         case .failed: "exclamationmark.triangle"
@@ -53,6 +55,7 @@ enum SmartList: String, CaseIterable, Sendable, Identifiable {
         case .all: return true
         case .recentlyAnalyzed: return item.hasAnalysis
         case .notReviewed: return item.review.decision == .none
+        case .versions: return item.versionSet != nil && item.versionSetIsOpen
         case .passed: return item.verdict == .pass
         case .needsLook: return item.verdict == .review
         case .failed: return item.verdict == .fail
@@ -71,8 +74,14 @@ enum Scope: Hashable, Sendable {
     case smart(SmartList)
     case root(Int64)
 
-    /// This list keeps its own grouping and sorting, because the usual ones would hide what it is for.
-    var hasOwnArrangement: Bool { self == .smart(.recentlyAnalyzed) }
+    /// Two lists keep their own grouping and sorting, because the usual ones would hide what they are for.
+    var arrangementKeys: (groups: String, sort: String) {
+        switch self {
+        case .smart(.recentlyAnalyzed): ("analyzedGroups", "analyzedSort")
+        case .smart(.versions): ("versionGroups", "versionSort")
+        default: ("groups", "sort")
+        }
+    }
 
     func contains(_ item: ImageItem) -> Bool {
         switch self {

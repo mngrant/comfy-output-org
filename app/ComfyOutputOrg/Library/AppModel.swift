@@ -94,19 +94,15 @@ final class AppModel {
     var query = ViewQuery() {
         didSet {
             guard query != oldValue else { return }
-            let keys = Self.arrangementKeys(query.scope)
+            let keys = query.scope.arrangementKeys
             defaults.set(query.groups.map(\.rawValue), forKey: keys.groups)
             defaults.set(query.sort.rawValue, forKey: keys.sort)
             rearrange()
         }
     }
 
-    private static func arrangementKeys(_ scope: Scope) -> (groups: String, sort: String) {
-        scope.hasOwnArrangement ? ("analyzedGroups", "analyzedSort") : ("groups", "sort")
-    }
-
     private static func savedArrangement(_ scope: Scope, _ defaults: UserDefaults) -> (groups: [GroupKey], sort: SortOrder) {
-        let keys = arrangementKeys(scope)
+        let keys = scope.arrangementKeys
         return ((defaults.stringArray(forKey: keys.groups) ?? []).compactMap(GroupKey.init),
                 SortOrder(rawValue: defaults.string(forKey: keys.sort) ?? "") ?? .newest)
     }
@@ -115,7 +111,7 @@ final class AppModel {
     func show(_ scope: Scope) {
         var next = query
         next.scope = scope
-        if scope.hasOwnArrangement != query.scope.hasOwnArrangement { (next.groups, next.sort) = Self.savedArrangement(scope, defaults) }
+        if scope.arrangementKeys != query.scope.arrangementKeys { (next.groups, next.sort) = Self.savedArrangement(scope, defaults) }
         query = next
     }
     private(set) var arrangement = Arrangement()
@@ -196,6 +192,7 @@ final class AppModel {
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored let engine = EngineClient()
     let rented: RentedGPU
+    let versions = VersionFinder()
     @ObservationIgnored var database: LibraryDatabase?
     @ObservationIgnored private var arrangeTask: Task<Void, Never>?
     @ObservationIgnored private var writeTask: Task<Void, Never>?
@@ -212,7 +209,8 @@ final class AppModel {
         self.defaults = defaults
         defaults.register(defaults: ["thumbnailSize": 180.0, "showIssueBoxes": true, "autoAdvance": true,
                                      "groups": [GroupKey.subject.rawValue], "sort": SortOrder.newest.rawValue,
-                                     "analyzedGroups": [GroupKey.batch.rawValue], "analyzedSort": SortOrder.analyzed.rawValue])
+                                     "analyzedGroups": [GroupKey.batch.rawValue], "analyzedSort": SortOrder.analyzed.rawValue,
+                                     "versionGroups": [GroupKey.versions.rawValue], "versionSort": SortOrder.newest.rawValue])
         thumbnailSize = defaults.double(forKey: "thumbnailSize")
         showIssueBoxes = defaults.bool(forKey: "showIssueBoxes")
         showSource = defaults.bool(forKey: "showSource")
@@ -290,6 +288,7 @@ final class AppModel {
             settings = snapshot.settings
             latestBatch = snapshot.latestBatch
             storedSourceDirs = snapshot.sourceDirs
+            versions.notCompared = snapshot.notCompared
             revision += 1
             if case .root(let id) = query.scope, !roots.contains(where: { $0.id == id }) { show(.smart(.all)) }
             rearrange()
@@ -537,7 +536,7 @@ final class AppModel {
         setReviews(updated, named: name)
     }
 
-    private func setReviews(_ updated: [Int64: Review], named name: String) {
+    func setReviews(_ updated: [Int64: Review], named name: String) {
         // Undo can name images whose folder has since been removed.
         let updated = updated.filter { indexOf[$0.key] != nil }
         guard !updated.isEmpty, let database else { return }

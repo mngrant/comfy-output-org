@@ -94,6 +94,7 @@ struct LibraryView: View {
         .searchable(text: $model.query.search, placement: .toolbar, prompt: "Name, prompt, model, LoRA, subject")
         .background(KeyMonitor(model: model))
         .modifier(RentedGPUQuestion())
+        .modifier(VersionsQuestion())
         .confirmationDialog(trashTitle, isPresented: $model.isConfirmingTrash, titleVisibility: .visible) {
             let ids = model.trashable
             Button("Move \(AppModel.count(ids.count, "Image")) to Trash", role: .destructive) {

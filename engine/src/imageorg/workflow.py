@@ -482,6 +482,37 @@ def _signature(g: Graph) -> str:
     return hashlib.sha1("".join(sorted(h.values())).encode()).hexdigest()[:12]
 
 
+_OUTPUT = re.compile(r"save|preview|output|show|display", re.I)
+_LOCAL = re.compile(r"^(?:filename_prefix|filename|.*(?:path|folder|directory|device|dtype))$", re.I)  # where and how, not what
+
+
+def run_key(prompt: dict | None) -> str | None:
+    """The same for all images from one run, and for the same workflow run with the same settings on another computer:
+    node ids, folders, output names and the precision of the models don't count."""
+    try:
+        g = Graph(prompt or {})
+        used = {p for n in g.nodes for v in g.raw(n).values() if (p := g.link(v))}
+        kept = [n for n in g.nodes if n in used or not _OUTPUT.search(g.cls(n))]
+        if not kept:
+            return None
+
+        def plain(v: Any) -> Any:
+            if isinstance(v, str):
+                name = _base(v) if len(v) <= MAX_NAME and "\n" not in v and re.search(r"\.\w{2,12}$", v) else v
+                return clean_model_name(name).lower() if name.lower().endswith(MODEL_EXTS) else name.strip()
+            if isinstance(v, dict):
+                return {k: plain(x) for k, x in v.items()}
+            return [plain(x) for x in v] if isinstance(v, list) else v
+
+        own = {n: json.dumps([g.cls(n), {k: plain(v) for k, v in g.raw(n).items() if not g.link(v) and not _LOCAL.match(k)}], sort_keys=True) for n in kept}
+        h = {n: hashlib.sha256(own[n].encode("utf-8", "replace")).hexdigest() for n in kept}
+        for _ in range(2):  # and how they are wired
+            h = {n: hashlib.sha256("|".join([h[n], *sorted(f"{k}={h.get(p)}" for k, v in g.raw(n).items() if (p := g.link(v)))]).encode()).hexdigest() for n in kept}
+        return hashlib.sha256("".join(sorted(h.values())).encode()).hexdigest()[:32]
+    except (ValueError, RecursionError):
+        return None
+
+
 def parse(prompt: dict | None, filename: str) -> dict[str, Any]:
     out: dict[str, Any] = {k: None for k in (
         "positive_prompt", "negative_prompt", "model_name", "model_family", "seed", "steps", "cfg", "sampler",
