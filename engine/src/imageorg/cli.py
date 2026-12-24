@@ -265,13 +265,14 @@ def cmd_remove_folder(conn, a) -> dict:
     return {"removed": path, "images": images}
 
 
-RULES = 5  # raise this when the same model answers should give different issues
+RULES = 6  # raise this when the same model answers should give different issues
 
 
 def apply_rules(conn) -> int:
     """Work out the issues of earlier analyses again from the model's saved answers, once per change of the rules."""
     from .analysis import findings, prompts
     from .analysis.images import crop_scale
+    from .analysis.people import unsure_faces
     from .workflow import wants_likeness
 
     if int(db.settings(conn).get("grading_rules") or 0) >= RULES:
@@ -284,7 +285,8 @@ def apply_rules(conn) -> int:
                 raw = json.loads(r["raw_json"])
                 for c in raw["crops"]:
                     c.setdefault("enlarged", crop_scale(c["box"], r["width"], r["height"]))
-                issues, _ = findings.combine(raw["full"], raw["crops"], prompts.CATEGORIES, [f["box"] for f in (raw.get("vision") or {}).get("faces", [])], raw.get("again"))
+                faces = (raw.get("vision") or {}).get("faces", [])
+                issues, _ = findings.combine(raw["full"], raw["crops"], prompts.CATEGORIES, [f["box"] for f in faces], raw.get("again"), unsure_faces(faces))
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue  # saved by an older version in another form
             before = conn.execute("SELECT category, severity, confidence, description FROM issues WHERE image_id=? AND detector LIKE 'vlm:%'", (r["image_id"],)).fetchall()

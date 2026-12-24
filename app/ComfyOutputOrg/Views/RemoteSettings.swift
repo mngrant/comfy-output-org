@@ -339,7 +339,7 @@ struct RentedGPUPanel: View {
     }
 
     static func counts(_ tally: RentedGPU.Tally) -> String {
-        let kinds = [("full", "whole image", "whole images"), ("scene", "whole image again to check its look", "whole images again to check their look"), ("hand", "view of hands", "views of hands"), ("mouth", "mouth", "mouths"), ("face", "face", "faces"), ("fit", "person", "people")].compactMap { kind, one, many in
+        let kinds = [("full", "whole image", "whole images"), ("scene", "whole image again to check its look", "whole images again to check their look"), ("hand", "view of hands", "views of hands"), ("mouth", "mouth", "mouths"), ("face", "face", "faces"), ("fit", "person", "people"), ("spot", "place checked again", "places checked again")].compactMap { kind, one, many in
             tally.sent[kind].map { AppModel.count($0, one, plural: many) }
         }
         let sent = kinds.isEmpty ? "Nothing was sent yet." : "Sent: \(kinds.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))). Answered: \(tally.answered.formatted())."

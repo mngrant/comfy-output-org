@@ -16,6 +16,7 @@ _GROUP = {
 }
 _REPEAT = 0.5
 _IGNORE_BELOW = 0.25  # confidence
+_MINOR = 15.0  # points that remarks of severity 1 and 2 can cost together, however many there are
 _CERTAIN = 0.7
 _CRITICAL = {"hands", "limbs", "anatomy", "face", "eyes"}
 
@@ -27,12 +28,14 @@ def penalty(issue: dict) -> float:
     return _SEVERITY[issue["severity"]] * _WEIGHT[issue["category"]] * (0.4 + 0.6 * confidence)
 
 
-def score(issues: list[dict], fail_below: float) -> float:
-    groups: dict[str, list[float]] = {}
+def score(issues: list[dict], fail_below: float, pass_at: float = 80.0) -> float:
+    groups: dict[str, list[tuple[float, bool]]] = {}
     for issue in issues:
-        groups.setdefault(_GROUP.get(issue["category"], issue["category"]), []).append(penalty(issue))
-    lost = sum(p * _REPEAT**n for ps in groups.values() for n, p in enumerate(sorted(ps, reverse=True)))
-    grade = max(0.0, CLEAN - lost)
+        groups.setdefault(_GROUP.get(issue["category"], issue["category"]), []).append((penalty(issue), issue["severity"] <= 2))
+    lost = [(p * _REPEAT**n, minor) for ps in groups.values() for n, (p, minor) in enumerate(sorted(ps, reverse=True))]
+    # Small remarks alone never take a picture below the pass mark, wherever that is.
+    small = min(sum(p for p, minor in lost if minor), max(0.0, min(_MINOR, CLEAN - pass_at)))
+    grade = max(0.0, CLEAN - small - sum(p for p, minor in lost if not minor))
     if any(i["severity"] == 5 and i["confidence"] >= _CERTAIN and i["category"] in _CRITICAL for i in issues):
         grade = min(grade, max(0.0, fail_below - 1))  # holds wherever the person sets the bar
     return round(grade, 1)
@@ -59,7 +62,7 @@ def summary(issues: list[dict]) -> str:
 
 def grade(issues: list[dict], settings: dict, likeness: str) -> dict:
     pass_at, fail_below = float(settings["pass_at"]), float(settings["fail_below"])
-    value = score(issues, fail_below)
+    value = score(issues, fail_below, pass_at)
     return {
         "grade": value, "letter": letter(value),
         "verdict": verdict(value, pass_at, fail_below, likeness), "summary": summary(issues),

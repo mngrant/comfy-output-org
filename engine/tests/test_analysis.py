@@ -1,6 +1,7 @@
 """Fast tests: synthetic pictures and a fake Ollama. No network, no real model."""
 import contextlib
 import json
+import re
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -170,7 +171,7 @@ def test_defect_fails_and_is_stored(conn, picture, fake):
     row = add(conn, picture)
     result = analyze_image(conn, row, SETTINGS, True)
     store(conn, row, result)
-    assert result["analysis"]["verdict"] == "fail"
+    assert result["analysis"]["verdict"] == "review"  # the quick look takes no second one, so it only asks for a look
     assert result["analysis"]["summary"] == "Six fingers on one hand."
     assert [result["issues"][0][k] for k in "xywh"] == [0.1, 0.2, 0.2, 0.2]
 
@@ -242,13 +243,31 @@ def test_every_hand_is_looked_at_twice(conn, picture, fake, monkeypatch):
         assert len(fake.chats) >= 3 and any("Looking again" in e.get("text", "") for e in notes)
 
 
-def test_missing_arm_has_to_come_back_in_a_second_look(conn, picture, fake, monkeypatch):
+def spot(verdict, what="", severity=1):
+    return {"shows": "a bent back", "trace": "To her hips.", "for_fine": "none", "for_mistake": "none", "verdict": verdict, "what": what, "severity": severity}
+
+
+def test_a_serious_complaint_has_to_be_confirmed_by_a_neutral_look(conn, picture, fake, monkeypatch):
     monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [])
-    gone = {**CLEAN, "issues": [issue("limbs", 5, description="The left arm is missing.")]}
+    gone = {**CLEAN, "issues": [issue("limbs", 5, box=(600, 600, 700, 800), description="A purple third arm.")]}
     row = add(conn, picture)
-    for second, verdict in ((gone, "fail"), (CLEAN, "pass")):
+    for second, verdict, severity in (
+            (spot("defect", "An arm grows out of the hip.", 5), "fail", [5]), (spot("fine"), "pass", []), (spot("unsure"), "review", [3]), ("junk", "review", [3])):
         fake.replies[:] = [gone, second]
-        assert analyze_image(conn, row, SETTINGS)["analysis"]["verdict"] == verdict
+        fake.chats.clear()
+        told = []
+        result = analyze_image(conn, row, SETTINGS, tell=lambda **e: told.append(e))
+        assert (result["analysis"]["verdict"], [i["severity"] for i in result["issues"]]) == (verdict, severity)
+        text = fake.chats[1]["messages"][1]["content"]
+        assert "purple" not in text and re.search(r"from \(\d+, \d+\) to \(\d+, \d+\)", text)  # where, but not what
+        record = json.loads(result["analysis"]["raw_json"])["crops"][0]
+        assert (record["kind"], record["about"], record["spot"]) == ("spot", "body", [0.6, 0.6, 0.1, 0.2])
+        x, y, w, h = record["box"]
+        assert x <= 0.6 and y <= 0.6 and x + w >= 0.7 and y + h >= 0.8 and w * 600 >= 299  # with what surrounds it
+        if verdict == "fail":
+            assert result["issues"][0]["description"] == "An arm grows out of the hip." and [result["issues"][0][k] for k in "xywh"] == [0.6, 0.6, 0.1, 0.2]
+        if verdict == "pass" and not severity:
+            assert told[-1]["ruled_out"] == ["A purple third arm."]
     fake.chats.clear()
     fake.replies[:] = [gone]
     analyze_image(conn, row, SETTINGS, quick=True)
@@ -417,7 +436,7 @@ def test_wide_view_alone_only_hints_at_a_missing_finger():
 
     full = {"issues": [issue("hands", 5, description="The hand is missing a finger."), issue("limbs", 4, description="A third arm.")]}
     issues, dropped = findings.combine(full, [], prompts.CATEGORIES)
-    assert sorted(i["severity"] for i in issues) == [2, 4] and not dropped
+    assert sorted(i["severity"] for i in issues) == [2, 3] and not dropped
 
 
 MAIN, BYSTANDER = (0.35, 0.1, 0.3, 0.25), (0.05, 0.3, 0.05, 0.05)
@@ -432,7 +451,7 @@ def test_bystanders_do_not_count():
 
     def left(full=None, faces=(MAIN, BYSTANDER), **crop):
         records = [crop] if crop else []
-        return [(i["category"], i["severity"]) for i in findings.combine(full or {}, records, prompts.CATEGORIES, faces)[0]]
+        return [(i["category"], i["severity"]) for i in findings.weigh(full or {}, records, prompts.CATEGORIES, list(faces))[0]]
 
     assert left(kind="face", box=small_face, answer=broken) == []
     assert left(kind="face", box=main_face, answer=broken) == [("face", 5)]
@@ -575,6 +594,94 @@ def test_hand_close_up_leaves_room_beside_the_hand():
     assert (x, y, w, h) == pytest.approx((0.335, 0.335, 0.23, 0.23))
 
 
+# ---- what isn't there ----
+
+def test_two_looks_that_disagree_about_a_third_arm_leave_it_to_the_person():
+    arm = issue("limbs", 5, 0.95, description="A third arm.")
+    check = {"kind": "spot", "about": "body", "box": [0, 0, 1, 1], "spot": [0.1, 0.2, 0.2, 0.2], "answer": spot("fine")}
+    for arms, left in ((3, [3]), (2, [])):
+        full = {"people": [{"who": "a woman", "heads": 1, "arms_visible": arms, "legs_visible": 2}], "issues": [arm]}
+        issues, dropped = findings.combine(full, [check], prompts.CATEGORIES)
+        assert [i["severity"] for i in issues] == left and len(dropped) == 1 - len(left)
+    assert findings.counted_too_many({"people": [{"heads": 2}, "x"]}) == {"head"} and not findings.counted_too_many({"people": "x"})
+
+
+def test_a_place_without_a_face_says_nothing(conn, picture, fake, monkeypatch):
+    knee = (0.1, 0.1, 0.4, 0.4)
+    monkeypatch.setattr(vision, "detect", lambda im: vision.Detections(faces=[vision.Face(knee, 0.7)], problems=[]))
+    monkeypatch.setattr(likeness, "find_faces", lambda im: [])
+    broken = [issue("face", 5, description="The face is a smear.")]
+    for real, verdict, questions in ((False, "pass", 2), (True, "fail", 3)):
+        fake.replies[:] = [CLEAN, {"shows": "a knee", "is_face": real, "issues": broken}, spot("defect", "The face is a smear.", 5)]
+        fake.chats.clear()
+        assert analyze_image(conn, add(conn, picture), SETTINGS)["analysis"]["verdict"] == verdict and len(fake.chats) == questions
+        conn.execute("DELETE FROM images")
+
+
+def test_a_doubtful_face_does_not_decide_whom_the_picture_is_about():
+    back, woman = (0.2, 0.4, 0.4, 0.4), (0.4, 0.05, 0.1, 0.1)
+    seen = vision.Detections(faces=[vision.Face(back, 0.65), vision.Face(woman, 0.6, landmarks_confidence=0.7)])
+    im = Image.new("RGB", (1000, 1000))
+    faces = [f for kind, f in pipeline.choose_crops(seen, im) if kind == "face"]
+    assert faces == [pipeline.face_frame(woman), pipeline.face_frame(back)]  # both get a look, the sure one first
+    seen.faces[0].confidence = 0.95
+    assert [f for kind, f in pipeline.choose_crops(seen, im) if kind == "face"] == [pipeline.face_frame(back)]
+    records = [{"kind": "face", "box": list(pipeline.face_frame(back)), "answer": {"is_face": False, "issues": []}}]
+    assert findings.real_faces([back, woman], records) == [woman]
+
+
+def test_something_that_only_resembles_a_face_is_not_compared(conn, picture, fake, monkeypatch):
+    knee, woman = (0.1, 0.1, 0.4, 0.4), (0.6, 0.1, 0.3, 0.3)
+    monkeypatch.setattr(vision, "detect", lambda im: vision.Detections(faces=[vision.Face(knee, 0.9), vision.Face(woman, 0.9)]))
+    boxes, compared = {knee: 0.2, woman: 0.1}, []
+    monkeypatch.setattr(likeness, "find_faces", lambda im: [likeness._Face(b, 200.0, np.zeros((5, 2)), 0.9) for b in boxes])
+
+    def compare(conn, image, im, settings, faces, face_seen):
+        compared.append([f.box for f in faces])
+        return likeness.Result("fail" if knee in compared[-1] else "review", "x", 1.0, 0.2, box=compared[-1][0])
+
+    monkeypatch.setattr(likeness, "compare", compare)
+    fake.replies[:] = [CLEAN, {"shows": "a knee", "is_face": False, "issues": []}, {"shows": "a woman", "is_face": True, "issues": []}]
+    result = analyze_image(conn, add(conn, picture), SETTINGS)
+    assert compared == [[knee, woman], [woman]] and result["analysis"]["likeness_verdict"] == "review"
+
+
+def test_a_place_without_a_hand_needs_another_look():
+    frame = (0.5, 0.5, 0.3, 0.3)
+    stump = {"hands": [], "issues": [issue("limbs", 5, box=(0, 0, 1000, 1000), description="An arm ends in nothing."), issue("hands", 2, description="Odd.")]}
+    record = {"kind": "hand", "box": list(frame), "answer": stump, "again": {"hands": [], "issues": []}}
+
+    def left(*spots):
+        return [(i["category"], i["severity"]) for i in findings.combine({}, [record, *spots], prompts.CATEGORIES)[0]]
+
+    check = {"kind": "spot", "about": "body", "box": [0, 0, 1, 1], "spot": list(frame)}
+    assert left() == [("limbs", 3)] and left({**check, "answer": spot("fine")}) == []
+    record["again"] = stump
+    assert left({**check, "answer": spot("defect", "The arm stops.", 5)}) == [("limbs", 5)]
+    assert all("ask" not in i for i in findings.combine({}, [record], prompts.CATEGORIES)[0])
+
+
+def test_hands_with_a_close_up_need_no_spot_check():
+    six = {"issues": [issue("hands", 5, box=(500, 500, 700, 700))]}
+    hand = {"kind": "hand", "box": [0.45, 0.45, 0.3, 0.3], "answer": {"hands": [{"fingers_visible": 6}], "issues": [issue("hands", 5, box=(0, 0, 900, 900))]}}
+    assert findings.spots(findings.weigh(six, [hand], prompts.CATEGORIES, [])[0], [], 3) == []
+    assert findings.spots(findings.weigh(six, [], prompts.CATEGORIES, [])[0], [], 3) == [("hand", (0.5, 0.5, 0.2, 0.2))]
+
+
+def test_complaints_about_one_head_are_one_question():
+    face = (0.4, 0.1, 0.2, 0.2)
+    found = [findings.make_issue(c, 4, 0.9, "x", "vlm:full", b) for c, b in (
+        ("eyes", (0.42, 0.15, 0.05, 0.03)), ("face", (0.4, 0.1, 0.2, 0.2)), ("seam", (0.45, 0.28, 0.1, 0.05)), ("limbs", (0.1, 0.5, 0.1, 0.2)))]
+    assert sorted(findings.spots(found, [face], 3)) == [("body", (0.1, 0.5, 0.1, 0.2)), ("head", face)]
+
+
+def test_older_grades_without_spot_checks_only_ask_for_a_look():
+    many = {"issues": [issue(c, 5, 1.0, (x, 500, x + 100, 700), "Wrong.") for c, x in (("limbs", 0), ("anatomy", 300), ("face", 600), ("eyes", 850))]}
+    issues, _ = findings.combine(many, [], prompts.CATEGORIES, again=many)
+    assert sorted(i["severity"] for i in issues) == [2, 2, 2, 3]
+    assert grading.grade(issues, DEFAULTS, "not_graded")["verdict"] == "review"
+
+
 # ---- grading ----
 
 def graded(*items, **settings):
@@ -592,6 +699,11 @@ def test_grade_scale():
     one, two, three = (graded(*[("hands", 3, 0.8)] * n)["grade"] for n in (1, 2, 3))
     assert one > two > three and one - two > two - three
     assert graded(*[("limbs", 5, 1.0)] * 9)["grade"] >= 0
+    small = [(c, 2, 1.0) for c in ("hands", "face", "skin", "text", "background", "other", "limbs", "lighting")]
+    for pass_at in ("80", "95"):  # small remarks alone never take a picture below the pass mark
+        assert graded(*small, pass_at=pass_at)["verdict"] == "pass" and graded(*small)["grade"] < 90
+        assert graded(*small, ("limbs", 3, 0.9), pass_at=pass_at)["verdict"] == "review"
+    assert graded(*small, ("limbs", 5, 0.8))["verdict"] == "fail"
     assert [grading.letter(g) for g in (90, 89.9, 80, 70, 55, 54.9)] == ["A", "B", "B", "C", "D", "F"]
 
 

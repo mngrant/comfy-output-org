@@ -5,9 +5,9 @@ import math
 import re
 from collections.abc import Iterable
 
-from . import grain, judge
+from . import grain, judge, prompts
 from .images import Box, clamp_box, covered, from_crop, iou
-from .people import People
+from .people import People, face_frame
 
 Issue = dict  # columns of the `issues` table except id and image_id
 
@@ -120,6 +120,87 @@ def serious(found: list[Issue]) -> bool:
 def needs_second_look(issue: Issue) -> bool:
     """Arms, legs and bodies get no close-up of their own, and one such complaint can fail an image."""
     return issue["category"] in ("limbs", "anatomy") and issue["severity"] >= 4
+
+
+# ---- spot checks ----
+
+_ABOUT = {category: about for about, categories in prompts.SPOTS.items() for category in categories}
+_ASK = "ask"  # on an issue while it is being worked on: whether another look has to settle it, when that isn't the usual rule
+
+
+def needs_confirming(issue: Issue) -> bool:
+    """A serious complaint from one look counts only when a second, neutral look at that place confirms it. Hands with a
+    close-up have been seen twice and by the hand checker already."""
+    return issue["category"] in _ABOUT and issue["severity"] >= 3 and issue.get(_ASK, issue["detector"] in ("vlm:full", "vlm:face"))
+
+
+def spot_of(issue: Issue, faces: Iterable[Box]) -> tuple[str, Box]:
+    """What to ask about, and where. Every complaint about one head is one question."""
+    about, box = _ABOUT[issue["category"]], box_of(issue) or _FULL_FRAME
+    if about == "head" and (face := max(faces, key=lambda f: covered(box, face_frame(f) or f), default=None)) and covered(box, face_frame(face) or face) > 0.6:
+        return about, tuple(face)
+    return about, box
+
+
+def _same_spot(a: tuple[str, Box], b: tuple[str, Box]) -> bool:
+    """One answer holds for both. A large area says little about something small in it."""
+    size = lambda box: box[2] * box[3]
+    small, large = sorted((a[1], b[1]), key=size)
+    return a[0] == b[0] and (iou(small, large) > 0.3 or covered(small, large) > 0.7 and size(small) > 0.15 * size(large))
+
+
+def spots(found: list[Issue], faces: Iterable[Box], most: int) -> list[tuple[str, Box]]:
+    """Up to `most` places that need another look, the worst first."""
+    places: list[tuple[str, Box]] = []
+    for issue in sorted(filter(needs_confirming, found), key=lambda i: i["severity"] * i["confidence"] * (0.5 if _ABOUT[i["category"]] == "thing" else 1), reverse=True):
+        place = spot_of(issue, faces)
+        if len(places) < most and not any(_same_spot(place, p) for p in places):
+            places.append(place)
+    return places
+
+
+def counted_too_many(full_answer: dict) -> set[str]:
+    """What the look at the whole image counted more of than one person can have."""
+    people = full_answer.get("people")
+    people = [p for p in people if isinstance(p, dict)] if isinstance(people, list) else []
+    most = lambda key: max((_finite(p.get(key)) or 0 for p in people), default=0)
+    return ({"body"} if max(most("arms_visible"), most("legs_visible")) > 2 else set()) | ({"head"} if most("heads") > 1 else set())
+
+
+def settle(found: list[Issue], records: list[dict], faces: Iterable[Box], too_many: set[str] = frozenset()) -> tuple[list[Issue], list[Issue]]:
+    """(kept, dropped) after the spot checks. A complaint that nobody checked, as in grades from before there were such
+    checks, asks for a look. It can't fail an image, however many there are. The same goes for one that was found to be
+    fine although the first look had also counted `too_many`, and for one the model wasn't sure about: a person should decide."""
+    checks = [((r["about"], tuple(r["spot"])), r["answer"]) for r in records if r["kind"] == "spot" and isinstance(r.get("answer"), dict)]
+    kept, dropped, unchecked = [], [], []
+    for issue in found:
+        if not needs_confirming(issue):
+            kept.append(issue)
+            continue
+        place = spot_of(issue, faces)
+        answer = next((a for spot, a in checks if _same_spot(place, spot)), None)
+        verdict = answer and answer.get("verdict")
+        if verdict == "fine" and place[0] in too_many:
+            unchecked.append(issue)
+            kept.append(issue)
+        elif verdict == "fine":
+            dropped.append(issue)
+        elif verdict == "defect":
+            severity = max(3, min(issue["severity"], int(_finite(answer.get("severity")) or 3) + 1))
+            what = " ".join(str(answer.get("what") or "").split())[:300]
+            kept.append({**issue, "severity": severity, "confidence": max(issue["confidence"], 0.8), "description": what or issue["description"]})
+        else:  # nobody asked, or the model couldn't tell
+            unchecked.append(issue)
+            kept.append(issue)
+    if unchecked:
+        worst = max(unchecked, key=lambda i: i["severity"] * i["confidence"])
+        kept = [({**i, "severity": 3} if i is worst else _soften(i, 2)) if any(i is u for u in unchecked) else i for i in kept]
+    clean = lambda issues: [{k: v for k, v in i.items() if k != _ASK} for i in issues]
+    return dedupe(clean(kept)), clean(dropped)
+
+
+def not_a_face(answer: dict) -> bool:
+    return answer.get("is_face") is False
 
 
 def _one_digit_merged(issue: Issue) -> bool:
@@ -273,6 +354,10 @@ def shows_hand(answer: dict) -> bool:
     return isinstance(hands, list) and any(isinstance(h, dict) and (_finite(h.get("fingers_visible")) or 0) > 0 for h in hands)
 
 
+def no_hand(answer: dict) -> bool:
+    return isinstance(answer.get("hands"), list) and not shows_hand(answer)
+
+
 def ruled_out(full: list[Issue], crops: list[tuple[str, Box, list[Issue]]], hands: Iterable[Box]) -> list[Issue]:
     """Hand complaints from the wide view, where hands are small, that a clean close-up of the hand didn't confirm.
 
@@ -286,6 +371,8 @@ def close_up_issues(kind: str, record: dict, categories: tuple[str, ...]) -> tup
     """(found, dropped) for one close-up."""
     answer, frame = record["answer"], tuple(record["box"])
     found, dropped = parse_issues(answer, categories, f"vlm:{kind}", frame), []
+    if kind == "face" and not_a_face(answer):
+        return [], found
     if kind == "hand" and isinstance(record.get("again"), dict):
         found, dropped = two_views(answer, record["again"], categories, frame)
     elif kind == "hand":
@@ -293,6 +380,10 @@ def close_up_issues(kind: str, record: dict, categories: tuple[str, ...]) -> tup
         found = doubt(answer, found)
     if kind == "hand" and isinstance(record.get("judge"), dict):
         found = with_opinion(found, record["judge"], closer_frame(frame))
+    if kind == "hand" and all(no_hand(a) for a in (answer, record.get("again")) if isinstance(a, dict)):
+        # Often a wrist that was guessed from the pose, on a back or a sleeve. Whatever is wrong there has to show in a spot check.
+        dropped += [i for i in found if i["category"] == "hands" and i["severity"] < 3]
+        found = [{**i, _ASK: True} for i in found if i["category"] != "hands" or i["severity"] >= 3]
     elif kind == "face":
         found, dropped = drop_enlarged_skin(found, _finite(record.get("enlarged")) or 1)
     elif kind == "mouth" and good_teeth(answer):
@@ -301,10 +392,25 @@ def close_up_issues(kind: str, record: dict, categories: tuple[str, ...]) -> tup
 
 
 def combine(full_answer: dict, records: list[dict], categories: dict[str, tuple[str, ...]],
-            faces: Iterable[Box] = (), again: dict | None = None) -> tuple[list[Issue], list[Issue]]:
-    """(issues, dropped) from everything the model said about one image. `faces` are all faces that were detected.
-    `again` is the second look at the whole image, when there was one."""
-    people = People([tuple(f) for f in faces])
+            faces: Iterable[Box] = (), again: dict | None = None, unsure: Iterable[Box] = ()) -> tuple[list[Issue], list[Issue]]:
+    """(issues, dropped) from everything the model said about one image. `faces` are all faces that were detected, `unsure`
+    those of them that may be something else. `again` is a second look at the whole image, which earlier versions took."""
+    faces = real_faces(faces, records)
+    found, dropped = weigh(full_answer, records, categories, faces, again, unsure)
+    kept, away = settle(found, records, faces, counted_too_many(full_answer))
+    return kept, dropped + away
+
+
+def real_faces(faces: Iterable[Box], records: list[dict]) -> list[Box]:
+    """Without those that turned out to be something else when the model looked closely."""
+    wrong = [tuple(r["box"]) for r in records if r["kind"] == "face" and isinstance(r.get("answer"), dict) and not_a_face(r["answer"])]
+    return [f for f in map(tuple, faces) if not any((own := face_frame(f)) and iou(own, w) > 0.9 for w in wrong)]
+
+
+def weigh(full_answer: dict, records: list[dict], categories: dict[str, tuple[str, ...]], faces: list[Box],
+          again: dict | None = None, unsure: Iterable[Box] = ()) -> tuple[list[Issue], list[Issue]]:
+    """`combine` before the spot checks: what they are needed for follows from this."""
+    people = People(faces, [tuple(f) for f in unsure])
     full = parse_issues(full_answer, categories["full"], "vlm:full")
     # The wide view is too small to tell a missing finger from a hidden one, so it is only a hint.
     full = [_soften(i, 2) if missing_digit(i) else i for i in full]
@@ -321,7 +427,7 @@ def combine(full_answer: dict, records: list[dict], categories: dict[str, tuple[
         if r["kind"] == "scene" and isinstance(r.get("answer"), dict):
             full += [{**i, "severity": min(i["severity"], 2)} if scenery(i) else i for i in parse_issues(r["answer"], categories["scene"], "vlm:scene")]
     for r in records:
-        if r["kind"] in ("scene", "fit") or not isinstance(r.get("answer"), dict) or people.is_bystander_crop(r["kind"], tuple(r["box"])):
+        if r["kind"] in ("scene", "fit", "spot") or not isinstance(r.get("answer"), dict) or people.is_bystander_crop(r["kind"], tuple(r["box"])):
             continue
         frame = tuple(r["box"])
         found, away = close_up_issues(r["kind"], r, categories[r["kind"]])
@@ -338,6 +444,9 @@ def combine(full_answer: dict, records: list[dict], categories: dict[str, tuple[
         return issue["category"] == "teeth" and bool(box) and any(max(covered(box, m), covered(m, box)) > 0.5 for m in mouths)
 
     overruled = ruled_out(full, crops, hands) + [i for i in full if fine_teeth(i)]
+    for i in full:
+        if i["category"] == "hands" and (box := box_of(i)) and any(covered(box, h) > 0.6 for h in hands):
+            i[_ASK] = False  # that close-up knows better than a spot check
     for n, (kind, frame, found) in enumerate(crops):
         overruled += [i for i in found if fine_teeth(i)]
         crops[n] = (kind, frame, [i for i in found if not fine_teeth(i)])

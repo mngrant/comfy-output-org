@@ -19,12 +19,13 @@ Box = tuple[float, float, float, float]  # x, y, w, h in 0..1, origin top-left
 class View(NamedTuple):
     """One picture for the vision model: a close-up, for hands one of the two views of it, or the whole image."""
     kind: str
-    name: str  # "wide" or "closer"; "whole" or "mirrored" for the whole image
+    name: str  # "wide" or "closer"; "whole" for the whole image; for a spot check what it is about
     frame: Box  # the close-up it belongs to
     spot: Box  # what it shows, on the image as it is, even when `part` is mirrored
     part: Image.Image
     factor: float  # how much it was enlarged
     sheet: int | None = 0  # whether it is several pictures side by side; None when that is not known
+    mark: tuple[int, int, int, int] = (0, 0, 1000, 1000)  # for a spot check, the place in `part`
 
 
 class ImageProblem(Exception):

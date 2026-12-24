@@ -37,6 +37,7 @@ SERVED = "close-ups"  # what the model is called inside the pod
 AT_ONCE = 8  # as many as the pod works on together, see --max-num-seqs in pod/template.json
 PATIENCE = 95.0  # seconds for one close-up; Runpod's proxy gives up after 100
 _MAX_REPLY = 2_000_000
+SPOTS = 3  # spot checks for one image, at most
 _GIVE_UP_AFTER = 6  # failed views in a row, such as both views of three hands
 _FACE_SHARE = 0.25  # a hand close-up counts as a picture of a face when it shows more of the face than this, or is more face than this
 
@@ -134,9 +135,9 @@ def read_note() -> dict | None:
 
 # ---- close-ups ----
 
-def question(kind: str, factor: float, sheet: int | None = 0) -> tuple[str, dict]:
-    """The fixed question and answer shape. The image's own prompt is always left out."""
-    return prompts.question(kind, factor, sheet, None)
+def question(view: View) -> tuple[str, dict]:
+    """The fixed question and answer shape. The image's own prompt is always left out. A spot check adds only four numbers."""
+    return prompts.question(view.kind, view.factor, view.sheet, None, view.name, view.mark)
 
 
 def clean_jpeg(part: Image.Image) -> bytes:
@@ -146,18 +147,18 @@ def clean_jpeg(part: Image.Image) -> bytes:
     return jpeg(bare)
 
 
-def request_body(kind: str, picture: bytes, factor: float, sheet: int | None = 0) -> dict:
-    text, schema = question(kind, factor, sheet)
+def request_body(view: View) -> dict:
+    text, schema = question(view)
     return {
         "model": SERVED, "temperature": 0, "seed": 1, "max_tokens": 1500,
         "messages": [
             {"role": "system", "content": prompts.SYSTEM},
             {"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(picture).decode()}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(clean_jpeg(view.part)).decode()}},
                 {"type": "text", "text": text},
             ]},
         ],
-        "response_format": {"type": "json_schema", "json_schema": {"name": kind, "schema": schema}},
+        "response_format": {"type": "json_schema", "json_schema": {"name": view.kind, "schema": schema}},
         "chat_template_kwargs": {"enable_thinking": False},
     }
 
@@ -182,11 +183,11 @@ def fits(value, schema: dict) -> bool:
 class _Question:
     """One picture to be checked: by the rented GPU, or by the model on this Mac when that has time and the line is long."""
 
-    def __init__(self, view: View, here: Callable[[View], dict] | None = None, then: Callable[[dict], None] | None = None):
+    def __init__(self, view: View, here: Callable[[View], dict] | None = None, then: Callable[[View, dict], None] | None = None):
         self.sent, self.on, self.model, self.text, self.answer, self.problem, self.seconds = False, None, None, "", None, "", 0.0
         self.can_stay, self.urgent = here is not None, False
         self._view, self._here, self._then = view, here, then
-        self._body = request_body(view.kind, clean_jpeg(view.part), view.factor, view.sheet)
+        self._body = request_body(view)
         self._done, self._lock, self._cancelled, self._began = threading.Event(), threading.Lock(), False, 0.0
 
     def send(self, run: CloseUps) -> None:
@@ -202,7 +203,7 @@ class _Question:
             choice = reply["choices"][0]
             text = choice["message"]["content"]
             answer = json.loads(text)
-            if choice.get("finish_reason") != "stop" or not fits(answer, question(self._view.kind, self._view.factor, self._view.sheet)[1]):
+            if choice.get("finish_reason") != "stop" or not fits(answer, question(self._view)[1]):
                 raise ValueError
             self._finish(text, answer)
         except RemoteProblem as e:
@@ -228,7 +229,7 @@ class _Question:
         self.text, self.answer, self.problem = text, answer, problem
         if answer is not None and self._then:
             with contextlib.suppress(Exception):  # a second look that isn't sent now is asked for later
-                self._then(answer)  # before anyone hears of this answer, so what follows from it is on its way by then
+                self._then(self._view, answer)  # before anyone hears of this answer, so what follows from it is on its way by then
         self._body = self._view = self._here = self._then = None
         self._done.set()
 
@@ -333,7 +334,7 @@ class CloseUps:
     def __init__(self, pod_key: str, settings: dict, save: Callable[[int, list[dict]], None] | None = None):
         self.save, self.key, self._name = save, pod_key, pod_name(pod_key)
         self.whole = settings.get("remote_whole") == "1"
-        self.kinds = {"hand", "mouth"} | ({"face"} if self.whole or settings.get("remote_faces") == "1" else set()) | ({"full", "scene", "fit"} if self.whole else set())
+        self.kinds = {"hand", "mouth"} | ({"face"} if self.whole or settings.get("remote_faces") == "1" else set()) | ({"full", "scene", "fit", "spot"} if self.whole else set())
         self.failures = 0
         self.line = _Line(self)
 
@@ -364,12 +365,12 @@ class Sending:
         self._told: set[str] = set()
         self._lock, self._closed = threading.RLock(), False  # a second look is sent by the thread that got the first answer
         self._here: Callable[[View], dict] | None = None
-        self._second_look: Callable[[dict], View | None] | None = None
+        self._second_look: Callable[[View, dict], list[View]] | None = None
 
     def start(self, views: list[View], faces: list[Box], here: Callable[[View], dict] | None = None,
-              second_look: Callable[[dict], View | None] | None = None) -> None:
+              second_look: Callable[[View, dict], list[View]] | None = None) -> None:
         """Send the image's pictures now, all at once, while this Mac does something else. With `here`, the model on this Mac
-        may take some of them. `second_look` says what else to send once the whole image was answered."""
+        may take some of them. `second_look` says what else to send once the whole image or a face was answered."""
         self._faces, self._here, self._second_look = faces, here, second_look
         if self._run.pod()[0]:
             self._send([view for view in views if self._may_go(view)])
@@ -394,7 +395,9 @@ class Sending:
             told(why="faces")
             return here()
         asked, (pod, why) = self._take(place), self._run.pod()
-        if asked is None and pod:
+        if asked is None and pod and view.kind == "spot" and not self._room():
+            why = "Enough of this image was sent already."
+        elif asked is None and pod:
             self._send([view], first=True)
             asked = self._take(place)
             why = "What is sent could not be recorded, so nothing was sent."
@@ -451,18 +454,32 @@ class Sending:
                     self._run.save(self._image, _as_crops([(place, {**check, "sent": True}) for place, check in everything.items()]))
                 except Exception:  # noqa: BLE001 - whatever is wrong with the library, the picture stays here
                     return
-            asked = {_place(v): _Question(v, self._here, self._look_again if v.kind == "full" and v.name == "whole" else None) for v in views}
+            asked = {_place(v): _Question(v, self._here, self._look_again if v.kind in ("full", "face") else None) for v in views}
             self._sent.update({place: (asked[place], check) for place, check in planned.items()})
             self._ahead.update(asked)
             self._run.line.add(list(asked.values()), first)
 
-    def _look_again(self, answer: dict) -> None:
-        if self._second_look and self._run.pod()[0] and (view := self._second_look(answer)):
-            self._send([view], first=True)
+    def _look_again(self, asked: View, answer: dict) -> None:
+        if not self._second_look or not self._run.pod()[0]:
+            return
+        views = [view for view in self._second_look(asked, answer) if self._may_go(view)]
+        with self._lock:
+            self._send([view for view in views if _place(view) not in self._sent][:self._room()], first=True)
+
+    def _room(self) -> int:
+        """Spot checks that may still go. The app tells the person how many pictures of an image leave at most."""
+        return max(0, SPOTS - sum(kind == "spot" for kind, *_ in self._sent))
+
+    def rest(self) -> list[dict]:
+        """Spot checks that were sent ahead and turned out not to be needed. What left stays on record."""
+        with self._lock:
+            unused = {place: self._ahead.pop(place) for place in list(self._ahead) if place[0] == "spot"}
+        return _as_crops([(place, {"view": place[2][0], "on": None, "sent": True}) for place, asked in unused.items() if asked.cancel()])
 
 
 def _place(view: View) -> tuple:
-    return view.kind, tuple(round(v, 5) for v in view.frame), view.name
+    # Two spots in a small picture can be shown with the same surroundings, and are still two questions.
+    return view.kind, tuple(round(v, 5) for v in view.frame), (view.name, view.mark) if view.kind == "spot" else view.name
 
 
 def _as_crops(checks: list[tuple[tuple, dict]]) -> list[dict]:

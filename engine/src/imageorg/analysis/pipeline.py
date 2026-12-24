@@ -17,7 +17,7 @@ from .. import __version__
 from ..common import DEFAULTS, EngineError
 from . import findings, grading, grain, judge, likeness, ollama, prompts, remote, vision
 from .images import CROP_SIDE, Box, ImageProblem, View, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
-from .people import People, face_frame
+from .people import People, face_frame, unsure_faces
 
 _FULL_SIDE = 1536
 _WHOLE = (0.0, 0.0, 1.0, 1.0)
@@ -27,6 +27,7 @@ _MIN_FACE_PX = 24
 _MIN_HAND_PX = 16
 _MIN_FIT_PX = 64
 _MAX_MOUTHS = 2
+_MAX_SPOTS = remote.SPOTS  # places that are looked at again after a serious complaint
 _MIN_MOUTH_PX = 60  # across; in smaller ones even good teeth run together
 _BLURRY = 40.0  # sharpness below this: even the sharpest parts are soft
 
@@ -68,8 +69,14 @@ def _prepare(image, quick: bool, away: remote.Sending | None, here: Callable[[Vi
     frames = [] if quick else [*([("scene", _WHOLE)] if scene else []), *fit, *choose_crops(seen, im)]
     hand_checks = {}
     if away:
-        def second_look(answer: dict) -> View | None:
-            return _whole_view(im, image["is_composite"], "mirrored") if not quick and _doubtful(answer, seen) else None
+        def second_look(view: View, answer: dict) -> list[View]:
+            """The spot checks that will most likely follow, so that nobody has to wait for them later."""
+            record = {"kind": view.kind, "box": list(view.frame), "answer": answer, "enlarged": view.factor}
+            full, records = (answer, []) if view.kind == "full" else ({}, [record])
+            hands = [frame for kind, frame in frames if kind == "hand"]
+            found = [i for i in _weigh(full, records, seen)[0]  # hands have close-ups that may settle it
+                     if not (i["category"] == "hands" and i["x"] is not None and any(covered(findings.box_of(i), h) > 0.6 for h in hands))]
+            return [_spot_view(im, *place) for place in findings.spots(found, [f.box for f in seen.faces], _MAX_SPOTS)] if not quick else []
 
         views = [view for kind, frame in frames for view in close_up_views(kind, im, frame, image["is_composite"])]
         away.start(([_whole_view(im, image["is_composite"])] if away.whole else []) + views, [f.box for f in seen.faces], here, second_look)
@@ -198,25 +205,18 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
     say(kind="look", step=1)
     whole = {"kind": "full", "box": list(_WHOLE)}
 
-    def look(name: str, heard) -> dict:
-        view = _whole_view(im, image["is_composite"], name)
+    def look(heard) -> dict:
+        view = _whole_view(im, image["is_composite"])
 
         def here() -> dict:
             return _ask_here(model, prompt, view, heard)
 
         return away.ask(view, whole, heard, tell, here) if away and away.whole else here()
 
-    answer = look("whole", _listener(tell, prompts.FULL_CATEGORIES, "vlm:full"))
-    again = None
-    if not quick and _doubtful(answer, seen):
-        say(kind="note", text="Looking again to make sure.")
-        try:
-            again = look("mirrored", None)
-        except ollama.BadReply:
-            pass  # the first look stands
+    answer = look(_listener(tell, prompts.FULL_CATEGORIES, "vlm:full"))
     subject = " ".join(str(answer.get("subject") or "").split())[:60] or None
     raw = {
-        "subject": subject, "quick": bool(quick), "full": answer, "again": again, "crops": [], "vision": seen.as_dict(), "likeness": None,
+        "subject": subject, "quick": bool(quick), "full": answer, "crops": [], "vision": seen.as_dict(), "likeness": None,
         **({"whole": whole} if "checks" in whole else {}),
     }
 
@@ -237,7 +237,14 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
             say(kind="note", text="No usable answer, so this close-up doesn’t count.")
             if away:
                 away.skip(record)
-    issues, dropped = findings.combine(answer, raw["crops"], prompts.CATEGORIES, [f.box for f in seen.faces], again)
+        if kind == "face" and findings.not_a_face(record.get("answer") or {}):
+            say(kind="note", text="This isn’t a face, so nothing about it counts.")
+    if not quick:
+        _check_spots(model, prompt, im, answer, raw["crops"], seen, say, away)
+    if away:
+        raw["crops"] += away.rest()
+    boxes = [f.box for f in seen.faces]
+    issues, dropped = findings.combine(answer, raw["crops"], prompts.CATEGORIES, boxes, unsure=_unsure(seen))
 
     if analysis["sharpness"] is not None and analysis["sharpness"] < _BLURRY and not any(
         i["category"] == "blur" for i in issues
@@ -247,6 +254,9 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
     say(kind="look", step=len(frames) + 2)
     with _one_at_a_time:
         match = likeness.compare(conn, image, im, settings, faces, face_seen)
+        wrong = set(boxes) - set(findings.real_faces(boxes, raw["crops"]))
+        if match.verdict != "pass" and match.box and any(_same_face(match.box, w) for w in wrong):  # that only resembles a face
+            match = likeness.compare(conn, image, im, settings, [f for f in faces if not any(_same_face(f.box, w) for w in wrong)], True)
     if match.verdict == "fail":
         text = (f"The face does not match the source photo {match.source_name}." if match.cosine is not None
                 else f"{match.reason}.")
@@ -262,20 +272,61 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
     return issues
 
 
-def _doubtful(answer: dict, seen: vision.Detections) -> bool:
-    return any(findings.needs_second_look(i) for i in findings.combine(answer, [], prompts.CATEGORIES, [f.box for f in seen.faces])[0])
+def _unsure(seen: vision.Detections) -> list[Box]:
+    return unsure_faces([vars(f) for f in seen.faces])
+
+
+def _weigh(answer: dict, records: list[dict], seen: vision.Detections) -> tuple[list[dict], list[dict]]:
+    return findings.weigh(answer, records, prompts.CATEGORIES, findings.real_faces([f.box for f in seen.faces], records), unsure=_unsure(seen))
+
+
+def _same_face(a: Box, b: Box) -> bool:
+    return iou(a, b) > 0.2 or covered(a, b) > 0.6
+
+
+def _check_spots(model: str, prompt: str | None, im: Image.Image, answer: dict, records: list[dict], seen: vision.Detections,
+                 say: Tell, away: remote.Sending | None) -> None:
+    """Looks once more, and without saying what for, at every place with a serious complaint. Adds the answers to `records`."""
+    faces = findings.real_faces([f.box for f in seen.faces], records)
+    places = findings.spots(_weigh(answer, records, seen)[0], faces, _MAX_SPOTS)
+    for about, spot in places:
+        view = _spot_view(im, about, spot)
+        record = {"kind": "spot", "about": about, "box": [round(v, 5) for v in view.frame], "spot": [round(v, 5) for v in spot]}
+        records.append(record)
+        say(kind="note", text="Checking one place again, to be sure.")
+        here = functools.partial(_ask_here, model, prompt, view)
+        try:
+            record["answer"] = away.ask(view, record, None, say, here) if away else here()
+        except ollama.BadReply as e:
+            record["error"] = str(e)  # then the complaint only asks for a look
+            continue
+        what = {"fine": "It is fine", "defect": "It is a mistake"}.get(record["answer"].get("verdict"), "It isn’t clear")
+        say(kind="note", text=f"{what}: {' '.join(str(record['answer'].get('shows') or '').split())[:80]}")
 
 
 def _ask_here(model: str, prompt: str | None, view: View, heard=None) -> dict:
     """The model on this Mac, which may also know the image's own prompt."""
-    text, schema = prompts.question(view.kind, view.factor, view.sheet, prompt)
+    text, schema = prompts.question(view.kind, view.factor, view.sheet, prompt, view.name, view.mark)
     return ollama.ask(model, prompts.SYSTEM, text, jpeg(view.part), schema, heard)
 
 
-def _whole_view(im: Image.Image, sheet: int | None, name: str = "whole") -> View:
-    """The whole image as the model is shown it. "mirrored" is for a second look."""
-    small = fit(im, _FULL_SIDE)
-    return View("full", name, _WHOLE, _WHOLE, ImageOps.mirror(small) if name == "mirrored" else small, 1.0, sheet)
+def _whole_view(im: Image.Image, sheet: int | None) -> View:
+    """The whole image as the model is shown it."""
+    return View("full", "whole", _WHOLE, _WHOLE, fit(im, _FULL_SIDE), 1.0, sheet)
+
+
+def _spot_view(im: Image.Image, about: str, spot: Box) -> View:
+    """A place in the image with enough around it to tell what it belongs to."""
+    x, y, w, h = spot[0] * im.width, spot[1] * im.height, spot[2] * im.width, spot[3] * im.height
+    side = max(2.4 * max(w, h), (0.5 if about == "body" else 0.25) * max(im.size))
+    width, height = min(side, im.width), min(side, im.height)
+    left = min(max(0.0, x + w / 2 - width / 2), im.width - width)
+    top = min(max(0.0, y + h / 2 - height / 2), im.height - height)
+    frame = (left / im.width, top / im.height, width / im.width, height / im.height)
+    part = crop(im, frame, CROP_SIDE)
+    mark = tuple(round(min(1000.0, max(0.0, v))) for v in (
+        1000 * (x - left) / width, 1000 * (y - top) / height, 1000 * (x + w - left) / width, 1000 * (y + h - top) / height))
+    return View("spot", about, frame, frame, part, part.width / max(1.0, width), 0, mark)
 
 
 def close_up_views(kind: str, im: Image.Image, frame: Box, sheet: int | None = 0) -> list[View]:
@@ -360,13 +411,16 @@ def _fit(image, im: Image.Image, seen: vision.Detections, sent: bool) -> tuple[l
 def choose_crops(seen: vision.Detections, im: Image.Image) -> list[tuple[str, Box]]:
     """Up to 3 faces, 2 open mouths and 4 hands, none of them a bystander's. One place is kept for a wrist whose hand Vision could not find."""
     aspect = im.width / im.height
-    people = People([f.box for f in seen.faces])
+    unsure = _unsure(seen)
+    people = People([f.box for f in seen.faces], unsure)
+    # Those that may be something else come last, so they never take the place of a real face.
+    ordered = sorted(seen.faces, key=lambda f: f.box in unsure)
     faces = [
-        frame for f in seen.faces
+        frame for f in ordered
         if (frame := face_frame(f.box)) and not people.is_bystander_crop("face", frame) and min(f.box[2] * im.width, f.box[3] * im.height) >= _MIN_FACE_PX
     ][:_MAX_FACES]
     mouths = [
-        _mouth_frame(f.mouth) for f in seen.faces
+        _mouth_frame(f.mouth) for f in ordered
         if f.mouth and f.box not in people.bystanders and f.mouth[2] * im.width >= _MIN_MOUTH_PX
     ][:_MAX_MOUTHS]
     hands = [
