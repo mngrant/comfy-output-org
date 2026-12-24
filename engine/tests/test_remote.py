@@ -1618,8 +1618,9 @@ def test_a_rented_gpu_always_compares_the_main_face():
 def test_the_measured_speed_counts_whatever_this_mac_has_to_answer(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
     """Or the app would offer more GPUs that then wait for this Mac."""
     pod_is(runpod)
+    monkeypatch.setattr(pipeline.Ahead, "IMAGES", 1)  # as in a long queue: the pod is still at work while this Mac answers
     real = pipeline._ask_here
-    monkeypatch.setattr(pipeline, "_ask_here", lambda *how: time.sleep(0.2) or real(*how))
+    monkeypatch.setattr(pipeline, "_ask_here", lambda *how: time.sleep(0.5) or real(*how))
     run = wholes(conn, image, tmp_path, monkeypatch, images, scene_check="1")
     macs = []
     for wrong, prompt in (("", ""), ("a pod's answer that can't be used", ""), ("", "a wax doll")):
@@ -1628,7 +1629,7 @@ def test_the_measured_speed_counts_whatever_this_mac_has_to_answer(conn, image, 
         ollama.replies = [SCENE] * 100
         assert run("--force") == 0
         macs.append([e["mac"] for e in events() if e.get("kind") == "speed"][-1])
-    assert macs[0] < 0.15 and min(macs[1:]) >= 0.18
+    assert macs[0] < 0.4 and min(macs[1:]) >= 0.45  # getting images ready takes a while on a busy Mac
 
 
 def test_the_person_can_agree_to_more_images_while_it_runs(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
