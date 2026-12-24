@@ -209,9 +209,9 @@ def decide(model: str, state: str, image: bytes, questions: dict, unload: bool =
         **({"keep_alive": 0} if unload else {})}, timeout=_TIMEOUT)
 
 
-def ask(model: str, system: str, prompt: str, image: bytes, schema: dict,
+def ask(model: str, system: str, prompt: str, image: bytes | None, schema: dict,
         heard: Callable[[dict | None], None] | None = None) -> dict:
-    """One image, one JSON answer. Retries once if the JSON is unusable, then raises BadReply.
+    """One image, or none, and one JSON answer. Retries once if the JSON is unusable, then raises BadReply.
 
     `heard` gets each finished part of the answer as it is written, and None when the answer is started over.
     """
@@ -221,7 +221,7 @@ def ask(model: str, system: str, prompt: str, image: bytes, schema: dict,
         "options": {"temperature": 0, "seed": 1, "num_ctx": _CONTEXT, "num_predict": 1500},
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": prompt, "images": [base64.b64encode(image).decode()]},
+            {"role": "user", "content": prompt, **({"images": [base64.b64encode(image).decode()]} if image else {})},
         ],
     }
     for attempt in (1, 2):

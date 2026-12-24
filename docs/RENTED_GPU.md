@@ -55,6 +55,8 @@ Once a run with whole images has shown how the work divides, the question before
 
 The simulation ran the app's real code on ComfyUI's sample images, but **how fast a pod answers was assumed**, and downloads from iCloud weren't part of it. The first long run took about 14 seconds per image while its GPU was mostly idle, which would fit the last row. We don't know how many of its images needed a second look.
 
+The last two rows are from before the second look was replaced by a **comparison of text**. The model on this Mac now first gets only your prompt and what the GPU wrote, without the picture, and says for each remark whether you asked for that. This takes 2 to 4 seconds. In a test with 41 invented prompts it settled all but one that way, dropped none of the 40 complaints that the prompt didn't explain, and kept 2 of 37 that it did. Only when the text isn't enough does it still look at the picture.
+
 ### Whole images
 Without whole images, the rented GPU mostly waits: this Mac looks at each whole image itself, and that takes the longest. With **Send whole images too**, the pod does it, and the app prepares up to six images ahead, so there is always something waiting for the pod. This Mac keeps the work it is quick at or that must stay here: finding faces and hands and cutting the close-ups takes it about 0.1 seconds per image, and the hand checker and the likeness comparison run here too. When eight or more pictures are waiting, the vision model on this Mac also takes some from the end of the line.
 

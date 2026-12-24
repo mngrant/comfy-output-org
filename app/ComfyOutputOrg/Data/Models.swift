@@ -224,7 +224,9 @@ struct CloseUpPlace: Sendable, Equatable {
         return ((json["whole"].map { [$0] } ?? []) + (json["crops"]?.array ?? []) + (json["interrupted"]?.array ?? [])).flatMap { crop in
             (crop["checks"]?.array ?? []).map { check in
                 let place: Place = switch check["on"]?.string { case "runpod": .rentedGPU; case "mac": .thisMac; default: .nowhere }
-                return CloseUpPlace(kind: crop["kind"]?.string ?? "", place: place, wasSent: check["sent"]?.bool == true)
+                // "words": no picture was looked at, only what the GPU wrote was compared with the prompt.
+                let kind = check["view"]?.string == "words" ? "words" : crop["kind"]?.string ?? ""
+                return CloseUpPlace(kind: kind, place: place, wasSent: check["sent"]?.bool == true)
             }
         }
     }
@@ -232,9 +234,10 @@ struct CloseUpPlace: Sendable, Equatable {
     /// Nil when nothing is recorded.
     static func summary(_ places: [CloseUpPlace]) -> String? {
         func list(_ some: [CloseUpPlace]) -> String {
-            [("full", "whole image"), ("face", "face"), ("fit", "person"), ("mouth", "mouth"), ("hand", "view of hands"), ("spot", "place checked again")].compactMap { kind, name in
+            [("full", "whole image"), ("face", "face"), ("fit", "person"), ("mouth", "mouth"), ("hand", "view of hands"), ("spot", "place checked again"), ("words", "")].compactMap { kind, name in
                 let n = some.count { $0.kind == kind || kind == "full" && $0.kind == "scene" }
                 if kind == "full", n > 0 { return "the whole image" }  // a second look shows the same picture
+                if kind == "words", n > 0 { return "whether your prompt asked for this look" }
                 return n == 0 ? nil : AppModel.count(n, name, plural: ["hand": "views of hands", "fit": "people", "spot": "places checked again"][kind])
             }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
         }

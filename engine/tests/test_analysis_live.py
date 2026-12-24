@@ -1,6 +1,8 @@
 """Uses the real local models. Skips when they are not on this Mac."""
 import json
 import sqlite3
+import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -78,3 +80,27 @@ def test_embedder_accelerator_matches_cpu(face_models):
 
 def test_doctor_is_happy(vision_model, face_models):
     assert [c for c in doctor_checks(dict(DEFAULTS)) if not c["ok"]] == []
+
+
+@pytest.mark.parametrize("half", ["a", "b"])
+def test_text_alone_tells_what_the_prompt_asked_for(vision_model, half):
+    """Invented prompts and remarks. The wording was settled on half "a"; "b" is for checking, so don't adjust anything to it.
+    The mistake that matters is dropping a complaint that the prompt doesn't explain."""
+    from imageorg.analysis import wanted
+
+    cases = [c for c in json.loads((Path(__file__).parent / "data/asked_for.json").read_text()) if c["half"] == half]
+    pairs, took = [], []
+    for c in cases:
+        started = time.monotonic()
+        said = wanted.verdicts(DEFAULTS["vision_model"], c["prompt"], [text for _, text, _ in c["issues"]])
+        took.append(time.monotonic() - started)
+        pairs += [(label, verdict, c["prompt"], text) for (_, text, label), verdict in zip(c["issues"], said)]
+    counts = Counter(p[:2] for p in pairs)
+    right = {"asked": "asked_for", "not": "not_asked_for"}
+    for p in pairs:
+        if p[1] != right.get(p[0]):
+            print(*p, sep=" | ")
+    print(half, dict(counts), f"prompts settled {sum('unclear' not in [v for _, v, q, _ in pairs if q == c['prompt']] for c in cases)}/{len(cases)}",
+          f"seconds: median {sorted(took)[len(took) // 2]:.2f}, first {took[0]:.2f}, longest after that {max(took[1:]):.2f}")
+    assert counts["not", "asked_for"] <= 0.02 * sum(n for (label, _), n in counts.items() if label == "not")
+    assert sum(n for (_, verdict), n in counts.items() if verdict != "unclear") >= 0.7 * len(pairs)

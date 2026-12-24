@@ -860,6 +860,8 @@ struct RentedGPUTests {
         #expect(CloseUpPlace.summary(places) == "Pictures checked on a rented GPU: the whole image and 1 face.")
         let spots = CloseUpPlace.read(#"{"crops":[{"kind":"spot","checks":[{"on":"mac","sent":false}]},{"kind":"spot","checks":[{"on":"mac","sent":false}]}]}"#)
         #expect(CloseUpPlace.summary(spots) == "Close-ups checked on this Mac: 2 places checked again.")
+        let words = CloseUpPlace.read(#"{"crops":[{"kind":"scene","checks":[{"view":"whole","on":"runpod","sent":true},{"view":"words","on":"mac","sent":false}]}]}"#)
+        #expect(CloseUpPlace.summary(words) == "Pictures checked on a rented GPU: the whole image; checked on this Mac: whether your prompt asked for this look.")
         #expect(RentedGPU.closeUpsPerImage(withFaces: true, withWhole: true) == 19)
     }
 

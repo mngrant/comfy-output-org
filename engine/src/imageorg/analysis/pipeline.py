@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 
 from .. import __version__
 from ..common import DEFAULTS, EngineError
-from . import findings, grading, grain, judge, likeness, ollama, prompts, remote, vision
+from . import findings, grading, grain, judge, likeness, ollama, prompts, remote, vision, wanted
 from .images import CROP_SIDE, Box, ImageProblem, View, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
 from .people import People, face_frame, unsure_faces
 
@@ -354,6 +354,15 @@ def close_up_views(kind: str, im: Image.Image, frame: Box, sheet: int | None = 0
     return views
 
 
+def _may_be_wanted(kind: str, record: dict, prompt: str | None) -> bool:
+    """Whether a rented GPU complained about a look that the prompt may have asked for. Measured grain is no such complaint."""
+    if record.get("checks", [{}])[-1].get("on") != "runpod" or not prompts.may_want_unreal(prompt):
+        return False
+    if kind == "fit":
+        return any(i["detector"] == "vlm:fit" for i in findings.fit_issues(record))
+    return kind == "scene" and bool(record["answer"].get("issues"))
+
+
 def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, frame: Box, record: dict,
                   tell: Tell | None, away: remote.Sending | None = None, hand_model: str = judge.OFF,
                   hand_check: Future | None = None, sheet: int | None = 0) -> list[dict]:
@@ -368,13 +377,16 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
     wide, *closer = close_up_views(kind, im, frame, sheet)
     record["answer"] = look(wide, _listener(tell, categories, f"vlm:{kind}", frame))
     record["enlarged"] = round(wide.factor, 2)
-    # A rented GPU is never told the prompt. If that may have asked for this look, the model here decides with it.
-    if (record["answer"].get("issues") if kind == "scene" else kind == "fit" and findings.fit_issues(record)) and prompts.may_want_unreal(prompt) and record.get("checks", [{}])[-1].get("on") == "runpod":
-        if tell:
-            tell(kind="again", text="The prompt may have asked for this look. Prompts stay on this Mac, so it checks that here.")
-        record["checks"].append({"view": "prompt", "on": "mac", "sent": False})
-        with contextlib.suppress(ollama.BadReply), away.only_here():  # then the first answer stands
-            record["answer"] = _ask_here(model, prompt, wide, _listener(tell, categories, "vlm:scene", frame))
+    # A rented GPU is never told the prompt. If that may have asked for this look, the model here decides, from the text if that is enough.
+    if _may_be_wanted(kind, record, prompt):
+        with away.only_here():
+            settled = wanted.settle(model, prompt, record, tell)
+        if not settled:
+            if tell:
+                tell(kind="again", text="The prompt may have asked for this look. Prompts stay on this Mac, so it checks that here.")
+            record["checks"].append({"view": "prompt", "on": "mac", "sent": False})
+            with contextlib.suppress(ollama.BadReply), away.only_here():  # then the first answer stands
+                record["answer"] = _ask_here(model, prompt, wide, _listener(tell, categories, "vlm:scene", frame))
     if closer and (opinion := hand_check.result() if hand_check else judge.look(hand_model, closer[0])):
         record["judge"] = opinion
         doubt = judge.doubt(opinion)
