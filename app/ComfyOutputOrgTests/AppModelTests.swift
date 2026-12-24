@@ -304,6 +304,52 @@ struct AppModelTests {
         #expect(model.item(3)?.isGraded == false && model.item(6)?.isGraded == false)
     }
 
+    @Test(.timeLimit(.minutes(1))) func rejectsAreAnalyzedLast() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        let model = try await ready(library) { db in for id in 1...8 { try db.addImage(Int64(id)) } }
+        try library.writeEngine(Self.followingEngine)
+        func go(_ ids: Int...) throws { for id in ids { try Data().write(to: library.folder.appending(path: "go-\(id)")) } }
+        func opened(_ id: Int64) async throws { while model.live?.imageID != id { try await Task.sleep(for: .milliseconds(5)) } }
+        func set(_ decision: Decision, _ ids: Int64...) { model.review(ReviewChange(decision: decision), for: ids, named: "Test") }
+        set(.reject, 1, 3)
+        model.analyze([1, 2, 3, 4, 5])  // two were rejected before
+        try await opened(2)
+        #expect(model.queue == [4, 5, 1, 3])
+        set(.reject, 4)  // while it waits
+        #expect(model.queue == [5, 1, 3, 4])
+        set(.none, 4)
+        #expect(model.queue == [5, 4, 1, 3])
+        set(.keep, 5)  // any other decision changes nothing
+        set(.reject, 6)
+        model.addToQueue([6, 7])
+        #expect(model.queue == [5, 4, 7, 1, 3, 6] && model.onlyRejectsLeft == nil)
+        model.analyzeNext(3)  // by hand, so it stays there
+        set(.reject, 7)
+        #expect(model.queue == [3, 5, 4, 1, 6, 7])
+        try go(2, 3, 5)
+        try await opened(4)
+        #expect(model.queue == [1, 6, 7] && model.onlyRejectsLeft == 3)
+        model.addToQueue([8])
+        #expect(model.queue == [8, 1, 6, 7] && model.onlyRejectsLeft == nil)
+        try go(4)
+        try await opened(8)
+        #expect(model.onlyRejectsLeft == 3)
+        model.skipRejects()
+        #expect(model.queue.isEmpty && model.onlyRejectsLeft == nil)
+        try go(8)
+        while model.notice == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(library.text("order.txt") == "2\n3\n5\n4\n8\n" && model.notice?.text == "Analyzed 5 images." && model.stillWaiting.isEmpty)
+
+        // Whoever picks only rejects wants them graded.
+        model.notice = nil
+        model.analyze([1, 6])
+        try await opened(1)
+        #expect(model.queue == [6] && model.onlyRejectsLeft == nil)
+        try go(1, 6)
+        while model.notice == nil { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
     /// Stops after the current image, as the real engine does.
     private static let stoppingEngine = followingEngine.replacingOccurrences(of: "N=0; SEEN", with: "STOP=\"\"; trap 'STOP=1' TERM; N=0; SEEN")
         .replacingOccurrences(of: "while :; do\n", with: "while :; do\n  [ -n \"$STOP\" ] && { echo \"{\\\"event\\\":\\\"cancelled\\\",\\\"done\\\":$N}\"; exit 130; }\n")

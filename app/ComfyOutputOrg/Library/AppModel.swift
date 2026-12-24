@@ -542,6 +542,7 @@ final class AppModel {
         let updated = updated.filter { indexOf[$0.key] != nil }
         guard !updated.isEmpty, let database else { return }
         let previous = put(updated)
+        requeue(updated.keys.filter { (previous[$0]?.decision == .reject) != (updated[$0]?.decision == .reject) })
         undoManager.registerUndo(withTarget: self) { model in
             MainActor.assumeIsolated { model.setReviews(previous, named: name) }
         }
@@ -1123,7 +1124,7 @@ final class AppModel {
     /// One analysis of the whole list. Meanwhile the next images are downloaded, and the copies of graded ones removed.
     /// `again` is set when a saved queue continues. That can hold images on this Mac too, and ones to grade again.
     func analyzeFromCloud(_ ids: [Int64], continuing again: Bool? = nil) async {
-        let files = (again == nil ? cloudToAnalyze(ids) : ids).compactMap(item)
+        let files = rejectsLast(again == nil ? cloudToAnalyze(ids) : ids).compactMap(item)
         guard !files.isEmpty, job == nil else { return }
         job = Job(title: "Analyzing from iCloud", isAnalysis: true, usesCloud: true, total: files.count)
         live = LiveAnalysis()
@@ -1326,6 +1327,7 @@ final class AppModel {
 
     private func openQueue(_ ids: [Int64], again: Bool) {
         queue = ids
+        hadOthers = ids.contains { !isReject($0) }
         queueAgain = again
         takenOut = []
         opened = nil
@@ -1334,6 +1336,46 @@ final class AppModel {
         let known = Set(ids)
         waiting.removeAll { known.contains($0) || !waitingAgain && item($0)?.isGraded != false }  // some may have been graded since
         keepQueue()
+    }
+
+    // MARK: Rejects come last
+
+    /// The running analysis has or had something to do besides rejects. Whoever picks only rejects wants those graded.
+    private var hadOthers = false
+
+    private func isReject(_ id: Int64) -> Bool { item(id)?.review.decision == .reject }
+
+    /// Nobody waits for the grade of an image that is already rejected.
+    private func rejectsLast(_ ids: [Int64]) -> [Int64] { ids.filter { !isReject($0) } + ids.filter(isReject) }
+
+    /// Puts images in line: before the rejects at the end, or behind them. Whatever the person moved by hand stays there.
+    private func line(up ids: [Int64], in list: inout [Int64]) {
+        let end = (list.lastIndex { !isReject($0) } ?? -1) + 1
+        list.insert(contentsOf: ids.filter { !isReject($0) }, at: end)
+        list += ids.filter(isReject)
+    }
+
+    /// Images that were rejected, or are no longer, while they waited.
+    private func requeue(_ ids: some Collection<Int64>) {
+        let changed = Set(ids), moving = queue.filter(changed.contains)
+        guard !moving.isEmpty else { return }
+        if moving.contains(where: { !isReject($0) }) { hadOthers = true }
+        editQueue { list in
+            list.removeAll(where: changed.contains)
+            line(up: moving, in: &list)
+        }
+    }
+
+    /// How many images are left when all of them are rejects. Nil while anything else waits.
+    var onlyRejectsLeft: Int? {
+        guard queueIsOpen, hadOthers, job?.isStopping == false, !queue.isEmpty, queue.allSatisfy(isReject) else { return nil }
+        return queue.count
+    }
+
+    /// Ends the analysis after the current image. The rejects stay in the library without a grade.
+    func skipRejects() {
+        guard onlyRejectsLeft != nil else { return }
+        removeFromQueue(queue)
     }
 
     /// What a run that was stopped or failed didn't get to stays for later.
@@ -1417,7 +1459,8 @@ final class AppModel {
 
     func addToQueue(_ ids: [Int64]) {
         let new = queueable(ids)
-        editQueue { $0 += new }
+        if new.contains(where: { !isReject($0) }) { hadOthers = true }
+        editQueue { line(up: new, in: &$0) }
         if !new.isEmpty, rented.isUsedByRun { rented.offerToRunning() }  // nothing goes there without a yes
     }
 
@@ -1497,7 +1540,7 @@ final class AppModel {
     /// Images that are on this Mac.
     private func analyzeHere(_ ids: [Int64], again: Bool) async {
         guard job == nil else { return }
-        let failure = "The analysis couldn’t finish"
+        let failure = "The analysis couldn’t finish", ids = rejectsLast(ids)
         guard let file = try? writeIDs(ids) else {
             alert = AlertMessage(title: failure, text: "A temporary file couldn’t be written. Check that the disk isn’t full, then try again.")
             return

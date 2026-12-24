@@ -18,7 +18,7 @@ uv sync --python 3.12
 2. Choose your image folder (ComfyUI's output) and, for face swaps, your source photos (usually ComfyUI's input). Run the **Health Check** on the same screen, then press **Continue**.
 3. Press **Analyze All** or **Try 50 First** in the bar above your images. Try a small batch first and compare the grades with your own judgment.
 
-   While it works, press **Watch Live** to see each image as the vision model checks it: what it is looking at, what it says, and the grade. The queue there shows what comes next. Drag to reorder, or add more images from the grid with **Add to Analysis Queue**.
+   While it works, press **Watch Live** to see each image as the vision model checks it: what it is looking at, what it says, and the grade. The queue there shows what comes next. Drag to reorder, or add more images from the grid with **Add to Analysis Queue**. Images you have rejected wait at the end. When only those are left, a bar offers **Skip Rejects**; otherwise they are graded too.
 
    The queue is saved in your library all the time. After a stop, a quit or a crash, the bar at the bottom shows how many images are left. Press **Continue Analyzing** to go on.
 4. Mark images Keep (K) or Reject (X). After 20 or more, use **Calibrate** in Settings to tune the pass marks to your taste.

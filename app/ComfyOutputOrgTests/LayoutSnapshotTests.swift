@@ -143,6 +143,8 @@ struct LayoutSnapshotTests {
         while next.live?.issues.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
         next.openLive()
         try await draw(RootView().environment(next), "live-join", dark: false)
+        next.review(ReviewChange(decision: .reject), for: next.queue, named: "Reject")
+        try await draw(RootView().environment(next), "only-rejects", dark: false)
         try FileManager.default.removeItem(at: hold)
         while next.job != nil { try await Task.sleep(for: .milliseconds(50)) }
     }

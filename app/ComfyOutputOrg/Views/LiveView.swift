@@ -163,7 +163,9 @@ private struct LiveQueue: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.filename).lineLimit(1).truncationMode(.middle)
-                if let subject = item.effectiveSubject {
+                if item.review.decision == .reject {
+                    Label("Rejected, so it comes last", systemImage: "xmark.circle.fill").labelStyle(.titleAndIcon).font(.caption).foregroundStyle(.red)
+                } else if let subject = item.effectiveSubject {
                     Text(subject).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }

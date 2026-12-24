@@ -280,6 +280,32 @@ struct SavedQueueBar: View {
     }
 }
 
+/// Says that nothing but rejects is left to grade. The analysis goes on unless the person ends it here.
+private struct OnlyRejectsBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let count = model.onlyRejectsLeft {
+            VStack(spacing: 0) {
+                Divider()
+                HStack(spacing: 12) {
+                    Image(systemName: "checkmark.circle").foregroundStyle(.green).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(count == 1 ? "Only a rejected image is still waiting." : "Only \(count.formatted()) rejected images are still waiting.")
+                        Text("The analysis goes on with \(count == 1 ? "it" : "them") unless you end it here.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Skip Rejects") { model.skipRejects() }
+                        .help("Finish the current image, then end the analysis. The rejects stay in your library without a grade.")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+            .background(.bar)
+        }
+    }
+}
+
 /// Progress while the engine works, then a short result.
 struct StatusBar: View {
     @Environment(AppModel.self) private var model
@@ -287,6 +313,7 @@ struct StatusBar: View {
 
     var body: some View {
         if let job = model.job {
+            OnlyRejectsBar()
             bar {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(job.isStopping ? "Stopping after the current image…" : label(job))
