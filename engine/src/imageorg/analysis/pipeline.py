@@ -346,7 +346,7 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
 
 def _fit(image, im: Image.Image, seen: vision.Detections, sent: bool) -> tuple[list[tuple[str, Box]], dict | None]:
     """The main person, to compare the face with the rest, and the measured grain of that face. A rented GPU does this within
-    a second. On this Mac it takes about five, so there it needs a reason: the workflow transfers a face, or the grain differs."""
+    a second. On this Mac it takes about seven, so there it needs a reason: the workflow transfers a face, or the grain differs."""
     face = max((f.box for f in seen.faces), key=lambda b: b[2] * b[3], default=None)
     if not face or image["is_composite"] or min(face[2] * im.width, face[3] * im.height) < _MIN_FIT_PX:
         return [], None
