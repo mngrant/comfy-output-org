@@ -21,7 +21,7 @@ def sheet(final, *inputs, header=True):
     return im
 
 
-def one_run(folder, final, joined, seed=7, names=("ComfyUI_00053_.png", "ComfyUI_00054_.png")):
+def one_run(folder, final, joined, seed=7, names=("ComfyUI_00001_.png", "ComfyUI_00002_.png")):
     graph = swap_graph(prefix="ComfyUI", sheet_prefix="ComfyUI", seed=seed)
     save(folder, names[0], final, graph)
     save(folder, names[1], joined, graph)
@@ -48,9 +48,9 @@ def test_a_sheet_is_told_from_the_picture_it_shows(conn, tmp_path, number_of_inp
     final = picture(1)
     one_run(tmp_path / "out", final, sheet(final, *(picture(50 + n) for n in range(number_of_inputs))))
     scan(conn, tmp_path / "out")
-    assert links(conn) == {("ComfyUI_00054_.png", "ComfyUI_00053_.png")}
+    assert links(conn) == {("ComfyUI_00002_.png", "ComfyUI_00001_.png")}
     flags = dict(conn.execute("SELECT filename, is_composite FROM images").fetchall())
-    assert flags == {"ComfyUI_00053_.png": 0, "ComfyUI_00054_.png": 1}
+    assert flags == {"ComfyUI_00001_.png": 0, "ComfyUI_00002_.png": 1}
     x, y, w, h = conn.execute("SELECT x, y, w, h FROM image_sheets").fetchone()
     assert (x, x + w) == (pytest.approx(1 / 3, abs=0.03), pytest.approx(1, abs=0.03)) and h > 0.93
 
@@ -97,19 +97,19 @@ def test_a_sheet_has_the_grade_of_its_picture_and_marks_issues_in_place(conn, tm
     one_run(tmp_path / "out", final, sheet(final, picture(2)))
     scan(conn, tmp_path / "out")
     assert sheets.follow(conn) == []  # nothing is graded yet
-    graded(conn, "ComfyUI_00053_.png", issues=[HAND])
-    it = number(conn, "ComfyUI_00054_.png")
+    graded(conn, "ComfyUI_00001_.png", issues=[HAND])
+    it = number(conn, "ComfyUI_00002_.png")
     conn.execute("INSERT INTO analyses(image_id, engine_version, grade, analyzed_at, raw_json) VALUES (?,'1',20,1,?)",
                  (it, json.dumps({"full": {}, "crops": [{"kind": "face", "checks": [{"on": "runpod", "sent": True}]}]})))
     assert sheets.follow(conn) == [it]
     row = conn.execute("SELECT * FROM analyses WHERE image_id=?", (it,)).fetchone()
-    assert (row["grade"], row["verdict"]) == (62.0, "review") and "ComfyUI_00053_.png" in row["summary"]
+    assert (row["grade"], row["verdict"]) == (62.0, "review") and "ComfyUI_00001_.png" in row["summary"]
     assert json.loads(row["raw_json"])["crops"][0]["checks"][0]["sent"]  # what had left this Mac stays on record
     issue = conn.execute("SELECT * FROM issues WHERE image_id=?", (it,)).fetchone()
     assert (issue["x"], issue["w"]) == (pytest.approx(1 / 3 + 0.5 * 2 / 3, abs=0.03), pytest.approx(0.1 * 2 / 3, abs=0.01))
     assert sheets.follow(conn) == []  # nothing new
-    graded(conn, "ComfyUI_00053_.png", 91.0)
-    assert sheets.follow(conn, number(conn, "ComfyUI_00053_.png")) == [it]
+    graded(conn, "ComfyUI_00001_.png", 91.0)
+    assert sheets.follow(conn, number(conn, "ComfyUI_00001_.png")) == [it]
     assert conn.execute("SELECT COUNT(*) FROM issues WHERE image_id=?", (it,)).fetchone()[0] == 0
 
 
@@ -117,7 +117,7 @@ def test_a_picture_that_is_trashed_or_replaced_ends_the_link(conn, tmp_path):
     final = picture(1)
     one_run(tmp_path / "out", final, sheet(final, picture(2)))
     scan(conn, tmp_path / "out")
-    conn.execute("UPDATE images SET status='trashed' WHERE filename='ComfyUI_00053_.png'")
+    conn.execute("UPDATE images SET status='trashed' WHERE filename='ComfyUI_00001_.png'")
     sheets.link(conn)
     assert links(conn) == set()
 
@@ -143,7 +143,7 @@ def looked_at(monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize("order", [("ComfyUI_00053_.png", "ComfyUI_00054_.png"), ("ComfyUI_00054_.png", "ComfyUI_00053_.png")])
+@pytest.mark.parametrize("order", [("ComfyUI_00001_.png", "ComfyUI_00002_.png"), ("ComfyUI_00002_.png", "ComfyUI_00001_.png")])
 def test_only_the_picture_is_analyzed_in_any_order(tmp_path, looked_at, order, events):
     final, where = picture(1), str(tmp_path / "a.sqlite")
     one_run(tmp_path / "out", final, sheet(final, picture(2)))
@@ -151,7 +151,7 @@ def test_only_the_picture_is_analyzed_in_any_order(tmp_path, looked_at, order, e
     conn = db.connect(where)
     (tmp_path / "ids").write_text("\n".join(str(number(conn, n)) for n in order))
     assert cli.main(["--db", where, "analyze", "--ids-file", str(tmp_path / "ids")]) == 0
-    assert looked_at == ["ComfyUI_00053_.png"]
+    assert looked_at == ["ComfyUI_00001_.png"]
     assert {r[0] for r in conn.execute("SELECT grade FROM analyses")} == {80.0} and conn.execute("SELECT COUNT(*) FROM analyses").fetchone()[0] == 2
     assert events()[-1]["analyzed"] == 2
 
@@ -161,9 +161,9 @@ def test_a_sheet_alone_in_the_queue_is_analyzed_itself(tmp_path, looked_at):
     one_run(tmp_path / "out", final, sheet(final, picture(2)))
     cli.main(["--db", where, "index", str(tmp_path / "out")])
     conn = db.connect(where)
-    (tmp_path / "ids").write_text(str(number(conn, "ComfyUI_00054_.png")))
+    (tmp_path / "ids").write_text(str(number(conn, "ComfyUI_00002_.png")))
     assert cli.main(["--db", where, "analyze", "--ids-file", str(tmp_path / "ids")]) == 0
-    assert looked_at == ["ComfyUI_00054_.png"]
+    assert looked_at == ["ComfyUI_00002_.png"]
 
 
 def test_a_picture_that_was_taken_for_a_sheet_is_corrected_once(tmp_path):
