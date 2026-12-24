@@ -13,7 +13,8 @@ struct RentedGPUTests {
     case "$CMD" in
     remote)
       read -r LINE
-      ACTION="${ARGS##* }"
+      ACTION="${ARGS#* remote }"; ACTION="${ACTION%% *}"
+      SPEND=1.0; case "$ARGS" in *--spend*) SPEND="${ARGS##*--spend }";; esac
       echo "$LINE" >> "$D/input-$ACTION.txt"
       case "$ACTION" in
       check) [ -f "$D/no-gpu" ] && { echo '{"event":"error","message":"No GPU from your list can be rented."}'; exit 1; }
@@ -24,14 +25,18 @@ struct RentedGPUTests {
         # The app may ask twice, and macOS also signals the commands this script starts. The real engine starts none.
         finish() { trap '' TERM USR1; [ -f "$D/crash-ending" ] && exit 3; echo "$1" > "$D/ended.txt"; rm -f "$D/rented-pod.json"; echo '{"event":"result","ended":"stopped","cost":0.21}'; exit 0; }
         trap 'finish term' TERM
-        echo '{"id":"abc123","name":"n","state":"ready","gpu":"L40","model":"Qwen/Qwen3.8-27B-FP8","price":0.82,"limit":1.0,"created":'"$(date +%s)"'}' > "$D/rented-pod.json"
-        while [ -f "$D/step" ]; do echo '{"event":"remote","state":"starting","pod":"abc123","gpu":"L40","price":0.82,"limit":1.0,"seconds":200,"step":"'"$(cat "$D/step")"'"}'; sleep 0.05; done
-        echo '{"event":"remote","state":"ready","pod":"abc123","gpu":"L40","price":0.82,"limit":1.0,"cost":0.01,"seconds":60,"left":600,"model":"Qwen/Qwen3.8-27B-FP8"}'
+        echo '{"id":"abc123","name":"n","state":"ready","gpu":"L40","model":"Qwen/Qwen3.8-27B-FP8","price":0.82,"limit":'"$SPEND"',"created":'"$(date +%s)"'}' > "$D/rented-pod.json"
+        while [ -f "$D/step" ]; do echo '{"event":"remote","state":"starting","pod":"abc123","gpu":"L40","price":0.82,"limit":'"$SPEND"',"seconds":200,"step":"'"$(cat "$D/step")"'"}'; sleep 0.05; done
+        echo '{"event":"remote","state":"ready","pod":"abc123","gpu":"L40","price":0.82,"limit":'"$SPEND"',"cost":0.01,"seconds":60,"left":600,"model":"Qwen/Qwen3.8-27B-FP8"}'
         [ -f "$D/crash" ] && exit 3
-        [ -f "$D/limit" ] && { echo '{"event":"result","ended":"The spending limit was reached.","cost":1}'; rm -f "$D/rented-pod.json"; echo limit > "$D/ended.txt"; exit 0; }
+        [ -f "$D/limit" ] && { echo '{"event":"result","ended":"The spending limit was reached.","cost":1,"limit":true}'; rm -f "$D/rented-pod.json"; echo limit > "$D/ended.txt"; exit 0; }
         trap 'finish closed' USR1
         ( cat; kill -USR1 $$ ) > /dev/null 2>&1 <&0 &
-        while true; do sleep 0.05; done;;
+        while true; do
+          [ -f "$D/times-up" ] && { rm -f "$D/times-up" "$D/rented-pod.json"; echo '{"event":"result","ended":"The maximum time was reached.","cost":0.59,"limit":true}'; exit 0; }
+          [ -f "$D/broke" ] && { rm -f "$D/broke" "$D/rented-pod.json"; echo '{"event":"result","ended":"The rented GPU ended by itself.","cost":0.1,"limit":false}'; exit 0; }
+          sleep 0.05
+        done;;
       esac;;
     analyze)
       LINE=""; case "$ARGS" in *--remote*) read -r LINE; cp "${ARGS##*--remote }" "$D/agreed.txt";; esac
@@ -420,7 +425,7 @@ struct RentedGPUTests {
         return engine.replacingCharacters(in: start.lowerBound..<end.lowerBound, with: #"""
         analyze)
           LIST=""; case "$ARGS" in *--remote*) read -r LINE; LIST="${ARGS##*--remote }";; esac
-          N=0; SEEN=" "; STOP=""; trap 'STOP=1' TERM
+          N=0; SEEN=" "; STOP=""; trap 'STOP=1; : > "$D/told"' TERM
           while :; do
             [ -n "$STOP" ] && { echo "{\"event\":\"cancelled\",\"done\":$N}"; exit 130; }
             I=""; for X in $(cat "$IDS"); do case "$SEEN" in *" $X "*) ;; *) I=$X; break;; esac; done
@@ -453,7 +458,7 @@ struct RentedGPUTests {
         let question = try #require(model.rented.question)
         #expect(question.isForRunning && question.images == [2, 3, 4] && !question.isRunning && count("remote run", in: library) == 0)
         model.rented.answer(question, useGPU: true)
-        try await until("renting") { model.rented.isUsedByRun }
+        try await until("renting") { model.rented.isUsedByRun && has(library, "told") }  // or the second image could still start here
         try go(library, 1, 2)
         try await until("the third") { model.live?.imageID == 3 && model.rented.status?.state == .ready }
         #expect(library.text("order.txt") == "1 mac\n2 gpu\n3 gpu\n" && library.text("ids-analyze.txt") == "2\n3\n4\n")  // 1 isn't graded again
@@ -516,16 +521,156 @@ struct RentedGPUTests {
         try await until("asking") { model.rented.question != nil }
         model.rented.answer(try #require(model.rented.question), useGPU: true)
         model.stopJob()
+        try await until("the signal") { has(library, "told") }
         try go(library, 1)
         try await until("the end") { model.job == nil && !model.rented.isBusy && model.rented.status == nil }
         #expect(model.stillWaiting == [2, 3] && count(" analyze ", in: library) == 1)
     }
 
-    @Test func saysWhenTheLimitsAreTooLowForTheRun() {
-        #expect(RentedGPU.overrun(images: 1000, withWhole: true, price: 0.82, limit: 1, minutes: 60, used: 0).map { $0 > 1.38 && $0 < 1.4 } == true)
-        #expect(RentedGPU.overrun(images: 1000, withWhole: true, price: 0.82, limit: 3, minutes: 120, used: 0) == nil)
-        #expect(RentedGPU.overrun(images: 1000, withWhole: true, price: 0.82, limit: 1, minutes: 120, used: 0) != nil)  // the money ends first
-        #expect(RentedGPU.overrun(images: 600, withWhole: true, price: 0.82, limit: 3, minutes: 60, used: 0.5) != nil)   // half of the time is used up
+    // MARK: A queue that needs longer than the pod may stay
+
+    @Test func enoughTimeForARun() {
+        // 642 images at $0.59 an hour. 5 seconds each is a guess, so it gets more room than something measured.
+        #expect(RentedGPU.terms(images: 642, pace: 5, isMeasured: false, price: 0.59) == .init(minutes: 120, spend: 1.2))
+        #expect(RentedGPU.terms(images: 642, pace: 9, isMeasured: true, price: 0.59) == .init(minutes: 150, spend: 1.5))
+        #expect(RentedGPU.terms(images: 50_000, pace: 9, isMeasured: true, price: 0.59).minutes == 720)  // the engine allows no more
+        #expect(RentedGPU.Terms(minutes: 60, spend: 1).text(at: 0.59) == "1 hour (at most $1.00)")
+        #expect(RentedGPU.Terms(minutes: 180, spend: 1).seconds(at: 2) == 1800)  // the money ends first
+        #expect(["0", "3000", "3600", "5400", "6300", "7200", "36000"].map { RentedGPU.time(Double($0)!) } == ["1 minute", "50 minutes", "1 hour", "1.5 hours", "1.8 hours", "2 hours", "10 hours"])
+    }
+
+    @Test func paceComesFromTheLatestImages() {
+        var pace = Pace()
+        let start = Date(timeIntervalSince1970: 0)
+        func at(_ seconds: Double) -> Date { start + seconds }
+        pace.open(at: at(0), on: .mac)
+        for n in 0..<5 { pace.open(at: at(90 + Double(n) * 24), on: .mac) }  // the first waited for the model
+        #expect(pace.seconds(on: .mac, at: at(186)) == 24 && pace.seconds(on: .gpu, at: at(186)) == nil)
+        for n in 0..<5 { pace.open(at: at(200 + Double(n) * 6), on: .gpu) }
+        #expect(pace.seconds(on: .gpu, at: at(224)) == nil)  // too few so far
+        pace.open(at: at(230), on: .gpu)
+        #expect(pace.seconds(on: .gpu, at: at(230)) == 6 && pace.seconds(on: .mac, at: at(230)) == 24)
+        #expect(pace.seconds(on: .gpu, at: at(806)) == 100)  // nothing moves any more
+        for n in 0..<60 { pace.open(at: at(1000 + Double(n) * 3), on: .gpu) }
+        #expect(pace.seconds(on: .gpu, at: at(1177)) == 3)
+        pace.restart()
+        #expect(pace.seconds(on: .gpu, at: at(5000)) == 3)
+    }
+
+    private static let tight = ["remote_enabled": "1", "remote_min_images": "2", "remote_keep_minutes": "0", "remote_max_minutes": "10", "remote_whole": "1"]
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false]) func theQuestionOffersEnoughTime(_ longer: Bool) async throws {
+        let (library, model) = try await prepared(Self.tight)
+        defer { library.remove() }
+        try touch(library, "hold")
+        model.analyze([1, 2, 3])
+        try await until("asking") { model.rented.question != nil }
+        let question = try #require(model.rented.question), enough = try #require(question.enough)
+        #expect(enough == .init(minutes: 30, spend: 0.5) && question.terms == .init(minutes: 10, spend: 1))
+        let text = RentedGPUQuestion.text(question, model)
+        #expect(text.contains("your limits allow 10 minutes") && text.contains("settings stay as they are") && text.contains("more than the amount on the button"))
+        model.rented.answer(question, useGPU: true, longer: longer)
+        try await until("ready") { model.rented.status?.state == .ready }
+        let status = try #require(model.rented.status)
+        #expect(library.text("calls.txt").contains("remote run --minutes 30 --spend 0.50") == longer && library.text("calls.txt").contains("--minutes") == longer)
+        #expect(status.limit == (longer ? 0.5 : 1) && status.longest == (longer ? 1800 : 600))
+        #expect(abs(status.ends.timeIntervalSince(status.since) - (longer ? 1800 : 600)) < 1)
+        #expect(model.setting("remote_max_minutes") == "10" && model.setting("remote_spend_limit") == "1.00")
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until("the end") { model.job == nil && model.rented.status == nil }
+    }
+
+    /// An analysis on a pod that has almost no time left, with the first image open.
+    private func running(_ settings: [String: String] = Self.tight) async throws -> (TestLibrary, AppModel) {
+        let (library, model) = try await prepared(settings)
+        try library.writeEngine(Self.steps)
+        model.setSetting("app_gpu_pace_whole", "400")  // as measured earlier
+        try await rent(model, for: [1, 2, 3, 4])
+        try await until("the first") { model.live?.imageID == 1 && model.rented.status?.state == .ready }
+        return (library, model)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func anotherPodFollowsAfterAYes() async throws {
+        let (library, model) = try await running()
+        defer { library.remove() }
+        guard case .short(let images, let terms) = model.rented.outlook() else { return #expect(Bool(false), "\(String(describing: model.rented.outlook()))") }
+        #expect(images == 2 && terms.minutes == 30 && terms.spend == 0.5)  // 9 of its 10 minutes are left, and an image takes 7
+        #expect(GPUTimeBar.text(.short(images: images, terms), model).contains("About 2 images won’t be done by then"))
+        #expect((model.rented.timeLeft() ?? 0) > 400)
+        model.rented.rentAnother(terms)
+        #expect(model.rented.outlook() == .planned(terms) && count("remote run", in: library) == 1)
+        try touch(library, "times-up")
+        try await until("the next pod") { count("remote run", in: library) == 2 && model.rented.status?.state == .ready && model.rented.agreed == [2, 3, 4] }
+        #expect(library.text("calls.txt").contains("remote run --minutes 30 --spend 0.50") && model.rented.next == nil && model.alert == nil)
+        try go(library, 1, 2)
+        try await until("the third") { model.live?.imageID == 3 && library.text("order.txt").contains("3 gpu") }
+        try touch(library, "times-up")  // one yes is for one more
+        try await until("the end of that") { model.rented.isTimeUp && model.rented.status == nil }
+        try go(library, 3, 4)
+        try await until("the end") { model.job == nil && !model.rented.isBusy && model.notice != nil }
+        #expect(library.text("order.txt") == "1 gpu\n2 gpu\n3 gpu\n4 gpu\n" && count("remote run", in: library) == 2)
+        #expect(model.notice?.text.contains("The 2 rented GPUs are deleted. They cost about $1.18 in all.") == true && !model.rented.isTimeUp)
+    }
+
+    /// Only a limit leads to another pod, and only while there is something for it to do.
+    @Test(.timeLimit(.minutes(1)), arguments: ["broke", "deleted", "stopped", "taken back", "few left", "no GPU"]) func noOtherPodOtherwise(_ why: String) async throws {
+        let (library, model) = try await running()
+        defer { library.remove() }
+        model.rented.rentAnother(.init(minutes: 30, spend: 0.5))
+        switch why {
+        case "broke": try touch(library, "broke")
+        case "deleted": model.rented.stop()
+        case "stopped": model.stopJob()
+        default:
+            if why == "taken back" { model.rented.dontRentAnother() }
+            if why == "few left" { model.removeFromQueue([3, 4]) }
+            if why == "no GPU" { try touch(library, "no-gpu") }
+            try touch(library, "times-up")
+        }
+        try await until("gone") { model.rented.status == nil && !model.rented.isPreparing }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(count("remote run", in: library) == 1 && model.rented.next == nil && model.alert == nil)
+        #expect(model.rented.isTimeUp == ["taken back", "no GPU"].contains(why))
+        if why == "no GPU" { #expect(GPUTimeBar.text(.timeUp(images: 3), model).contains("No other GPU was rented. No GPU from your list")) }
+        try go(library, 1, 2, 3, 4)
+        try await until("the end") { model.job == nil && !model.rented.isBusy }
+        #expect(model.stillWaiting == (why == "stopped" ? [2, 3, 4] : []))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func withoutAYesTheRestIsOffered() async throws {
+        let (library, model) = try await running()
+        defer { library.remove() }
+        try touch(library, "times-up")
+        try await until("gone") { model.rented.status == nil && model.rented.isTimeUp }
+        #expect(model.rented.outlook() == .timeUp(images: 3) && model.rented.canJoin && model.rented.agreed.isEmpty)
+        #expect(GPUTimeBar.text(.timeUp(images: 3), model).hasPrefix("The rented GPU’s time is up, and 3 images are left. This Mac needs about 1 minute"))
+        model.rented.offerToRunning()
+        try await until("asking") { model.rented.question != nil }
+        let question = try #require(model.rented.question)
+        #expect(question.isForRunning && question.images == [2, 3, 4] && question.enough == .init(minutes: 60, spend: 0.9))
+        model.rented.answer(question, useGPU: true, longer: true)
+        try await until("renting") { model.rented.status?.state == .ready && !model.rented.isTimeUp }
+        #expect(library.text("calls.txt").contains("remote run --minutes 60 --spend 0.90"))
+        try go(library, 1, 2, 3, 4)
+        try await until("the end") { model.job == nil && !model.rented.isBusy && model.rented.status == nil }
+        #expect(library.text("order.txt") == "1 gpu\n2 gpu\n3 gpu\n4 gpu\n")
+    }
+
+    @Test func aPodThatWasPickedUpKeepsItsOwnLimits() async throws {
+        let podKeys = MemoryKeyStore("p")
+        let (library, _) = try await prepared(Self.keeping)
+        defer { library.remove() }
+        try touch(library, "step")
+        try Data(#"{"id":"abc123","state":"ready","gpu":"L40","price":0.82,"limit":2.5,"longest":9000,"created":\#(Date.now.timeIntervalSince1970 - 600)}"#.utf8)
+            .write(to: library.folder.appending(path: "rented-pod.json"))
+        let next = library.model(keys: MemoryKeyStore(Self.key), podKeys: podKeys)
+        await next.start()
+        try await until { next.rented.status != nil }
+        let status = try #require(next.rented.status)
+        #expect(status.longest == 9000 && status.ends > .now)
+        try FileManager.default.removeItem(at: library.folder.appending(path: "step"))
+        next.rented.stop()
+        try await until { next.rented.status == nil }
     }
 
     // MARK: Whole images

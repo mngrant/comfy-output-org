@@ -94,19 +94,15 @@ final class AppModel {
     var query = ViewQuery() {
         didSet {
             guard query != oldValue else { return }
-            let keys = Self.arrangementKeys(query.scope)
+            let keys = query.scope.arrangementKeys
             defaults.set(query.groups.map(\.rawValue), forKey: keys.groups)
             defaults.set(query.sort.rawValue, forKey: keys.sort)
             rearrange()
         }
     }
 
-    private static func arrangementKeys(_ scope: Scope) -> (groups: String, sort: String) {
-        scope.hasOwnArrangement ? ("analyzedGroups", "analyzedSort") : ("groups", "sort")
-    }
-
     private static func savedArrangement(_ scope: Scope, _ defaults: UserDefaults) -> (groups: [GroupKey], sort: SortOrder) {
-        let keys = arrangementKeys(scope)
+        let keys = scope.arrangementKeys
         return ((defaults.stringArray(forKey: keys.groups) ?? []).compactMap(GroupKey.init),
                 SortOrder(rawValue: defaults.string(forKey: keys.sort) ?? "") ?? .newest)
     }
@@ -115,7 +111,7 @@ final class AppModel {
     func show(_ scope: Scope) {
         var next = query
         next.scope = scope
-        if scope.hasOwnArrangement != query.scope.hasOwnArrangement { (next.groups, next.sort) = Self.savedArrangement(scope, defaults) }
+        if scope.arrangementKeys != query.scope.arrangementKeys { (next.groups, next.sort) = Self.savedArrangement(scope, defaults) }
         query = next
     }
     private(set) var arrangement = Arrangement()
@@ -196,6 +192,8 @@ final class AppModel {
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored let engine = EngineClient()
     let rented: RentedGPU
+    let recipes = RecipeBook()
+    let versions = VersionFinder()
     @ObservationIgnored var database: LibraryDatabase?
     @ObservationIgnored private var arrangeTask: Task<Void, Never>?
     @ObservationIgnored private var writeTask: Task<Void, Never>?
@@ -212,7 +210,8 @@ final class AppModel {
         self.defaults = defaults
         defaults.register(defaults: ["thumbnailSize": 180.0, "showIssueBoxes": true, "autoAdvance": true,
                                      "groups": [GroupKey.subject.rawValue], "sort": SortOrder.newest.rawValue,
-                                     "analyzedGroups": [GroupKey.batch.rawValue], "analyzedSort": SortOrder.analyzed.rawValue])
+                                     "analyzedGroups": [GroupKey.batch.rawValue], "analyzedSort": SortOrder.analyzed.rawValue,
+                                     "versionGroups": [GroupKey.versions.rawValue], "versionSort": SortOrder.newest.rawValue])
         thumbnailSize = defaults.double(forKey: "thumbnailSize")
         showIssueBoxes = defaults.bool(forKey: "showIssueBoxes")
         showSource = defaults.bool(forKey: "showSource")
@@ -223,6 +222,7 @@ final class AppModel {
         let saved = Self.savedArrangement(.smart(.all), defaults)
         query = ViewQuery(groups: saved.groups, sort: saved.sort)
         rented.model = self
+        recipes.app = self
     }
 
     // MARK: Starting and loading
@@ -249,6 +249,7 @@ final class AppModel {
             if !location.isFixed { await previews.open(location.library, seal: seal) }
             await reload()
             readQueue()
+            recipes.removeDraggedFiles()
             if isLibraryEncrypted {
                 setSetting("sidecar_location", "off")  // in the library, so the engine follows it in Terminal too
                 await finishWrites()
@@ -283,6 +284,7 @@ final class AppModel {
             // First, so that images on screen right after this can be saved.
             await previews.update(Dictionary(uniqueKeysWithValues: snapshot.items.map { ($0.id, $0.modifiedAt) }),
                                   isOn: (snapshot.settings["app_keep_previews"] ?? Self.settingDefaults["app_keep_previews"]) == "1")
+            await recipes.load()
             items = snapshot.items
             indexOf = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) })
             for (id, review) in freshReviews { indexOf[id].map { items[$0].review = review } }
@@ -290,6 +292,7 @@ final class AppModel {
             settings = snapshot.settings
             latestBatch = snapshot.latestBatch
             storedSourceDirs = snapshot.sourceDirs
+            versions.notCompared = snapshot.notCompared
             revision += 1
             if case .root(let id) = query.scope, !roots.contains(where: { $0.id == id }) { show(.smart(.all)) }
             rearrange()
@@ -511,6 +514,10 @@ final class AppModel {
         case .compare:
             guard canCompare, !isViewing else { return false }
             openCompare()
+        case .saveRecipe(let rejects):
+            guard !reviewTargets.isEmpty else { return false }
+            recipes.save(reviewTargets)
+            if rejects { decide(.reject) }
         }
         return true
     }
@@ -537,11 +544,12 @@ final class AppModel {
         setReviews(updated, named: name)
     }
 
-    private func setReviews(_ updated: [Int64: Review], named name: String) {
+    func setReviews(_ updated: [Int64: Review], named name: String) {
         // Undo can name images whose folder has since been removed.
         let updated = updated.filter { indexOf[$0.key] != nil }
         guard !updated.isEmpty, let database else { return }
         let previous = put(updated)
+        requeue(updated.keys.filter { (previous[$0]?.decision == .reject) != (updated[$0]?.decision == .reject) })
         undoManager.registerUndo(withTarget: self) { model in
             MainActor.assumeIsolated { model.setReviews(previous, named: name) }
         }
@@ -888,6 +896,7 @@ final class AppModel {
             await engine.cancel()
         }
         await rented.endBeforeQuitting(deleting: deletingPod)
+        await recipes.stop()
         await finishWrites()
         // Usually instant. The engine finishes on its own if it needs longer.
         let deadline = ContinuousClock.now + .seconds(3)
@@ -1064,7 +1073,7 @@ final class AppModel {
     }
 
     /// Says why these files don't fit, keeping 5 GB spare.
-    private func spaceProblem(for files: [ImageItem], in destination: String? = nil) -> String? {
+    func spaceProblem(for files: [ImageItem], in destination: String? = nil) -> String? {
         guard let first = files.first, case let folder = destination ?? first.folder,
               let free = try? URL(fileURLWithPath: folder).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                   .volumeAvailableCapacityForImportantUsage else { return nil }
@@ -1123,7 +1132,7 @@ final class AppModel {
     /// One analysis of the whole list. Meanwhile the next images are downloaded, and the copies of graded ones removed.
     /// `again` is set when a saved queue continues. That can hold images on this Mac too, and ones to grade again.
     func analyzeFromCloud(_ ids: [Int64], continuing again: Bool? = nil) async {
-        let files = (again == nil ? cloudToAnalyze(ids) : ids).compactMap(item)
+        let files = rejectsLast(again == nil ? cloudToAnalyze(ids) : ids).compactMap(item)
         guard !files.isEmpty, job == nil else { return }
         job = Job(title: "Analyzing from iCloud", isAnalysis: true, usesCloud: true, total: files.count)
         live = LiveAnalysis()
@@ -1285,7 +1294,7 @@ final class AppModel {
     }
 
     /// Removes the borrowed copies that have arrived. Edited files are kept, and ones still downloading wait for the next try.
-    private func returnBorrowed(_ paths: [String]? = nil) {
+    func returnBorrowed(_ paths: [String]? = nil) {
         var left = borrowed
         for (path, stamp) in left where paths?.contains(path) ?? true {
             guard let now = cloudDownload.stamp(path), now == stamp else { left[path] = nil; continue }  // gone, moved or edited
@@ -1326,6 +1335,7 @@ final class AppModel {
 
     private func openQueue(_ ids: [Int64], again: Bool) {
         queue = ids
+        hadOthers = ids.contains { !isReject($0) }
         queueAgain = again
         takenOut = []
         opened = nil
@@ -1334,6 +1344,46 @@ final class AppModel {
         let known = Set(ids)
         waiting.removeAll { known.contains($0) || !waitingAgain && item($0)?.isGraded != false }  // some may have been graded since
         keepQueue()
+    }
+
+    // MARK: Rejects come last
+
+    /// The running analysis has or had something to do besides rejects. Whoever picks only rejects wants those graded.
+    private var hadOthers = false
+
+    private func isReject(_ id: Int64) -> Bool { item(id)?.review.decision == .reject }
+
+    /// Nobody waits for the grade of an image that is already rejected.
+    private func rejectsLast(_ ids: [Int64]) -> [Int64] { ids.filter { !isReject($0) } + ids.filter(isReject) }
+
+    /// Puts images in line: before the rejects at the end, or behind them. Whatever the person moved by hand stays there.
+    private func line(up ids: [Int64], in list: inout [Int64]) {
+        let end = (list.lastIndex { !isReject($0) } ?? -1) + 1
+        list.insert(contentsOf: ids.filter { !isReject($0) }, at: end)
+        list += ids.filter(isReject)
+    }
+
+    /// Images that were rejected, or are no longer, while they waited.
+    private func requeue(_ ids: some Collection<Int64>) {
+        let changed = Set(ids), moving = queue.filter(changed.contains)
+        guard !moving.isEmpty else { return }
+        if moving.contains(where: { !isReject($0) }) { hadOthers = true }
+        editQueue { list in
+            list.removeAll(where: changed.contains)
+            line(up: moving, in: &list)
+        }
+    }
+
+    /// How many images are left when all of them are rejects. Nil while anything else waits.
+    var onlyRejectsLeft: Int? {
+        guard queueIsOpen, hadOthers, job?.isStopping == false, !queue.isEmpty, queue.allSatisfy(isReject) else { return nil }
+        return queue.count
+    }
+
+    /// Ends the analysis after the current image. The rejects stay in the library without a grade.
+    func skipRejects() {
+        guard onlyRejectsLeft != nil else { return }
+        removeFromQueue(queue)
     }
 
     /// What a run that was stopped or failed didn't get to stays for later.
@@ -1417,7 +1467,8 @@ final class AppModel {
 
     func addToQueue(_ ids: [Int64]) {
         let new = queueable(ids)
-        editQueue { $0 += new }
+        if new.contains(where: { !isReject($0) }) { hadOthers = true }
+        editQueue { line(up: new, in: &$0) }
         if !new.isEmpty, rented.isUsedByRun { rented.offerToRunning() }  // nothing goes there without a yes
     }
 
@@ -1497,7 +1548,7 @@ final class AppModel {
     /// Images that are on this Mac.
     private func analyzeHere(_ ids: [Int64], again: Bool) async {
         guard job == nil else { return }
-        let failure = "The analysis couldn’t finish"
+        let failure = "The analysis couldn’t finish", ids = rejectsLast(ids)
         guard let file = try? writeIDs(ids) else {
             alert = AlertMessage(title: failure, text: "A temporary file couldn’t be written. Check that the disk isn’t full, then try again.")
             return

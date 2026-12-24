@@ -48,6 +48,8 @@ def _png_text(path: Path) -> tuple[int | None, int | None, dict[str, str]]:
                 break
             if kind == b"IHDR":
                 w, h = struct.unpack(">II", f.read(n)[:8])
+                if not (0 < w < 2**31 and 0 < h < 2**31):  # more than the format allows
+                    w = h = None
                 f.seek(4, 1)
             elif kind in (b"tEXt", b"iTXt", b"zTXt") and n <= room:
                 start = f.tell()
@@ -231,6 +233,10 @@ class Graph:
         self._chars = 0
         self._lookups = 0
         self._deadline = time.monotonic() + MAX_SECONDS
+
+    def check_time(self) -> None:
+        if time.monotonic() > self._deadline:
+            raise ValueError("This workflow takes too long to read")
 
     def cls(self, nid: str) -> str:
         return self.nodes[nid]["class_type"]
@@ -480,6 +486,38 @@ def _signature(g: Graph) -> str:
     for _ in range(3):
         h = {n: hashlib.sha1((g.cls(n) + "|" + "|".join(sorted(f"{k}={h[p]}" for k, v in g.raw(n).items() if (p := g.link(v))))).encode()).hexdigest() for n in g.nodes}
     return hashlib.sha1("".join(sorted(h.values())).encode()).hexdigest()[:12]
+
+
+_OUTPUT = re.compile(r"save|preview|output|show|display", re.I)
+_LOCAL = re.compile(r"^(?:filename_prefix|filename|.*(?:path|folder|directory|device|dtype))$", re.I)  # where and how, not what
+
+
+def run_key(prompt: dict | None) -> str | None:
+    """The same for all images from one run, and for the same workflow run with the same settings on another computer:
+    node ids, folders, output names and the precision of the models don't count."""
+    try:
+        g = Graph(prompt or {})
+        used = {p for n in g.nodes for v in g.raw(n).values() if (p := g.link(v))}
+        kept = [n for n in g.nodes if n in used or not _OUTPUT.search(g.cls(n))]
+        if not kept:
+            return None
+
+        def plain(v: Any) -> Any:
+            g.check_time()
+            if isinstance(v, str):
+                name = _base(v) if len(v) <= MAX_NAME and "\n" not in v and re.search(r"\.\w{2,12}$", v) else v
+                return clean_model_name(name).lower() if name.lower().endswith(MODEL_EXTS) else name.strip()
+            if isinstance(v, dict):
+                return {k: plain(x) for k, x in v.items()}
+            return [plain(x) for x in v] if isinstance(v, list) else v
+
+        own = {n: json.dumps([g.cls(n), {k: plain(v) for k, v in g.raw(n).items() if not g.link(v) and not _LOCAL.match(k)}], sort_keys=True) for n in kept}
+        h = {n: hashlib.sha256(own[n].encode("utf-8", "replace")).hexdigest() for n in kept}
+        for _ in range(2):  # and how they are wired
+            h = {n: hashlib.sha256("|".join([h[n], *sorted(f"{k}={h.get(p)}" for k, v in g.raw(n).items() if (p := g.link(v)))]).encode()).hexdigest() for n in kept}
+        return hashlib.sha256("".join(sorted(h.values())).encode()).hexdigest()[:32]
+    except (ValueError, RecursionError):
+        return None
 
 
 def parse(prompt: dict | None, filename: str) -> dict[str, Any]:

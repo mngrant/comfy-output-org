@@ -34,6 +34,11 @@ final class RentedGPU {
         var since = Date.now
         /// When it is deleted if nothing is sent until then.
         var unusedUntil: Date?
+        /// The longest it may stay, in seconds. Nil until the engine has said so.
+        var longest: Double?
+
+        /// When its time or its money is used up, whichever is first.
+        var ends: Date { since + min(longest ?? .infinity, price > 0 ? limit / price * 3600 : .infinity) }
 
         func cost(at now: Date) -> Double { max(0, now.timeIntervalSince(since)) / 3600 * price }
     }
@@ -52,6 +57,10 @@ final class RentedGPU {
         var isRunning = false
         /// How long that one has been on, in hours.
         var used = 0.0
+        /// The limits from Settings.
+        var terms = Terms(minutes: 0, spend: 0)
+        /// Enough for this run, when those limits are not. For this one pod, if the person says so.
+        var enough: Terms?
         /// Starts the analysis. Nil when one is running already, which then goes on with the GPU.
         fileprivate let work: (@MainActor () async -> Void)?
         var isForRunning: Bool { work == nil }
@@ -86,6 +95,14 @@ final class RentedGPU {
     private(set) var isPreparing = false
     private(set) var connection = Connection.untested
     private(set) var hasKey = false
+
+    /// The person agreed to this: when the pod's time is up and images still wait, another one is rented on these terms. Once.
+    private(set) var next: Terms?
+    /// The last pod of this run used up its time or money.
+    private(set) var isTimeUp = false
+    private(set) var pace = Pace()
+    /// What the pods of this run have cost, without the one that is there now.
+    @ObservationIgnored private var costs: [Double] = []
 
     @ObservationIgnored weak var model: AppModel?
     @ObservationIgnored private let keys: any KeyStore
@@ -179,11 +196,28 @@ final class RentedGPU {
     func offerToRunning() {
         guard canJoin else { return }
         if isUsedByRun, let status {
-            question = Question(images: notAgreed, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), work: nil)
+            question = Question(images: notAgreed, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), terms: terms(of: status), work: nil)
         } else {
             ask(about: notAgreed, nil)
         }
     }
+
+    private var usualTerms: Terms { Terms(minutes: Double(model?.setting("remote_max_minutes") ?? "") ?? 0, spend: Double(model?.setting("remote_spend_limit") ?? "") ?? 0) }
+
+    private func terms(of status: Status) -> Terms { Terms(minutes: status.longest.map { $0 / 60 } ?? usualTerms.minutes, spend: status.limit) }
+
+    /// Seconds per image with a rented GPU: measured in this run or an earlier one, or else a guess.
+    var gpuPace: (seconds: Double, isMeasured: Bool) { gpuPace(at: .now) }
+
+    private func gpuPace(at now: Date) -> (seconds: Double, isMeasured: Bool) {
+        if let measured = pace.seconds(on: .gpu, at: now) ?? Double(model?.setting(paceKey) ?? "").flatMap({ $0 > 0 ? $0 : nil }) { return (measured, true) }
+        return (Self.usualPace(withWhole: sendsWholeImages, checksScene: model?.checksScene ?? false), false)
+    }
+
+    /// Kept for the question before the next run.
+    private var paceKey: String { sendsWholeImages ? "app_gpu_pace_whole" : "app_gpu_pace" }
+
+    private func macPace(at now: Date) -> Double { pace.seconds(on: .mac, at: now) ?? (model?.checksScene == true ? 24 : 14) }
 
     private func hours(_ status: Status) -> Double { max(0, Date.now.timeIntervalSince(status.since)) / 3600 }
 
@@ -196,13 +230,17 @@ final class RentedGPU {
             explanation = nil
             if let status, canReuse {
                 isPreparing = false
-                question = Question(images: images, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), work: work)
+                question = Question(images: images, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), terms: terms(of: status), work: work)
                 return
             }
             do {
                 let offer = try await check()
                 isPreparing = false
-                question = Question(images: images, offer: offer, work: work)
+                let pace = gpuPace, usual = usualTerms
+                let enough = Double(images.count) * pace.seconds + Self.startTime > usual.seconds(at: offer.price)
+                    ? Self.terms(images: images.count, pace: pace.seconds, isMeasured: pace.isMeasured, price: offer.price) : nil
+                question = Question(images: images, offer: offer, terms: usual,
+                                    enough: enough.flatMap { $0.seconds(at: offer.price) > usual.seconds(at: offer.price) ? $0 : nil }, work: work)
             } catch {
                 isPreparing = false
                 explanation = "No GPU was rented. \(AppModel.plain(error))"
@@ -225,23 +263,26 @@ final class RentedGPU {
     /// Counts what the analysis reports about its close-ups.
     func note(_ event: JSONValue) {
         if event["kind"]?.string == "checked" { tally.add(event) }
+        if event["kind"]?.string == "open" { pace.open(on: isUsedByRun && status?.state == .ready ? .gpu : .mac) }
     }
 
-    func answer(_ question: Question, useGPU: Bool) {
+    /// `longer` takes the time that the question found to be enough, instead of the limits from Settings.
+    func answer(_ question: Question, useGPU: Bool, longer: Bool = false) {
         self.question = nil
+        let terms = longer ? question.enough : nil
         guard let work = question.work else {
-            if useGPU { join(question) }
+            if useGPU { join(question, terms) }
             return
         }
         if !useGPU { explanation = "You chose to analyze this run on this Mac only." }
         Task {
-            if useGPU { begin(question) }
+            if useGPU { begin(question, terms) }
             await run(work)
         }
     }
 
     /// The running analysis goes on with the GPU, for the images that were asked about and still wait.
-    private func join(_ question: Question) {
+    private func join(_ question: Question, _ terms: Terms?) {
         guard let model else { return }
         let left = Set(notAgreed), images = question.images.filter(left.contains)
         guard !images.isEmpty else {  // it went on meanwhile, and a pod must never start for nothing
@@ -258,16 +299,21 @@ final class RentedGPU {
             return
         }
         let old = agreedFile
-        begin(Question(images: images, offer: question.offer, isRunning: question.isRunning, work: nil))
+        begin(Question(images: images, offer: question.offer, isRunning: question.isRunning, work: nil), terms)
         if let old, old != agreedFile { try? FileManager.default.removeItem(at: old) }
         if isUsedByRun { model.switchToRentedGPU() }
     }
 
     /// Does the work, then decides what happens to the pod. The analysis may get one only while it runs.
     private func run(_ work: @MainActor () async -> Void) async {
+        pace.restart()
+        costs = []
+        isTimeUp = false
         await work()
+        isTimeUp = false
         guard runIsOpen else { return }
-        defer { runIsOpen = false }
+        defer { runIsOpen = false; next = nil }
+        if let model, let measured = pace.seconds(on: .gpu) { model.setSetting(paceKey, String(format: "%.1f", locale: Locale(identifier: "en_US"), measured)) }
         agreed = []
         let stays = staysAfterRun && status != nil && status?.state != .ending
         if !stays { await end() }
@@ -280,7 +326,8 @@ final class RentedGPU {
             model?.notice?.text += " The rented GPU waits up to \(AppModel.count(waitMinutes, "minute")) for the next run."
         } else if let ending {
             let text = ending.reason == "stopped" ? "" : " \(ending.reason)"
-            model?.notice?.text += "\(text) The rented GPU is deleted. It cost about \(Self.money(ending.cost))."
+            model?.notice?.text += costs.count > 1 ? "\(text) The \(costs.count) rented GPUs are deleted. They cost about \(Self.money(costs.reduce(0, +))) in all."
+                : "\(text) The rented GPU is deleted. It cost about \(Self.money(ending.cost))."
         }
     }
 
@@ -313,9 +360,11 @@ final class RentedGPU {
     /// The analysis gets the pod's own key, never the Runpod key.
     var analyzeKeys: [String: String] { podKey.map { ["pod_key": $0] } ?? [:] }
 
-    private func begin(_ question: Question) {
+    private func begin(_ question: Question, _ terms: Terms? = nil) {
         guard let model else { return }
         ending = nil
+        next = nil
+        isTimeUp = false
         do {
             if question.isRunning {
                 guard status != nil, podKey != nil else {
@@ -336,22 +385,27 @@ final class RentedGPU {
             runIsOpen = true
             isKept = keepMinutes > 0 && (try? podKeys.save(new)) != nil  // without its key, nobody could use it again
             staysAfterRun = keepMinutes > 0
-            status = Status(gpu: question.offer.gpu, price: question.offer.price, limit: Double(model.setting("remote_spend_limit")) ?? 0)
-            watching = Task { await watch("run", keys) }
+            let limits = terms ?? usualTerms
+            status = Status(gpu: question.offer.gpu, price: question.offer.price, limit: limits.spend, longest: limits.minutes * 60)
+            let own = terms.map { ["--minutes", String(Int($0.minutes)), "--spend", String(format: "%.2f", locale: Locale(identifier: "en_US"), $0.spend)] } ?? []
+            watching = Task { await watch(["run"] + own, keys) }
         } catch {
             explanation = "No GPU was rented. \(AppModel.plain(error))"
             model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) The images are analyzed on this Mac instead.")
         }
     }
 
-    private func watch(_ action: String, _ keys: [String: String]) async {
+    private func watch(_ action: [String], _ keys: [String: String]) async {
         guard let model else { return }
+        var metLimit = false
         do {
             await model.finishWrites()
-            for try await event in try await model.launch(["remote", action], on: pod, keys: keys) {
+            for try await event in try await model.launch(["remote"] + action, on: pod, keys: keys) {
                 switch event {
                 case .remote(let e): apply(e)
-                case .result(let r): ending = (r["ended"]?.string ?? "stopped", r["cost"]?.double ?? 0)
+                case .result(let r):
+                    ending = (r["ended"]?.string ?? "stopped", r["cost"]?.double ?? 0)
+                    metLimit = r["limit"]?.bool == true
                 default: break
                 }
             }
@@ -367,12 +421,87 @@ final class RentedGPU {
             explanation = "\(reason)The pod is deleted. It cost about \(Self.money(ending.cost))."
             if !runIsOpen, let explanation { model.notice = Notice(text: explanation) }  // otherwise the run's own notice says it
         }
+        if let ending { costs.append(ending.cost) }
+        let left = agreed, terms = next
         try? podKeys.remove()
         status = nil
         podKey = nil
         isKept = false
         staysAfterRun = false
         agreed = []
+        next = nil
+        guard metLimit, runIsOpen, runGoesOn else { return }
+        isTimeUp = true
+        if let terms { Task { await rentNext(terms, for: left) } }
+    }
+
+    // MARK: When the pod's time is not enough
+
+    /// The analysis is still on its way through the queue.
+    private var runGoesOn: Bool { model?.queueIsOpen == true && model?.job?.isStopping == false && model?.queue.isEmpty == false }
+
+    /// Fewer images than this are done before another pod has started.
+    private var worthwhile: Int { max(1, Int(model?.setting("remote_min_images") ?? "") ?? 20) }
+
+    /// What the pod can still do. While it starts, it does nothing yet.
+    private func capacity(_ status: Status, at now: Date) -> Int {
+        let start = status.state == .starting ? max(0, Self.startTime - now.timeIntervalSince(status.since)) : 0
+        return Int(max(0, min(1e6, (status.ends.timeIntervalSince(now) - start) / gpuPace(at: now).seconds)))
+    }
+
+    private var waitingForPod: Int { model?.queue.count { agreed.contains($0) } ?? 0 }
+
+    /// Nil when the queue will be done in time, or no pod is involved.
+    func outlook(at now: Date = .now) -> Outlook? {
+        guard let model, runGoesOn, !isPreparing, question == nil else { return nil }
+        if let next, status != nil { return .planned(next) }
+        guard let status else { return isTimeUp && isOn && hasKey ? .timeUp(images: model.queue.count) : nil }
+        guard isUsedByRun else { return nil }
+        let waiting = waitingForPod, short = waiting - capacity(status, at: now)
+        guard short >= max(worthwhile, waiting / 20) else { return nil }
+        let pace = gpuPace(at: now)
+        return .short(images: short, Self.terms(images: short, pace: pace.seconds, isMeasured: pace.isMeasured, price: status.price))
+    }
+
+    /// Roughly how long the rest of the queue takes, with what this Mac has to do after the pod is gone.
+    func timeLeft(at now: Date = .now) -> Double? {
+        guard let model, runGoesOn else { return nil }
+        let count = model.queue.count, mac = macPace(at: now)
+        guard let status, isUsedByRun else { return Double(count) * mac }
+        let gpu = gpuPace(at: now).seconds, waiting = waitingForPod, inTime = min(waiting, capacity(status, at: now)), late = waiting - inTime
+        let start = status.state == .starting ? max(0, Self.startTime - now.timeIntervalSince(status.since)) : 0
+        return start + Double(inTime) * gpu + (late > 0 && next != nil ? Self.startTime + Double(late) * gpu : Double(late) * mac) + Double(count - waiting) * mac
+    }
+
+    /// The person's yes to another pod, with the amount that was shown.
+    func rentAnother(_ terms: Terms) {
+        guard isUsedByRun else { return }
+        next = terms
+    }
+
+    func dontRentAnother() { next = nil }
+
+    /// The one pod that the person agreed to in advance, for the images they had agreed to send. This Mac goes on meanwhile.
+    private func rentNext(_ terms: Terms, for agreed: Set<Int64>) async {
+        guard let model, !isPreparing, question == nil else { return }
+        func images() -> [Int64] { model.queue.filter(agreed.contains) }
+        guard images().count >= worthwhile else {
+            isTimeUp = false
+            explanation = "No other GPU was rented, because this Mac does the few images that are left sooner."
+            return
+        }
+        isPreparing = true
+        defer { isPreparing = false }
+        do {
+            let offer = try await check(), left = images()
+            guard runIsOpen, runGoesOn, status == nil, !left.isEmpty else { return }
+            let old = agreedFile
+            begin(Question(images: left, offer: offer, work: nil), terms)
+            if let old, old != agreedFile { try? FileManager.default.removeItem(at: old) }
+            if isUsedByRun { model.switchToRentedGPU() }
+        } catch {
+            explanation = "No other GPU was rented. \(AppModel.plain(error))"
+        }
     }
 
     private func apply(_ event: JSONValue) {
@@ -385,6 +514,7 @@ final class RentedGPU {
         if let pod = event["pod"]?.string { new.pod = pod }
         if let price = event["price"]?.double { new.price = price }
         if let limit = event["limit"]?.double { new.limit = limit }
+        if let longest = event["longest"]?.double { new.longest = longest }
         if let seconds = event["seconds"]?.double { new.since = Date.now - seconds }
         status = new
     }
@@ -392,12 +522,14 @@ final class RentedGPU {
     /// Deletes the pod. A running analysis goes on with the model on this Mac.
     func stop() {
         guard status != nil else { return }
+        next = nil
         status?.state = .ending
         Task { await end() }
     }
 
     /// The person stopped the analysis, and may have said whether the pod should wait for the next one.
     func runWasStopped(keepingPod: Bool? = nil) {
+        next = nil
         guard isUsedByRun else { return }
         if let keepingPod { staysAfterRun = keepingPod }
         if !staysAfterRun { stop() }
@@ -427,7 +559,7 @@ final class RentedGPU {
 
     /// What the engine notes down about the pod.
     private struct PodNote: Decodable {
-        var id: String?, gpu: String?, model: String?, price: Double?, limit: Double?, created: Double?, state: String?
+        var id: String?, gpu: String?, model: String?, price: Double?, limit: Double?, created: Double?, longest: Double?, state: String?
     }
 
     private var noteFile: URL? { model?.location.home.appending(path: "rented-pod.json") }
@@ -442,9 +574,9 @@ final class RentedGPU {
         isKept = true
         staysAfterRun = true
         status = Status(state: note.state == "ready" ? .ready : .starting, gpu: note.gpu ?? "", pod: note.id, model: note.model, price: note.price ?? 0,
-                        limit: note.limit ?? 0, since: note.created.map(Date.init(timeIntervalSince1970:)) ?? .now)
+                        limit: note.limit ?? 0, since: note.created.map(Date.init(timeIntervalSince1970:)) ?? .now, longest: note.longest)
         watching = Task {
-            await watch("resume", ["api_key": key, "pod_key": saved])
+            await watch(["resume"], ["api_key": key, "pod_key": saved])
             watching = nil
         }
     }
@@ -470,17 +602,12 @@ final class RentedGPU {
     nonisolated static func closeUpsPerImage(withFaces: Bool, withWhole: Bool = false) -> Int { 4 * 2 + 2 + (withFaces ? 3 : 0) + (withWhole ? 4 : 0) }
 
     /// Roughly what a run costs. The pod exists for as long as the run takes: about 15 seconds per image for the whole
-    /// picture on this Mac, 10 more to check the scene, or 5 in all when the pod does that too, and at worst 1.5 seconds more for each close-up. These are guesses.
-    nonisolated static func estimate(images: Int, withFaces: Bool, withWhole: Bool = false, checksScene: Bool = false, price: Double, limit: Double) -> ClosedRange<Double> {
+    /// picture on this Mac, 10 more to check the scene, or 5 in all when the pod does that too, and at worst 1.5 seconds more for each close-up. These are guesses, unless the `pace` was measured.
+    nonisolated static func estimate(images: Int, withFaces: Bool, withWhole: Bool = false, checksScene: Bool = false, pace: Double? = nil, price: Double, limit: Double) -> ClosedRange<Double> {
         let hourly = Double(images) / 3600 * price, here = checksScene && !withWhole ? 25.0 : 15
         let most = min(limit, hourly * (here + 1.5 * Double(closeUpsPerImage(withFaces: withFaces))))
-        return min(most, hourly * (withWhole ? 5 : here))...most
-    }
-
-    /// Hours a run needs at the very least, when that is more than the limits leave. Then this Mac has to do the rest.
-    nonisolated static func overrun(images: Int, withWhole: Bool, checksScene: Bool = false, price: Double, limit: Double, minutes: Double, used: Double) -> Double? {
-        let needed = Double(images) * (withWhole ? 5 : checksScene ? 25 : 15) / 3600, left = max(0, min(minutes / 60, price > 0 ? limit / price : .infinity) - used)
-        return needed > left ? needed : nil
+        let least = min(limit, hourly * (pace ?? (withWhole ? 5 : here)))
+        return least...max(least, most)
     }
 
     nonisolated static func money(_ amount: Double) -> String {

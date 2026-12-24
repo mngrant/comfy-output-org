@@ -93,6 +93,10 @@ struct ImageItem: Identifiable, Sendable, Equatable {
 
     /// When the run that analyzed this image began. Set by `AnalysisBatches` when the library is arranged.
     var batchStart: Double?
+    /// Shared by images that show one picture in several versions.
+    var versionSet: Int64?
+    /// Some image of that set has no decision yet. Set by `VersionSets` when the library is arranged.
+    var versionSetIsOpen = false
     /// `2026-12-22` in local time.
     var day = ""
     /// Lowercased bytes of everything the search field covers except the subject, which can be edited.
@@ -289,4 +293,6 @@ struct LibrarySnapshot: Sendable {
     var sourceDirs: [String] = []
     var settings: [String: String] = [:]
     var latestBatch: FileBatch?
+    /// Images that weren't compared with others yet. Nil when the library is from before versions, or nothing was looked at.
+    var notCompared: [Int64]?
 }

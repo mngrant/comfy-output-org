@@ -18,7 +18,7 @@ uv sync --python 3.12
 2. Choose your image folder (ComfyUI's output) and, for face swaps, your source photos (usually ComfyUI's input). Run the **Health Check** on the same screen, then press **Continue**.
 3. Press **Analyze All** or **Try 50 First** in the bar above your images. Try a small batch first and compare the grades with your own judgment.
 
-   While it works, press **Watch Live** to see each image as the vision model checks it: what it is looking at, what it says, and the grade. The queue there shows what comes next. Drag to reorder, or add more images from the grid with **Add to Analysis Queue**.
+   While it works, press **Watch Live** to see each image as the vision model checks it: what it is looking at, what it says, and the grade. The queue there shows what comes next. Drag to reorder, or add more images from the grid with **Add to Analysis Queue**. Images you have rejected wait at the end. When only those are left, a bar offers **Skip Rejects**; otherwise they are graded too.
 
    The queue is saved in your library all the time. After a stop, a quit or a crash, the bar at the bottom shows how many images are left. Press **Continue Analyzing** to go on.
 4. Mark images Keep (K) or Reject (X). After 20 or more, use **Calibrate** in Settings to tune the pass marks to your taste.
@@ -55,6 +55,17 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 - Likeness is graded only when the source photo is a certain match. Otherwise the app says why it was not graded.
 - Face embeddings are used in memory and never saved.
 
+## Recipes: delete the image, keep the way to make it
+Some images fail, but the idea is worth another try. A recipe keeps what you need for that: the complete ComfyUI workflow, the prompt and settings, the grade and what was wrong, and a small preview. It stays when you delete the image, empty the Trash or remove its folder.
+
+- **Save:** select images and press **S**. **R** rejects them and saves their recipes in one go. A bookmark marks images that have a recipe.
+- **Clean up:** **Move Rejects to Trash** offers **Save Recipes, Then Move to Trash**. An image goes only once its recipe is saved.
+- **Try again:** open **Recipes** in the sidebar. Note what to try next, copy the prompt, or drag the workflow into ComfyUI's window. Mark a recipe as done when you're finished with it.
+- **One recipe per workflow:** images that differ only in their seed share a recipe, which lists every seed. It shows the best graded image, or the one you saved last by hand.
+- **Images in iCloud:** the workflow is inside the file, so the app asks before it downloads anything, and removes the copy afterwards. You can also save the recipe without its workflow.
+
+Recipes are in the library, so they move with it and are encrypted with it. A workflow you copy, save or drag out is plain text. Source photos aren't part of a recipe, only their names.
+
 ## Moving the library
 The library holds your prompts, descriptions, grades, reviews, copies of your source photos and small previews of your images. To keep it somewhere else, open **Settings > Library**, choose **Move Library…** and pick a folder, a connected drive, or a disk image you have opened. The app copies the library into a folder named `Comfy Output Org Library`, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. The old copy then goes to the Trash, unless you untick that.
 
@@ -85,6 +96,16 @@ To see a source photo, select an image, or group by Source Image. **Show in Find
 
 Matched photos are copied to the `sources` folder next to the library file, so later cleanups do not break the match. In an encrypted library those copies are encrypted, so **Show in Finder** needs the original.
 
+## Versions of the same picture
+**Versions** in the sidebar puts images side by side that show the same picture: copies in other sizes, a small result and its upscaled or refined one, and the same workflow run on this Mac and in the cloud. The largest comes first, with its size and grade.
+
+- **Keep Largest, Reject the Others** decides one set. Command-K does the same for the selected images, and the bar above decides many sets at once, after asking. With equal sizes the better grade wins, then the newer image. Images you already marked stay as they are, unless you choose to replace earlier decisions. **Reject All** is in the menu beside it.
+- These are suggestions. Nothing is decided, moved or deleted by itself, and one Undo takes a decision back. Sets leave the list once every image in them is marked. **Options > Show Decided Sets** brings them back.
+- The first time, press **Find Versions**. After that it stays up to date when folders are read and when you open the list. It can run during an analysis.
+- What images show is compared, never their names. Results from one workflow with different seeds stay apart, unless the pictures are nearly the same. A strongly changed second pass can be missed, and two results that differ only in a detail can end up together, so look before you decide.
+- Images only in iCloud are compared by their saved previews. The list says how many have none yet, and offers to analyze or download those. Until an image was analyzed or downloaded its size isn't known, and then its set can't be decided by size.
+- For this the library keeps a very small, blurred copy of each image, also when saved previews are off. It is encrypted when the library is.
+
 ## Saved previews
 The app saves a small copy of each image, up to 1024 pixels, as you browse and analyze. The grid then shows it faster, and images that are only in iCloud show without fetching anything. The viewer still opens the original when it is on this Mac.
 
@@ -112,6 +133,7 @@ The first of these that gives a readable name. No face recognition or image anal
 | Library | `~/Library/Application Support/ImageOrg/library.sqlite` |
 | Moved library | `Comfy Output Org Library` in the folder you chose. `library.json` in the support folder says where |
 | Previews | `previews.noindex` next to the library file |
+| Recipes | Inside the library file |
 | Face models | `~/Library/Application Support/ImageOrg/models` |
 | Sidecars | Off for new libraries. When on, `IMAGE.png.imageorg.json` beside each image or in a hidden folder. These are plain text, and anyone who can open the folder can read them |
 | Design and contract | `docs/CONTRACT.md` |

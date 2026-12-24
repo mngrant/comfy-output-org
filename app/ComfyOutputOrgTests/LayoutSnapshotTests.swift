@@ -74,6 +74,7 @@ struct LayoutSnapshotTests {
         model.show(.smart(.recentlyAnalyzed))
         await model.settle()
         try await draw(RootView().environment(model), "recently-analyzed", dark: false)
+        try await drawVersions(library, model)
         model.show(.smart(.all))
         model.query.groups = [.subject, .model]
         model.query.scope = .smart(.cloudOnly)
@@ -87,6 +88,70 @@ struct LayoutSnapshotTests {
         try await draw(InspectorView().environment(model), "inspector", dark: false, size: CGSize(width: 310, height: 1000))
         try await draw(SidebarView().environment(model), "sidebar", dark: false, size: CGSize(width: 230, height: 620))
         try await draw(ArrangedNarrow().environment(model), "narrow", dark: false, size: CGSize(width: 440, height: 400))
+    }
+
+    @Test(.enabled(if: directory != nil)) func drawRecipes() async throws {
+        let (library, model) = try await filled()
+        defer { library.remove() }
+        do {
+            let db = try SQLiteConnection(path: library.database.path, create: true)
+            let prompts = ["Studio portrait, soft window light, 85mm lens, neutral background", "A lighthouse at dusk, long exposure, heavy clouds over the sea",
+                           "Product shot of a ceramic teapot on linen, top light", "Paper cut-out of a mountain village in winter"]
+            for id in 1...7 {
+                let hue = Double(id) / 7, picture = library.folder.appending(path: "recipe-\(id).jpg")
+                try Synthetic.write(picture, width: id % 3 == 0 ? 640 : 420, height: id % 3 == 0 ? 400 : 600,
+                                    left: CGColor(red: hue, green: 0.4, blue: 0.7, alpha: 1), right: CGColor(red: 0.9, green: hue, blue: 0.4, alpha: 1))
+                let workflow: SQLValue = id == 5 ? .null : .data(try (Data("{}".utf8) as NSData).compressed(using: .zlib) as Data)
+                let details = #"{"models":[{"kind":"lora","name":"film_grain_v3","strength":0.8}],"sources":[{"role":"face","filename":"Teal and orange.png"}],"issues":[{"category":"hands","severity":5,"description":"The left hand has six fingers."},{"category":"text","severity":2,"description":"The sign behind the subject can’t be read."}]}"#
+                try db.run("""
+                    INSERT INTO recipes (id, fingerprint, created_at, updated_at, state, note, filename, made_at, width, height, positive_prompt, negative_prompt, model_name, model_family,
+                                         seed, steps, cfg, sampler, scheduler, grade, letter, details, prompt_data, workflow_data, preview)
+                    VALUES (?1, ?1, 1, ?1, ?2, ?3, ?4, 1766000000, 1024, 1536, ?5, 'blurry, low quality', ?6, 'Flux', 123456789, 28, 3.5, 'euler', 'simple', ?7, ?8, ?9, ?10, ?10, ?11)
+                    """, [.int(Int64(id)), .text(id == 2 ? "done" : "try"), id % 2 == 1 ? .text("Same prompt with Qwen, and hands out of frame") : .null, .text("ComfyUI_0004\(id)_.png"),
+                          .text(prompts[id % 4]), .text(id % 2 == 0 ? "Flux 2 dev" : "Qwen Image Edit 2511"), .double(70 - Double(id) * 4), .text(id < 4 ? "D" : "F"),
+                          .text(details), workflow, .data(try Data(contentsOf: picture))])
+                try db.run("INSERT INTO recipe_images (recipe_id, image_id, is_shown, filename, seed, grade, letter, added_at) VALUES (?1, ?2, 1, ?3, 123456789, 62, 'D', 1)",
+                           [.int(Int64(id)), id < 4 || id == 7 ? .int(id == 7 ? 9 : Int64(id)) : .null, .text("ComfyUI_0004\(id)_.png")])
+            }
+            try db.execute("INSERT INTO recipe_images (recipe_id, filename, seed, grade, letter, added_at) VALUES (7, 'ComfyUI_00051_.png', 987654321, 55, 'F', 1)")
+        }
+        await model.reload()
+        try await draw(RootView().environment(model), "recipes-marks", dark: false)
+        model.show(.recipes)
+        await model.settle()
+        model.recipes.selection = [7]
+        model.recipes.message = Notice(text: "Saved 5 recipes from 12 images. 1 image had no readable workflow, so only what the library knows was saved for it.")
+        try await draw(RootView().environment(model), "recipes-light", dark: false)
+        model.recipes.message = nil
+        model.recipes.state = nil
+        try await draw(RootView().environment(model), "recipes-dark", dark: true)
+        try await draw(RecipeInspector().environment(model), "recipes-inspector", dark: false, size: CGSize(width: 310, height: 1250))
+        try await draw(SidebarView().environment(model), "recipes-sidebar", dark: false, size: CGSize(width: 230, height: 680))
+        try await draw(RecipesView().environment(model), "recipes-narrow", dark: false, size: CGSize(width: 440, height: 500))
+        model.recipes.selection = []
+        await model.recipes.delete(Array(1...7))
+        try await draw(RootView().environment(model), "recipes-empty", dark: false)
+        model.show(.smart(.all))
+        await model.settle()
+        model.openViewer(first)
+        try await draw(RootView().environment(model), "recipes-viewer", dark: false)
+    }
+
+    /// Three sets: sizes of one image, one with an unknown size, and one that is half decided.
+    private func drawVersions(_ library: TestLibrary, _ model: AppModel) async throws {
+        model.show(.smart(.versions))
+        await model.settle()
+        try await draw(RootView().environment(model), "versions-first", dark: false)
+        try SQLiteConnection(path: library.database.path, create: false).execute("""
+            INSERT INTO image_versions VALUES (1, 1), (4, 1), (5, 1), (2, 2), (7, 2), (3, 3), (6, 3);
+            INSERT INTO image_looks SELECT id, 1, mtime, 'file', NULL, 1, x'' FROM images WHERE id != 14;
+            UPDATE images SET width = 480 * (1 + id % 3), height = 640 * (1 + id % 3);
+            UPDATE images SET width = NULL WHERE id = 7;
+            """)
+        await model.reload()
+        await model.settle()
+        try await draw(RootView().environment(model), "versions", dark: false)
+        try await draw(ArrangedNarrow().environment(model), "versions-narrow", dark: true, size: CGSize(width: 560, height: 500))
     }
 
     @Test(.enabled(if: directory != nil)) func drawViewer() async throws {
@@ -143,6 +208,8 @@ struct LayoutSnapshotTests {
         while next.live?.issues.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
         next.openLive()
         try await draw(RootView().environment(next), "live-join", dark: false)
+        next.review(ReviewChange(decision: .reject), for: next.queue, named: "Reject")
+        try await draw(RootView().environment(next), "only-rejects", dark: false)
         try FileManager.default.removeItem(at: hold)
         while next.job != nil { try await Task.sleep(for: .milliseconds(50)) }
     }
@@ -236,6 +303,39 @@ struct LayoutSnapshotTests {
         try await draw(RootView().environment(renter), "rented-gpu-waiting", dark: false)
         try await draw(RemoteSettings().environment(renter), "rented-gpu-settings-waiting", dark: false, size: CGSize(width: 580, height: 1500))
         await renter.rented.end()
+
+        // A queue that needs longer than its pod may stay.
+        let long = try TestLibrary()
+        defer { long.remove() }
+        try long.create { db in
+            for id in 1...60 { try db.addImage(Int64(id)) }
+            try db.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_min_images', '2'), ('remote_whole', '1'), ('remote_max_minutes', '10'), ('app_gpu_pace_whole', '20')")
+        }
+        try long.writeEngine(RentedGPUTests.engine)
+        try Data((event(#""kind":"open","model":"qwen3.8:27b-mxfp8""#) + event(#""kind":"plan","faces":[],"hands":[],"crops":[]"#) + event(#""kind":"look","step":1"#)).utf8)
+            .write(to: long.folder.appending(path: "live.txt"))
+        FileManager.default.createFile(atPath: long.folder.appending(path: "hold").path, contents: nil)
+        let late = long.model(keys: MemoryKeyStore("key"))
+        await late.start()
+        late.analyze(Array(1...60))
+        while late.rented.question == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let question = try #require(late.rented.question)
+        try await draw(Text(RentedGPUQuestion.text(question, late)).padding(), "gpu-question", dark: false, size: CGSize(width: 440, height: 420))
+        late.rented.answer(question, useGPU: true)
+        while late.rented.status?.state != .ready || late.live?.current == nil { try await Task.sleep(for: .milliseconds(20)) }
+        // Bars with see-through backgrounds don't draw inside the full window.
+        let bars = VStack(spacing: 0) { RentedGPUPanel().frame(width: 330); Spacer(); RentedGPUBadge(); GPUTimeBar(); StatusBar() }
+            .background(Color(nsColor: .windowBackgroundColor)).environment(late)
+        try await draw(bars, "gpu-too-short", dark: false, size: CGSize(width: 1000, height: 640))
+        guard case .short(_, let terms) = late.rented.outlook() else { throw CancellationError() }
+        late.rented.rentAnother(terms)
+        try await draw(bars, "gpu-another-planned", dark: true, size: CGSize(width: 1000, height: 640))
+        late.rented.dontRentAnother()
+        FileManager.default.createFile(atPath: long.folder.appending(path: "times-up").path, contents: nil)
+        while !late.rented.isTimeUp { try await Task.sleep(for: .milliseconds(20)) }
+        try await draw(bars, "gpu-time-up", dark: false, size: CGSize(width: 1000, height: 640))
+        try FileManager.default.removeItem(at: long.folder.appending(path: "hold"))
+        while late.job != nil { try await Task.sleep(for: .milliseconds(20)) }
 
         let empty = try TestLibrary()
         defer { empty.remove() }

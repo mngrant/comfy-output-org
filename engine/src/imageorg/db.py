@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from sqlcipher3 import dbapi2 as sqlite3
@@ -53,9 +54,10 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     if version > SCHEMA_VERSION:
         raise EngineError("This library was made by a newer version of Comfy Output Org. Update the app to open it.")
     # Tables added since version 1 only need creating, and everything in the script is "IF NOT EXISTS".
-    complete = version and conn.execute("SELECT 1 FROM sqlite_master WHERE name='source_files'").fetchone()
-    if not complete:
-        conn.executescript(Path(__file__).with_name("schema.sql").read_text())
+    schema = Path(__file__).with_name("schema.sql").read_text()
+    there = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not version or not set(re.findall(r"^CREATE TABLE IF NOT EXISTS (\w+)", schema, re.M)) <= there:
+        conn.executescript(schema)
         if not version:  # sidecars are plain text beside the images, so new libraries start without them
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES ('sidecar_location', 'off')")
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")

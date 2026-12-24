@@ -120,7 +120,7 @@ private struct LiveQueue: View {
             HStack {
                 Text(model.queue.isEmpty ? "Nothing else is waiting" : "Up Next: \(model.queue.count.formatted())").font(.headline)
                 if !model.queue.isEmpty {
-                    Text(AppModel.analysisTime(model.queue.count, checksScene: model.checksScene)).foregroundStyle(.secondary)
+                    Text(model.rented.timeLeft().map { "about \(RentedGPU.time($0))" } ?? "").foregroundStyle(.secondary)
                     Spacer()
                     Button("Remove All") { model.removeFromQueue(model.queue) }
                         .controlSize(.small)
@@ -163,7 +163,9 @@ private struct LiveQueue: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.filename).lineLimit(1).truncationMode(.middle)
-                if let subject = item.effectiveSubject {
+                if item.review.decision == .reject {
+                    Label("Rejected, so it comes last", systemImage: "xmark.circle.fill").labelStyle(.titleAndIcon).font(.caption).foregroundStyle(.red)
+                } else if let subject = item.effectiveSubject {
                     Text(subject).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }

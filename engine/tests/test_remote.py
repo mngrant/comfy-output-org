@@ -814,6 +814,41 @@ def test_the_limits_go_on_counting_over_launches(runpod):
     assert rent(resume=True, stop_after=5)["ended"] == "The spending limit was reached." and deleted(runpod)
 
 
+def test_one_pod_can_have_limits_of_its_own(runpod, conn, events):
+    """What the person agreed to for one long run. The settings stay, and the pod keeps its limits over launches."""
+    conn.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_keep_minutes', '10')")
+    where = conn.execute("PRAGMA database_list").fetchone()["file"]
+    with standard_input({"api_key": API_KEY, "pod_key": POD_KEY}) as app, open(os.devnull) as nothing:
+        threading.Timer(0.5, os.dup2, (nothing.fileno(), app)).start()  # the app is gone
+        assert cli.main(["--db", where, "remote", "run", "--minutes", "180", "--spend", "2.50"]) == 0
+    note, heard = remote.read_note(), events()
+    assert note["limit"] == 2.5 and note["longest"] == 10800 and heard[-1]["ended"] == "kept" and not heard[-1]["limit"]
+    assert abs(float(runpod.calls("POST", "/api/pods")[0][3]["env"]["CLOSE_UPS_LIFETIME_SECONDS"]) - 10800) < 1
+    assert dict(conn.execute("SELECT key, value FROM settings WHERE key LIKE 'remote_max%' OR key LIKE 'remote_spend%'")) == {}
+    result = rent(resume=True, stop_after=0.5)
+    assert result["ended"] == "stopped" and not result["limit"]
+    assert all(e["longest"] == 10800 and e["limit"] == 2.5 for e in events() if e["state"] in ("starting", "ready"))
+    for bad in (["--minutes", "721"], ["--spend", "501"], ["--minutes", "nan"], ["--spend", ""]):
+        with standard_input({"api_key": API_KEY, "pod_key": POD_KEY}):
+            assert cli.main(["--db", where, "remote", "run", *bad]) == 1
+        assert "usable number" in events()[-1]["message"]
+    assert deleted(runpod) and len(runpod.calls("POST", "/api/pods")) == 1
+
+
+@pytest.mark.parametrize("spend, longest, age, why, limit", [
+    ("10", 3600, 3580, "The maximum time was reached.", True), ("0.82", 7200, 3580, "The spending limit was reached.", True),
+    ("10", 3600, 1800, "The rented GPU ended by itself.", False)])
+def test_a_pod_that_ends_just_before_its_limit_met_the_limit(runpod, spend, longest, age, why, limit, monkeypatch):
+    """Its own clock and Runpod's may be a few seconds ahead. The app may rent another only after a limit."""
+    rent({**KEEP, "remote_spend_limit": spend, "remote_max_minutes": str(longest // 60)}, close_after=0.3)
+    note = remote.read_note()
+    rental._write_note({**note, "created": note["created"] - age})
+    monkeypatch.setattr(rental, "_unusable", lambda *_: None)  # it was still there when we looked
+    runpod.pods.clear()
+    result = rent(resume=True, stop_after=5)
+    assert result["ended"] == why and result["limit"] is limit
+
+
 def test_nothing_to_pick_up(runpod):
     assert rent(resume=True, stop_after=5)["ended"] == "none" and not runpod.log
 
