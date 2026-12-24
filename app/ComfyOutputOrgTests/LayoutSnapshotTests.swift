@@ -237,6 +237,39 @@ struct LayoutSnapshotTests {
         try await draw(RemoteSettings().environment(renter), "rented-gpu-settings-waiting", dark: false, size: CGSize(width: 580, height: 1500))
         await renter.rented.end()
 
+        // A queue that needs longer than its pod may stay.
+        let long = try TestLibrary()
+        defer { long.remove() }
+        try long.create { db in
+            for id in 1...60 { try db.addImage(Int64(id)) }
+            try db.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_min_images', '2'), ('remote_whole', '1'), ('remote_max_minutes', '10'), ('app_gpu_pace_whole', '20')")
+        }
+        try long.writeEngine(RentedGPUTests.engine)
+        try Data((event(#""kind":"open","model":"qwen3.8:27b-mxfp8""#) + event(#""kind":"plan","faces":[],"hands":[],"crops":[]"#) + event(#""kind":"look","step":1"#)).utf8)
+            .write(to: long.folder.appending(path: "live.txt"))
+        FileManager.default.createFile(atPath: long.folder.appending(path: "hold").path, contents: nil)
+        let late = long.model(keys: MemoryKeyStore("key"))
+        await late.start()
+        late.analyze(Array(1...60))
+        while late.rented.question == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let question = try #require(late.rented.question)
+        try await draw(Text(RentedGPUQuestion.text(question, late)).padding(), "gpu-question", dark: false, size: CGSize(width: 440, height: 420))
+        late.rented.answer(question, useGPU: true)
+        while late.rented.status?.state != .ready || late.live?.current == nil { try await Task.sleep(for: .milliseconds(20)) }
+        // Bars with see-through backgrounds don't draw inside the full window.
+        let bars = VStack(spacing: 0) { RentedGPUPanel().frame(width: 330); Spacer(); RentedGPUBadge(); GPUTimeBar(); StatusBar() }
+            .background(Color(nsColor: .windowBackgroundColor)).environment(late)
+        try await draw(bars, "gpu-too-short", dark: false, size: CGSize(width: 1000, height: 640))
+        guard case .short(_, let terms) = late.rented.outlook() else { throw CancellationError() }
+        late.rented.rentAnother(terms)
+        try await draw(bars, "gpu-another-planned", dark: true, size: CGSize(width: 1000, height: 640))
+        late.rented.dontRentAnother()
+        FileManager.default.createFile(atPath: long.folder.appending(path: "times-up").path, contents: nil)
+        while !late.rented.isTimeUp { try await Task.sleep(for: .milliseconds(20)) }
+        try await draw(bars, "gpu-time-up", dark: false, size: CGSize(width: 1000, height: 640))
+        try FileManager.default.removeItem(at: long.folder.appending(path: "hold"))
+        while late.job != nil { try await Task.sleep(for: .milliseconds(20)) }
+
         let empty = try TestLibrary()
         defer { empty.remove() }
         try empty.create { try $0.execute("DELETE FROM roots") }

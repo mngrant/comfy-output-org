@@ -245,6 +245,8 @@ def cmd_remote(conn, a) -> dict:
         return rental.check(key["api_key"], settings)
     if settings["remote_enabled"] != "1":
         raise EngineError("Using a rented GPU is turned off in Settings.")
+    # What the person agreed to for this one pod. The same highest values apply.
+    settings.update({k: v for k, v in (("remote_max_minutes", a.minutes), ("remote_spend_limit", a.spend)) if v is not None})
     return rental.rent(key["api_key"], key.get("pod_key", ""), settings, stopped)
 
 
@@ -380,7 +382,10 @@ def parser() -> argparse.ArgumentParser:
     q.add_argument("--limit", type=int)
     q.add_argument("--wait", action="store_true", help="with --follow: images in the list that are only in iCloud are on their way, so wait until they arrive or are taken out of the list")
     q.add_argument("--remote", metavar="IDS_FILE", help="only for these images, close-ups may go to the rented GPU; the pod's key comes on standard input")
-    add("remote", help="rent, delete or check a GPU on Runpod; keys come on standard input").add_argument("action", choices=("run", "resume", "stop", "check"))
+    q = add("remote", help="rent, delete or check a GPU on Runpod; keys come on standard input")
+    q.add_argument("action", choices=("run", "resume", "stop", "check"))
+    q.add_argument("--minutes", help="with run: the longest time for this pod, instead of the setting")
+    q.add_argument("--spend", help="with run: the most to spend on this pod in US dollars, instead of the setting")
     q = add("plan")
     q.add_argument("--template", required=True)
     q.add_argument("--dest", required=True)

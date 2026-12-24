@@ -36,6 +36,8 @@ _PAUSE = 0.5  # doubles with every try
 _GONE = ("TERMINATED",)
 _WEIGHTS = "/weights"
 _KEPT = "kept"
+_MONEY_UP, _TIME_UP = "The spending limit was reached.", "The maximum time was reached."
+_JUST_BEFORE = 60  # Runpod and the pod count the time themselves, and may be a little ahead of this Mac
 
 
 def _number(settings: dict, key: str, low: float, high: float) -> float:
@@ -300,7 +302,7 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
                 _write_note(note)
                 price = note["price"] = max(price, float(pod.get("cost") or 0))
                 _write_note(note)
-                _tell(state="starting", pod=note["id"], model=note["model"], gpu=note["gpu"], price=price, limit=limit, cost=0.0, seconds=0, step=STEPS[0])
+                _tell(state="starting", pod=note["id"], model=note["model"], gpu=note["gpu"], price=price, limit=limit, longest=longest, cost=0.0, seconds=0, step=STEPS[0])
                 if price > most:
                     failure = RemoteProblem(f"Runpod wanted ${price:.2f} an hour, more than your limit, so the pod was deleted again.")
                 else:
@@ -316,8 +318,20 @@ def rent(key: str, pod_key: str, settings: dict, stopped: Callable[[], bool]) ->
             cost = (time.monotonic() - started) / 3600 * price if note["id"] else 0.0
         if failure:
             raise failure
-        _tell(state=_KEPT if why == _KEPT else "ended", gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), message=why)
-        return {"ended": why, "cost": round(cost, 4)}
+        _tell(state=_KEPT if why == _KEPT else "ended", gpu=note.get("gpu"), price=price, limit=limit, cost=round(cost, 4), message=why)
+        return _ended(why, round(cost, 4))
+
+
+def _ended(why: str, cost: float) -> dict:
+    """`limit` tells the app that nothing went wrong: the pod's time or money was used up."""
+    return {"ended": why, "cost": cost, "limit": why in (_MONEY_UP, _TIME_UP)}
+
+
+def _limit_met(note: dict, seconds: float) -> str | None:
+    paid = note["limit"] / note["price"] * 3600 if note["price"] else float("inf")
+    if seconds < min(paid, note["longest"]) - _JUST_BEFORE:
+        return None
+    return _MONEY_UP if paid < note["longest"] else _TIME_UP
 
 
 def _cost(note: dict, started: float) -> float:
@@ -330,7 +344,7 @@ def resume(key: str, pod_key: str, stopped: Callable[[], bool]) -> dict:
     with _only_one(60), _plainly():
         note = read_note()
         if not note:
-            return {"ended": "none", "cost": 0.0}
+            return _ended("none", 0.0)
         started = time.monotonic() - max(0.0, time.time() - float(note.get("created") or 0))
         why = _KEPT
         try:
@@ -342,7 +356,7 @@ def resume(key: str, pod_key: str, stopped: Callable[[], bool]) -> dict:
             if why != _KEPT:
                 _tell(state="ending", gpu=note.get("gpu"))
                 delete(key, note)
-        result = {"ended": why, "cost": _cost(note, started)}
+        result = _ended(why, _cost(note, started))
         _tell(state=why if why == _KEPT else "ended", gpu=note["gpu"], cost=result["cost"], message=why)
         return result
 
@@ -374,9 +388,9 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, watch: _Watc
         seconds = time.monotonic() - started
         cost = seconds / 3600 * price
         if cost + price * (POLL + 10) / 3600 >= limit:  # deleting takes a moment too
-            return "The spending limit was reached."
+            return _MONEY_UP
         if seconds > note["longest"]:
-            return "The maximum time was reached."
+            return _TIME_UP
         if not ready and seconds > START_LIMIT:
             return "The rented GPU did not start in time."
         try:
@@ -399,12 +413,12 @@ def _look_after(key: str, pod_key: str, note: dict, started: float, watch: _Watc
             with contextlib.suppress(RemoteProblem):
                 pod = _look(key, note["id"])
                 if pod is None or pod.get("status") in ("EXITED", "ERROR"):
-                    return "The rented GPU ended by itself."
+                    return _limit_met(note, seconds) or "The rented GPU ended by itself."
             if not heard and note.get("compact") and seconds > UNPACK_LIMIT:
                 return "Runpod could not start the smaller server software. Choose the standard one in Settings > Rented GPU > Advanced."
             if ready and silent * POLL > 60:
-                return "The rented GPU stopped answering."
-        _tell(state="ready" if ready else "starting", pod=note["id"], model=note["model"], gpu=note["gpu"], price=price, limit=limit, cost=round(cost, 4), seconds=round(seconds),
+                return _limit_met(note, seconds) or "The rented GPU stopped answering."
+        _tell(state="ready" if ready else "starting", pod=note["id"], model=note["model"], gpu=note["gpu"], price=price, limit=limit, longest=note["longest"], cost=round(cost, 4), seconds=round(seconds),
               **({"left": round(left)} if ready and left is not None else {} if ready else {"step": step}))
         watch.sleep(POLL)
     return _KEPT if watch.lost and note["keep"] else "stopped"

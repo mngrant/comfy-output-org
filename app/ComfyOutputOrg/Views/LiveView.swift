@@ -120,7 +120,7 @@ private struct LiveQueue: View {
             HStack {
                 Text(model.queue.isEmpty ? "Nothing else is waiting" : "Up Next: \(model.queue.count.formatted())").font(.headline)
                 if !model.queue.isEmpty {
-                    Text(AppModel.analysisTime(model.queue.count, checksScene: model.checksScene)).foregroundStyle(.secondary)
+                    Text(model.rented.timeLeft().map { "about \(RentedGPU.time($0))" } ?? "").foregroundStyle(.secondary)
                     Spacer()
                     Button("Remove All") { model.removeFromQueue(model.queue) }
                         .controlSize(.small)
