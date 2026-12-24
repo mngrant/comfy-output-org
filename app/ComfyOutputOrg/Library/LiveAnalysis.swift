@@ -69,6 +69,11 @@ struct LiveAnalysis: Sendable, Equatable {
                     places.append(nil)
                     continue
                 }
+                if name == "fit" {
+                    titles.append("Check whether the face fits the picture")
+                    places.append(Self.box(crop["box"]))
+                    continue
+                }
                 let part = ["face", "mouth"].contains(name) ? name : "hand"
                 seen[part, default: 0] += 1
                 let several = crops.count { $0["part"]?.string == crop["part"]?.string } > 1

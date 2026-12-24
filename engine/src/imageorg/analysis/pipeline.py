@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 
 from .. import __version__
 from ..common import DEFAULTS, EngineError
-from . import findings, grading, judge, likeness, ollama, prompts, remote, vision
+from . import findings, grading, grain, judge, likeness, ollama, prompts, remote, vision
 from .images import CROP_SIDE, Box, ImageProblem, View, clamp_box, covered, crop, fit, iou, jpeg, load_rgb, sharpness
 from .people import People, face_frame
 
@@ -25,6 +25,7 @@ _MAX_FACES = 3
 _MAX_HANDS = 4
 _MIN_FACE_PX = 24
 _MIN_HAND_PX = 16
+_MIN_FIT_PX = 64
 _MAX_MOUTHS = 2
 _MIN_MOUTH_PX = 60  # across; in smaller ones even good teeth run together
 _BLURRY = 40.0  # sharpness below this: even the sharpest parts are soft
@@ -42,6 +43,7 @@ class Prepared:
     face_seen: bool
     frames: list[tuple[str, Box]]
     hand_checks: dict[Box, Future]  # those that are done ahead
+    grain: dict | None  # of the main face, see `_fit`
 
 
 # Finding faces and comparing them happens in two threads when images are prepared ahead.
@@ -62,7 +64,8 @@ def _prepare(image, quick: bool, away: remote.Sending | None, here: Callable[[Vi
         if not any(iou(face.box, f.box) > 0.2 or covered(face.box, f.box) > 0.6 for f in seen.faces):
             seen.faces.append(vision.Face(face.box, round(face.confidence, 4)))
     seen.faces.sort(key=lambda f: f.box[2] * f.box[3], reverse=True)
-    frames = [] if quick else [*([("scene", _WHOLE)] if scene else []), *choose_crops(seen, im)]
+    fit, measured = _fit(image, im, seen, bool(away and away.whole)) if scene and not quick else ([], None)
+    frames = [] if quick else [*([("scene", _WHOLE)] if scene else []), *fit, *choose_crops(seen, im)]
     hand_checks = {}
     if away:
         def second_look(answer: dict) -> View | None:
@@ -72,7 +75,7 @@ def _prepare(image, quick: bool, away: remote.Sending | None, here: Callable[[Vi
         away.start(([_whole_view(im, image["is_composite"])] if away.whole else []) + views, [f.box for f in seen.faces], here, second_look)
         if check_hand:
             hand_checks = {view.frame: check_hand(view) for view in views if view.name == "closer"}
-    return Prepared(im, seen, faces, face_seen, frames, hand_checks)
+    return Prepared(im, seen, faces, face_seen, frames, hand_checks, measured)
 
 
 class Ahead:
@@ -221,6 +224,8 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         say(kind="look", step=step)
         record = {"kind": kind, "box": [round(v, 5) for v in frame]}
         raw["crops"].append(record)
+        if kind == "fit":
+            record["grain"] = ready.grain
         # When this Mac would have to ask, a drawing isn't worth ten seconds: its look is a choice.
         if kind == "scene" and answer.get("style") in ("illustration", "graphic") and not (away and away.whole):
             say(kind="note", text="Not a photo, so its look counts as a choice.")
@@ -305,7 +310,7 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
     record["answer"] = look(wide, _listener(tell, categories, f"vlm:{kind}", frame))
     record["enlarged"] = round(wide.factor, 2)
     # A rented GPU is never told the prompt. If that may have asked for this look, the model here decides with it.
-    if kind == "scene" and record["answer"].get("issues") and prompts.may_want_unreal(prompt) and record.get("checks", [{}])[-1].get("on") == "runpod":
+    if (record["answer"].get("issues") if kind == "scene" else kind == "fit" and findings.fit_issues(record)) and prompts.may_want_unreal(prompt) and record.get("checks", [{}])[-1].get("on") == "runpod":
         if tell:
             tell(kind="again", text="The prompt may have asked for this look. Prompts stay on this Mac, so it checks that here.")
         record["checks"].append({"view": "prompt", "on": "mac", "sent": False})
@@ -327,13 +332,29 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
             record["again"] = look(closer[0], None)
         except ollama.BadReply:
             pass  # the first look stands
-    found = findings.close_up_issues(kind, record, categories)[0]
+    found = findings.fit_issues(record) if kind == "fit" else findings.close_up_issues(kind, record, categories)[0]
+    if kind == "fit" and tell:
+        for issue in found:
+            tell(kind="found", issue=issue)
     if kind == "hand" and tell and "again" in record and "judge" not in record:
         alone = findings.close_up_issues(kind, {k: v for k, v in record.items() if k != "again"}, categories)[0]
         if findings.serious(found) or findings.serious(alone):
             both = any(i["severity"] >= 4 for i in found)
             tell(kind="note", text="Both views show a problem." if both else "Only a possible problem, so this asks for a look.")
     return found
+
+
+def _fit(image, im: Image.Image, seen: vision.Detections, sent: bool) -> tuple[list[tuple[str, Box]], dict | None]:
+    """The main person, to compare the face with the rest, and the measured grain of that face. A rented GPU does this within
+    a second. On this Mac it takes about five, so there it needs a reason: the workflow transfers a face, or the grain differs."""
+    face = max((f.box for f in seen.faces), key=lambda b: b[2] * b[3], default=None)
+    if not face or image["is_composite"] or min(face[2] * im.width, face[3] * im.height) < _MIN_FIT_PX:
+        return [], None
+    x, y, w, h = face
+    found = grain.compare(im, face)
+    measured = found and {"box": [round(v, 5) for v in face], **found}
+    wanted = sent or image["has_likeness_transfer"] or grain.differs(found)
+    return ([("fit", clamp_box(x - 1.1 * w, y - 0.7 * h, 3.2 * w, 3.4 * h))] if wanted else []), measured
 
 
 def choose_crops(seen: vision.Detections, im: Image.Image) -> list[tuple[str, Box]]:

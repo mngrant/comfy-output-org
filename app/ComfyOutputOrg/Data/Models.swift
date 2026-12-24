@@ -226,10 +226,10 @@ struct CloseUpPlace: Sendable, Equatable {
     /// Nil when nothing is recorded.
     static func summary(_ places: [CloseUpPlace]) -> String? {
         func list(_ some: [CloseUpPlace]) -> String {
-            [("full", "whole image"), ("face", "face"), ("mouth", "mouth"), ("hand", "view of hands")].compactMap { kind, name in
+            [("full", "whole image"), ("face", "face"), ("fit", "person"), ("mouth", "mouth"), ("hand", "view of hands")].compactMap { kind, name in
                 let n = some.count { $0.kind == kind || kind == "full" && $0.kind == "scene" }
                 if kind == "full", n > 0 { return "the whole image" }  // a second look shows the same picture
-                return n == 0 ? nil : AppModel.count(n, name, plural: kind == "hand" ? "views of hands" : nil)
+                return n == 0 ? nil : AppModel.count(n, name, plural: ["hand": "views of hands", "fit": "people"][kind])
             }.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
         }
         let away = places.filter { $0.place == .rentedGPU }, here = places.filter { $0.place == .thisMac }

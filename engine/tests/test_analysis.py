@@ -11,7 +11,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
 import imageorg
-from imageorg.analysis import analyze_image, doctor_checks, facemodels, findings, grading, judge, likeness, list_vision_models
+from imageorg.analysis import analyze_image, doctor_checks, facemodels, findings, grading, grain, judge, likeness, list_vision_models
 from imageorg.analysis import ollama, pipeline, preflight, prompts, vision
 from imageorg.analysis.images import ImageProblem, View, clamp_box, from_crop, load_rgb, sharpness
 from imageorg.common import DEFAULTS, EngineError
@@ -824,6 +824,65 @@ def test_one_flaw_seen_twice_counts_once_and_bystanders_count_little():
     look["answer"] = scene(issue("skin", 4, 0.9, (0, 0, 50, 50), "The people in the background have waxy skin."))
     assert [i["severity"] for i in findings.combine(CLEAN, [look], prompts.CATEGORIES)[0]] == [2]
     assert findings.combine(CLEAN, [{"kind": "scene", "box": [0, 0, 1, 1]}], prompts.CATEGORIES)[0] == []  # not asked, or no answer
+
+
+# ---- does the face fit the picture? ----
+
+HEAD = (0.4, 0.2, 0.2, 0.3)
+
+
+def person(face_grain, grain_around):
+    """An even gray picture, 1000 by 800, with its own grain in the face and around it."""
+    rng = np.random.default_rng(1)
+    pixels = 130 + rng.normal(0, grain_around, (800, 1000))
+    pixels[160:400, 400:600] = 170 + rng.normal(0, face_grain, (240, 200))
+    return Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8)).convert("RGB")
+
+
+@pytest.mark.parametrize("face,around,word", [(1, 9, "smoother"), (12, 1, "grainier"), (9, 9, None), (0.5, 0.5, None), (1, 1.6, None), (4, 1, None)])
+def test_grain_that_stops_at_the_face_is_measured(face, around, word):
+    text = grain.differs(grain.compare(person(face, around), HEAD))
+    assert word in text if word else text is None
+
+
+def test_grain_is_only_compared_where_there_is_enough_to_see():
+    assert grain.compare(person(1, 9), (0.4, 0.2, 0.05, 0.05)) is None
+    assert grain.compare(Image.new("RGB", (1000, 800), "black"), HEAD) is None and grain.differs(None) is None
+
+
+def fit(fits, *differences):
+    return {"face_color": "pale", "neck_color": "tan", "face_light": "soft", "body_light": "hard", "face_detail": "smooth", "body_detail": "grainy",
+            "edge": "a hard line", "differences": list(differences), "fits": fits}
+
+
+@pytest.mark.parametrize("answer,measured,severity,detector", [
+    (fit(95), None, None, None), (fit(95, "light"), None, None, None), (fit(20), None, None, None),  # it has to say what differs
+    (fit(35, "edge"), None, 2, "vlm:fit"), (fit(35, "edge", "color"), None, 3, "vlm:fit"), (fit(10, "edge"), None, 3, "vlm:fit"),
+    (fit(35, "edge"), {"face": 1, "around": 7}, 3, "vlm:fit"), (fit(95), {"face": 1, "around": 7}, 2, "vision"), (None, {"face": 1, "around": 7}, 2, "vision"),
+    ({"fits": "low", "differences": 4}, None, None, None),
+])
+def test_a_face_that_does_not_fit_asks_for_a_look(answer, measured, severity, detector):
+    record = {"kind": "fit", "box": [0.1, 0, 0.8, 0.9], "answer": answer, "grain": measured and {"box": list(HEAD), **measured}}
+    found = findings.combine(CLEAN, [record], prompts.CATEGORIES, [HEAD])[0]
+    assert [(i["category"], i["severity"], i["detector"]) for i in found] == ([("seam", severity, detector)] if severity else [])
+    if found:
+        assert grading.grade(found, SETTINGS, "pass")["verdict"] == ("review" if severity == 3 else "pass")  # never "fail"
+
+
+@pytest.mark.parametrize("transfer,image,sheet,asked", [
+    (1, (9, 9), 0, True), (0, (9, 9), 0, False), (0, (1, 9), 0, True), (1, (1, 9), 1, False),
+])
+def test_this_mac_compares_the_face_only_with_a_reason(conn, tmp_path, fake, monkeypatch, transfer, image, sheet, asked):
+    monkeypatch.setattr(vision, "detect", lambda im: vision.Detections(faces=[vision.Face(HEAD, 0.9)]))
+    monkeypatch.setattr(pipeline, "choose_crops", lambda seen, im: [])
+    path = tmp_path / "person.png"
+    person(*image).save(path)
+    fake.replies = [{**CLEAN, "style": "photo"}, scene(), fit(10, "color", "edge")]
+    result = analyze_image(conn, add(conn, path, has_likeness_transfer=transfer, is_composite=sheet), LOOKING)
+    raw = json.loads(result["analysis"]["raw_json"])
+    assert [c["kind"] for c in raw["crops"]] == ["scene"] + ["fit"] * asked and len(fake.chats) == 2 + asked
+    assert [i["detector"] for i in result["issues"] if i["category"] == "seam"] == ["vlm:fit"] * asked
+    assert findings.combine(raw["full"], raw["crops"], prompts.CATEGORIES, [HEAD])[0] == [i for i in result["issues"] if i["category"] != "blur"]
 
 
 @pytest.mark.parametrize("prompt,maybe", [

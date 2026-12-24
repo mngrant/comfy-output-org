@@ -5,7 +5,7 @@ import math
 import re
 from collections.abc import Iterable
 
-from . import judge
+from . import grain, judge
 from .images import Box, clamp_box, covered, from_crop, iou
 from .people import People
 
@@ -227,6 +227,25 @@ def drop_enlarged_skin(found: list[Issue], enlarged: float) -> tuple[list[Issue]
     return [i for i in found if i not in away], away
 
 
+_FOREIGN = 40  # of 100, how likely the model finds it that face and body were made together. Untouched photos get 95 and more
+
+
+def fit_issues(record: dict) -> list[Issue]:
+    """Whether the main face looks put in from another picture: what the model saw when it compared both sides, and the
+    measured grain. That is worth a look and never fails an image by itself."""
+    answer, measured = record.get("answer") if isinstance(record.get("answer"), dict) else {}, record.get("grain")
+    fits, differences = _finite(answer.get("fits")), answer.get("differences")
+    count = len(differences) if isinstance(differences, list) else 0
+    text, box = grain.differs(measured), tuple(measured["box"] if measured else record["box"])
+    if fits is not None and fits <= _FOREIGN and count:
+        plain = bool(text) or count >= 2 or fits <= 25
+        return [make_issue("seam", 3 if plain else 2, 0.9 if plain else 0.6, _FOREIGN_FACE + (f" {text}" if text else ""), "vlm:fit", box)]
+    return [make_issue("seam", 2, 0.6, text, "vision", box)] if text else []
+
+
+_FOREIGN_FACE = "The face looks put in from another picture: it does not go with the neck, hair or light around it."
+
+
 def good_teeth(answer: dict) -> bool:
     mouth = answer.get("mouth")
     return isinstance(mouth, dict) and all(mouth.get(k) is True for k in ("teeth_visible", "separate", "regular"))
@@ -295,11 +314,14 @@ def combine(full_answer: dict, records: list[dict], categories: dict[str, tuple[
         full = [_soften(i, 2) if needs_second_look(i) else i for i in full]
     crops, hands, mouths, dropped = [], [], [], []
     scenery = lambda i: people.is_about_bystander(i["description"], box_of(i))
+    for r in records:
+        if r["kind"] == "fit":
+            full += fit_issues(r)
     for r in records:  # the look of the whole scene is another question about the whole image, not a close-up that could overrule it
         if r["kind"] == "scene" and isinstance(r.get("answer"), dict):
             full += [{**i, "severity": min(i["severity"], 2)} if scenery(i) else i for i in parse_issues(r["answer"], categories["scene"], "vlm:scene")]
     for r in records:
-        if r["kind"] == "scene" or not isinstance(r.get("answer"), dict) or people.is_bystander_crop(r["kind"], tuple(r["box"])):
+        if r["kind"] in ("scene", "fit") or not isinstance(r.get("answer"), dict) or people.is_bystander_crop(r["kind"], tuple(r["box"])):
             continue
         frame = tuple(r["box"])
         found, away = close_up_issues(r["kind"], r, categories[r["kind"]])

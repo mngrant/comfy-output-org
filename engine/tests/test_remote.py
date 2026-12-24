@@ -1485,6 +1485,34 @@ def test_the_scene_is_prepared_ahead_too(conn, image, images, runpod, ollama, tm
     assert asked_kinds(runpod).count("scene") == 6 and len(runpod.asked) == 6 * 8
 
 
+FIT = {"face_color": "pale", "neck_color": "tan", "face_light": "soft", "body_light": "hard", "face_detail": "smooth", "body_detail": "grainy",
+       "edge": "a hard line", "differences": ["color", "edge"], "fits": 10}
+
+
+@pytest.mark.parametrize("prompt,stays", [("a doll's head on a robot", True), ("a woman on a beach", False)])
+def test_the_main_person_goes_only_with_whole_images(conn, image, runpod, ollama, monkeypatch, prompt, stays):
+    monkeypatch.setattr(vision, "detect", lambda im: vision.Detections(faces=[vision.Face((0.3, 0.2, 0.3, 0.4), 0.9)]))
+    monkeypatch.setattr(pipeline, "_fit", lambda image, im, seen, sent: ([("fit", (0.0, 0.0, 0.9, 1.0))], None))
+    pod_is(runpod)
+    runpod.answers["fit"] = FIT
+    ollama.replies = [{**CLEAN, "style": "photo"}, SCENE, FIT]
+    conn.execute("UPDATE images SET positive_prompt=?", (prompt,))
+    row = conn.execute("SELECT * FROM images").fetchone()
+    result, seen, _ = analyze(conn, row, {**SETTINGS, "scene_check": "1", "remote_faces": "1"})
+    assert "fit" not in asked_kinds(runpod) and [i["detector"] for i in result["issues"]] == ["vlm:fit"]
+    ollama.chats.clear()
+    ollama.replies = [{**FIT, "differences": [], "fits": 95}]  # with the prompt, it knows that this was wanted
+    result, seen, crops = analyze(conn, row, {**WHOLE, "scene_check": "1"})
+    assert asked_kinds(runpod).count("fit") == 1 and len(ollama.chats) == stays and len(result["issues"]) == (not stays)
+    assert prompt not in json.dumps([x[1:] for x in runpod.log])
+
+
+def test_a_rented_gpu_always_compares_the_main_face():
+    im, seen = Image.effect_noise((800, 800), 30).convert("RGB"), vision.Detections(faces=[vision.Face((0.3, 0.2, 0.3, 0.4), 0.9)])
+    row = {"is_composite": 0, "has_likeness_transfer": 0}
+    assert [k for k, _ in pipeline._fit(row, im, seen, True)[0]] == ["fit"] and pipeline._fit(row, im, seen, False)[0] == []
+
+
 def test_the_person_can_agree_to_more_images_while_it_runs(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
     pod_is(runpod)
     run = wholes(conn, image, tmp_path, monkeypatch, images, yes={1})

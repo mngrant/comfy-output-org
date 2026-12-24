@@ -13,7 +13,7 @@ FACE_CATEGORIES = ("face", "eyes", "teeth", "skin", "seam", "lighting", "blur", 
 HAND_CATEGORIES = ("hands", "limbs", "anatomy", "skin", "blur", "other")
 MOUTH_CATEGORIES = ("teeth",)
 SCENE_CATEGORIES = ("skin", "background", "lighting", "other")
-CATEGORIES = {"full": FULL_CATEGORIES, "scene": SCENE_CATEGORIES, "face": FACE_CATEGORIES, "hand": HAND_CATEGORIES, "mouth": MOUTH_CATEGORIES}
+CATEGORIES = {"full": FULL_CATEGORIES, "scene": SCENE_CATEGORIES, "face": FACE_CATEGORIES, "hand": HAND_CATEGORIES, "mouth": MOUTH_CATEGORIES, "fit": ("seam",)}
 
 SYSTEM = """You are a strict but fair quality inspector for AI-generated images. You look for \
 mistakes that image generators make and that a careful art director would reject or send back.
@@ -127,11 +127,22 @@ depth of field, film looks and color grading are not defects. If the image is an
 intention, its look is a choice: return an empty issues list. What you named in `asked_for` is wanted: never report it, nor any surface \
 that belongs to it. If it covers the main subject, such as a doll, its skin, hair and clothes are wanted too."""
 
+# The model notices a face that was put in only from this distance, with the shoulders in view, and only when it has to describe
+# both sides before it compares them. Asked whether color, light and grain are the "same", it says yes even to a tinted face.
+# The same question about a person and the scene behind missed 3 of 3 people who were cut out and put elsewhere, so it is not asked.
+_FIT = """This is a crop of one person from a larger image. Compare the face with the rest of its picture. It may have been put in from \
+another picture, or not.
+First describe, in a few words each and only from what you see: `face_color` and `neck_color` (tone and cast, such as "pale, bluish" or \
+"tan, orange"), `face_light` and `body_light` (side it comes from, hard or soft), `face_detail` and `body_detail` (sharp or soft, smooth \
+or grainy), `edge` (what happens at the jaw and hairline where the face meets the neck and hair). Then set `differences`: list each trait \
+in which the two do not go together, or leave it empty. Then `fits`: 0 to 100, how likely it is that face and body were photographed or \
+made together."""
+
 _UNREAL = re.compile(
     r"plastic|dolls?\b|barbie|\bwax|latex|vinyl|rubber|porcelain|ceramic|mannequin|figurine|\btoys?\b|\bclay|statue|sculpt|marble|"
     r"\bcgi\b|\b3d\b|render|octane|unreal engine|blender|pixar|\bgame|anime|manga|cartoon|comic|illustrat|paint|watercolou?r|drawing|sketch|"
     r"airbrush|smooth skin|flawless|perfect skin|gloss|\boil|retouch|synthetic|artificial|android|\brobot|cyborg|surreal|dream|"
-    r"ethereal|galax|cosmic|fantas|magic|\bfairy|sci-?fi|futuristic|glow|neon|styli[sz]ed|hologra|iridescent", re.I)
+    r"ethereal|galax|cosmic|fantas|magic|\bfairy|sci-?fi|collage|montage|cut-?out|futuristic|glow|neon|styli[sz]ed|hologra|iridescent", re.I)
 
 
 def may_want_unreal(positive_prompt: str | None) -> bool:
@@ -210,6 +221,11 @@ FULL_SCHEMA = _object(
     },
     issues=_issues(FULL_CATEGORIES),
 )
+_WORDS = {"type": "string"}
+FIT_SCHEMA = _object(
+    face_color=_WORDS, neck_color=_WORDS, face_light=_WORDS, body_light=_WORDS, face_detail=_WORDS, body_detail=_WORDS, edge=_WORDS,
+    differences={"type": "array", "maxItems": 5, "items": _WORDS}, fits={"type": "integer", "minimum": 0, "maximum": 100},
+)
 FACE_SCHEMA = _object(issues=_issues(FACE_CATEGORIES))
 HAND_SCHEMA = _object(
     hands={
@@ -236,9 +252,13 @@ SCENE_SCHEMA = _object(
 )
 
 
+def fit(positive_prompt: str | None, factor: float) -> str:
+    return _FIT + _context(positive_prompt)
+
+
 def question(kind: str, factor: float, sheet: int | None, positive_prompt: str | None) -> tuple[str, dict]:
     """The text and the answer's shape for a view of any kind."""
     if kind in ("full", "scene"):
         return (full(positive_prompt, sheet), FULL_SCHEMA) if kind == "full" else (scene(positive_prompt, sheet), SCENE_SCHEMA)
-    text = {"face": face, "hand": hand, "mouth": mouth}[kind](positive_prompt, factor)
-    return text, {"face": FACE_SCHEMA, "hand": HAND_SCHEMA, "mouth": MOUTH_SCHEMA}[kind]
+    text = {"face": face, "hand": hand, "mouth": mouth, "fit": fit}[kind](positive_prompt, factor)
+    return text, {"face": FACE_SCHEMA, "hand": HAND_SCHEMA, "mouth": MOUTH_SCHEMA, "fit": FIT_SCHEMA}[kind]
