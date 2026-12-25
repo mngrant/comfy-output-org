@@ -17,11 +17,11 @@ struct GPUQuestionSheet: View {
                 if question.plans.count > 1 {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("Slower")
+                            Text(first.gpus.formatted())
                             Slider(value: $position, in: 0...Double(question.plans.count - 1), step: 1) { Text("Rented GPUs") }
                                 .labelsHidden()
                                 .accessibilityValue(AppModel.count(plan?.gpus ?? 1, "GPU"))
-                            Text("Faster")
+                            Text(last.gpus.formatted())
                         }
                         .foregroundStyle(.secondary)
                         HStack(alignment: .firstTextBaseline) {
@@ -30,12 +30,12 @@ struct GPUQuestionSheet: View {
                             fact("Likely cost", RentedGPU.money((plan ?? first).cost))
                         }
                         .padding(.top, 4)
-                        if let limit = question.limit, plan == last { Text(limit).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     .padding(12)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
-                } else if let limit = question.limit, first.seconds > 1800 {
-                    Text(limit).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if let warning = question.choice.warning(for: plan) {
+                    Text(warning).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Text(RentedGPUQuestion.price(question, model, isMore ? plan : nil)).fixedSize(horizontal: false, vertical: true)

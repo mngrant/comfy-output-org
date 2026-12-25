@@ -679,25 +679,32 @@ struct RentedGPUTests {
 
     // MARK: Several pods side by side
 
-    @Test func moreGPUsAreOfferedOnlyAsFarAsTheyHelp() throws {
-        func plans(_ images: Int, _ gpu: Double, _ mac: Double, other: Double = 0, having: Int = 0, whole: Bool = true) -> ([RentedGPU.Plan], String?) {
-            RentedGPU.plans(images: images, having: having, price: 0.6, isMeasured: true, sendsWhole: whole, speed: Speed(gpu: gpu, mac: mac, other: other))
+    @Test func anyNumberOfGPUsCanBeChosenAndTheAppSaysHowManyHelp() throws {
+        func plans(_ images: Int, _ gpu: Double, _ mac: Double, other: Double = 0, having: Int = 0, starting: Double = 0, whole: Bool = true, measured: Bool = true) -> RentedGPU.Choice {
+            RentedGPU.plans(images: images, having: having, starting: starting, price: 0.6, isMeasured: measured, sendsWhole: whole, speed: Speed(gpu: gpu, mac: mac, other: other))
         }
         // One hand check after the other: a third GPU would wait for this Mac.
         let hands = plans(1000, 4, 2.1)
-        #expect(hands.0.map(\.gpus) == [1, 2] && hands.0.map { Int($0.seconds) } == [4600, 2700])
-        #expect(hands.1?.contains("More than 2 wouldn’t help") == true && hands.1?.contains("about 2.1 seconds per image") == true)
+        #expect(hands.plans.map(\.gpus) == [1, 2, 3, 4] && hands.plans.map { Int($0.seconds) } == [4600, 2700, 2700, 2700] && hands.helpful == 2)
+        #expect(hands.limit?.contains("More than 2 probably won’t") == true && hands.limit?.contains("about 2.1 seconds per image") == true)
+        #expect(hands.plans.map { hands.warning(for: $0) != nil } == [false, false, true, true] && hands.plans[3].cost > hands.plans[2].cost)
         // Without hands there is no such limit, and the likely cost hardly changes.
         let none = plans(1000, 4, 0.2)
-        #expect(none.0.map(\.gpus) == [1, 2, 3, 4] && none.1 == nil)
-        #expect(none.0.allSatisfy { $0.new == $0.gpus && $0.most == Double($0.gpus) * $0.terms.spend && $0.most >= $0.cost })
-        #expect(zip(none.0, none.0.dropFirst()).allSatisfy { $0.seconds > $1.seconds })
-        #expect(plans(1000, 4, 0.2, other: 3.9).1?.contains("iCloud") == true && plans(1000, 4, 0.2, other: 3.9).0.count == 1)
-        #expect(plans(50, 4, 0.2).0.count == 1 && plans(50, 4, 0.2).1?.contains("more than they would save") == true)
-        #expect(plans(5000, 15, 15, whole: false).0.count == 1 && plans(5000, 15, 15, whole: false).1?.contains("Send whole images too") == true)
+        #expect(none.plans.count == 4 && none.helpful == 4 && none.limit == nil && none.plans.allSatisfy { none.warning(for: $0) == nil })
+        #expect(none.plans.allSatisfy { $0.new == $0.gpus && $0.most == Double($0.gpus) * $0.terms.spend && $0.most >= $0.cost })
+        #expect(zip(none.plans, none.plans.dropFirst()).allSatisfy { $0.seconds > $1.seconds })
+        for (choice, why) in [(plans(1000, 4, 0.2, other: 3.9), "iCloud"), (plans(50, 4, 0.2), "more than they would save"), (plans(1000, 12, 12, measured: false), "Nothing was measured yet")] {
+            #expect(choice.plans.count == 4 && choice.helpful == 1 && choice.limit?.contains(why) == true)
+        }
+        // The one thing that has to change first, and it says so at once.
+        let closeUps = plans(5000, 15, 15, whole: false)
+        #expect(closeUps.plans.count == 1 && closeUps.warning(for: closeUps.plans[0])?.contains("Send whole images too") == true)
         // Beside one that is running, which goes on while the other starts: 150 images in 10 minutes, then two at a time.
         let more = plans(1000, 4, 0.2, having: 1)
-        #expect(more.0.map(\.gpus) == [1, 2, 3, 4] && more.0.map(\.new) == [0, 1, 2, 3] && Int(more.0[1].seconds) == 600 + 850 * 2)
+        #expect(more.plans.map(\.gpus) == [1, 2, 3, 4] && more.plans.map(\.new) == [0, 1, 2, 3] && Int(more.plans[1].seconds) == 600 + 850 * 2)
+        // Beside one that needs 5 more minutes itself.
+        #expect(plans(1000, 4, 0.2, having: 1, starting: 300).plans.prefix(2).map { Int($0.seconds) } == [4300, 600 + 925 * 2])
+        #expect(plans(10, 4, 0.2, having: 1).plans.allSatisfy { $0.seconds == 40 } && plans(10, 4, 0.2, having: 4).plans.map(\.gpus) == [4])
         #expect(Speed(Speed(gpu: 4, mac: 2.1).seeing(6, with: 1).text) == Speed(gpu: 4, mac: 2.1, other: 6) && Speed("1 2") == nil && Speed("x 1 2") == nil)
         #expect(Speed(gpu: 4, mac: 2.1).seeing(4.4, with: 1).other == 0)
     }
@@ -786,13 +793,17 @@ struct RentedGPUTests {
         defer { library.remove() }
         try touch(library, "step-2")  // this one takes its time to start
         #expect(model.rented.canAdd)
+        model.setSetting("remote_whole", "0")
+        #expect(model.rented.showsAdd && !model.rented.canAdd && model.rented.whyNotAdd?.contains("Send whole images too") == true)
+        model.setSetting("remote_whole", "1")
+        model.setSetting("app_gpu_speed_whole", "2000.00 2000.00 0.00")  // more GPUs would not help, and it is still up to the person
         model.rented.offerMore()
         try await until("asking") { model.rented.question != nil }
         let question = try #require(model.rented.question), before = model.rented.limit, plan = try #require(question.plans.first)
         #expect(question.isAdding && question.images == [2, 3, 4] && plan.gpus == 2 && plan.new == 1 && RentedGPUQuestion.price(question, model, plan).contains("on top of what you agreed to"))
         model.rented.answer(question, useGPU: true, plan: plan)
         try await until("starting") { model.rented.pods.count == 2 && model.rented.pods[1].status.pod != nil }
-        #expect(model.rented.isUsedByRun && model.rented.readyCount == 1 && !model.rented.canAdd && abs(model.rented.limit - before - plan.most) < 0.001)
+        #expect(model.rented.isUsedByRun && model.rented.readyCount == 1 && model.rented.canAdd && abs(model.rented.limit - before - plan.most) < 0.001)
         try go(library, 1)
         try await until("the second") { model.live?.imageID == 2 }
         #expect(model.rented.pods.count == 2)

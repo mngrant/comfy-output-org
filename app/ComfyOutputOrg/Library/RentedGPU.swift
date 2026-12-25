@@ -64,10 +64,9 @@ final class RentedGPU {
         var terms = Terms(minutes: 0, spend: 0)
         /// Enough for this run, when those limits are not. For this one pod, if the person says so.
         var enough: Terms?
-        /// From the GPUs that are there already (or one) to as many as really help.
-        var plans: [Plan] = []
-        /// Why there are no more of them.
-        var limit: String?
+        /// How many GPUs the person can choose.
+        var choice = Choice()
+        var plans: [Plan] { choice.plans }
         /// Only about more GPUs for images that the person has agreed to send already.
         var isAdding = false
         /// Starts the analysis. Nil when one is running already, which then goes on with the GPU.
@@ -230,7 +229,7 @@ final class RentedGPU {
     /// About the pod that is there already.
     private func about(_ status: Status, _ images: [Int64], _ work: (@MainActor () async -> Void)?) -> Question {
         var question = Question(images: images, offer: Offer(gpu: status.gpu, price: status.price), isRunning: true, used: hours(status), terms: terms(of: status), work: work)
-        if work != nil { (question.plans, question.limit) = plans(images.count, having: 1, price: status.price) }  // while a run goes on, more GPUs are a question of their own
+        if work != nil { question.choice = plans(images.count, having: 1, price: status.price) }  // while a run goes on, more GPUs are a question of their own
         return question
     }
 
@@ -263,9 +262,10 @@ final class RentedGPU {
 
     private static let speedKey = "app_gpu_speed_whole"
 
-    private func plans(_ images: Int, having: Int, price: Double) -> ([Plan], String?) {
-        let known = knownSpeed()
-        return Self.plans(images: images, having: having, price: price, isMeasured: known.isMeasured, sendsWhole: sendsWholeImages, speed: known.speed)
+    private func plans(_ images: Int, having: Int, price: Double) -> Choice {
+        let known = knownSpeed(), now = Date.now
+        let starting = having == 0 || readyCount > 0 ? 0 : pods.filter(\.isUsable).map { start($0.status, at: now) }.min() ?? 0
+        return Self.plans(images: images, having: having, starting: starting, price: price, isMeasured: known.isMeasured, sendsWhole: sendsWholeImages, speed: known.speed)
     }
 
     /// Kept for the question before the next run.
@@ -293,9 +293,8 @@ final class RentedGPU {
                 let pace = gpuPace, usual = usualTerms
                 let enough = Double(images.count) * pace.seconds + Self.startTime > usual.seconds(at: offer.price)
                     ? Self.terms(images: images.count, pace: pace.seconds, isMeasured: pace.isMeasured, price: offer.price) : nil
-                let (plans, limit) = plans(images.count, having: 0, price: offer.price)
                 question = Question(images: images, offer: offer, terms: usual,
-                                    enough: enough.flatMap { $0.seconds(at: offer.price) > usual.seconds(at: offer.price) ? $0 : nil }, plans: plans, limit: limit, work: work)
+                                    enough: enough.flatMap { $0.seconds(at: offer.price) > usual.seconds(at: offer.price) ? $0 : nil }, choice: plans(images.count, having: 0, price: offer.price), work: work)
             } catch {
                 isPreparing = false
                 explanation = "No GPU was rented. \(AppModel.plain(error))"
@@ -540,11 +539,20 @@ final class RentedGPU {
 
     // MARK: Several pods
 
-    /// More GPUs would finish the queue noticeably sooner.
-    var canAdd: Bool {
-        guard isUsedByRun, runGoesOn, isOn, hasKey, !isPreparing, question == nil, next == nil, let status, pods.allSatisfy({ $0.status.state == .ready }) else { return false }
-        return plans(waitingForPod, having: pods.count, price: status.price).0.count > 1
+    /// While a run uses a rented GPU, the person always sees that there could be more, even if that can't be right now.
+    var showsAdd: Bool { isUsedByRun && runGoesOn }
+
+    /// Why no other GPU can be added right now.
+    var whyNotAdd: String? {
+        if !isOn || !hasKey { return "Renting GPUs is turned off in Settings." }
+        if pods.count >= RentedPod.most { return "\(RentedPod.most) GPUs are the most that can work side by side." }
+        if !sendsWholeImages { return "More GPUs only help with “Send whole images too” in Settings, because this Mac looks at the whole images otherwise." }
+        if next != nil { return "Another GPU is already planned for when this one’s time is up." }
+        if waitingForPod == 0 { return "No other image waits that may be sent." }
+        return isPreparing || question != nil ? "One moment…" : nil
     }
+
+    var canAdd: Bool { showsAdd && whyNotAdd == nil }
 
     /// Asks how many more, for the images that may be sent already.
     func offerMore() {
@@ -555,12 +563,13 @@ final class RentedGPU {
             do {
                 let offer = try await check(), images = (model?.queue ?? []).filter(agreed.contains)
                 guard isUsedByRun, runGoesOn, question == nil else { return }
-                let (plans, limit) = plans(images.count, having: pods.count, price: offer.price)
-                guard plans.count > 1 else {
-                    model?.notice = Notice(text: "The queue got so short that another GPU wouldn’t help any more.")
+                var choice = plans(images.count, having: pods.count, price: offer.price)
+                choice.plans.removeFirst()  // as many as there are
+                guard !images.isEmpty, !choice.plans.isEmpty else {
+                    model?.notice = Notice(text: "No other GPU was rented, because nothing is left for it.")
                     return
                 }
-                question = Question(images: images, offer: offer, isRunning: true, plans: Array(plans.dropFirst()), limit: limit, isAdding: true, work: nil)
+                question = Question(images: images, offer: offer, isRunning: true, choice: choice, isAdding: true, work: nil)
             } catch {
                 model?.alert = AlertMessage(title: "No other GPU was rented", text: AppModel.plain(error))
             }

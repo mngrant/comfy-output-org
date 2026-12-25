@@ -75,33 +75,50 @@ extension RentedGPU {
         var most: Double { Double(new) * terms.spend }
     }
 
-    /// From as many GPUs as there are (or one) to as many as really help, and why it ends there.
-    nonisolated static func plans(images: Int, having: Int, price: Double, isMeasured: Bool, sendsWhole: Bool, speed: Speed) -> (plans: [Plan], limit: String?) {
+    /// Every number of GPUs the person can choose, from as many as there are (or one).
+    struct Choice: Equatable, Sendable {
+        var plans: [Plan] = []
+        /// With more than this many, the queue wouldn't be done noticeably sooner.
+        var helpful = RentedPod.most
+        /// Why not.
+        var limit: String?
+
+        /// What to say about this choice.
+        func warning(for plan: Plan?) -> String? { plans.count == 1 || (plan?.gpus ?? 0) > helpful ? limit : nil }
+    }
+
+    /// The person decides how many, also beyond what the estimate finds useful. `starting` is the time until those that are there are ready.
+    nonisolated static func plans(images: Int, having: Int, starting: Double = 0, price: Double, isMeasured: Bool, sendsWhole: Bool, speed: Speed) -> Choice {
+        let first = max(1, having)
         func plan(_ gpus: Int) -> Plan {
-            let pace = speed.pace(with: gpus), new = gpus - having
+            let pace = speed.pace(with: gpus), new = gpus - having, alone = starting + Double(images) * speed.pace(with: first)
             // Whatever is there already goes on while the others start.
-            let before = having > 0 && new > 0 ? min(Double(images), startTime / speed.pace(with: having)) : 0
-            let seconds = having > 0 && new > 0 ? before * speed.pace(with: having) + (Double(images) - before) * pace
-                : Double(images) * pace + (having > 0 ? 0 : startTime)
+            let before = having > 0 && new > 0 ? min(Double(images), max(0, startTime - starting) / speed.pace(with: having)) : 0
             let work = Double(images) - before
+            let seconds = having > 0 && (new == 0 || work <= 0) ? alone : startTime + work * pace
             return Plan(gpus: gpus, seconds: seconds, cost: Double(gpus) * seconds / 3600 * price,
                         terms: terms(images: Int(work.rounded(.up)), pace: pace, isMeasured: isMeasured, price: price, step: 600), new: new)
         }
-        var plans = [plan(max(1, having))]
-        while let last = plans.last, last.gpus < RentedPod.most {
-            guard sendsWhole else { return (plans, "This Mac looks at the whole images itself, so more GPUs would only wait. That changes with “Send whole images too” in Settings.") }
-            let next = plan(last.gpus + 1), saved = last.seconds - next.seconds
-            guard saved >= 120, saved >= last.seconds * 0.07 else {
-                guard isMeasured else { return (plans, "Whether more GPUs would help is measured during the run. The app then offers them.") }
-                let pace = speed.pace(with: next.gpus), each = speed.mac.formatted(.number.precision(.fractionLength(0...1)).locale(Locale(identifier: "en_US")))
-                let why = pace > speed.gpu / Double(next.gpus) * 1.05
-                    ? (speed.other > speed.mac ? "Something else holds the queue up, such as downloads from iCloud."
-                       : "This Mac checks the hands itself, and any look the prompt may have asked for, because prompts are never sent. That takes about \(each) seconds per image.")
-                    : "They take minutes to start, which is more than they would save."
-                return (plans, "More than \(last.gpus) wouldn’t help. \(why)")
-            }
-            plans.append(next)
+        guard sendsWhole else {
+            return Choice(plans: [plan(first)], helpful: first, limit: "This Mac looks at the whole images itself, so more GPUs would only wait. Turn on “Send whole images too” in Settings to use several.")
         }
-        return (plans, nil)
+        var choice = Choice(plans: (first...max(first, RentedPod.most)).map(plan))
+        for (last, next) in zip(choice.plans, choice.plans.dropFirst()) {
+            let saved = last.seconds - next.seconds
+            guard saved < 120 || saved < last.seconds * 0.07 else { continue }
+            choice.helpful = last.gpus
+            guard isMeasured else {
+                choice.limit = "Nothing was measured yet, so nobody knows whether more GPUs help. The time and cost shown assume that they don’t."
+                break
+            }
+            let pace = speed.pace(with: next.gpus), each = speed.mac.formatted(.number.precision(.fractionLength(0...1)).locale(Locale(identifier: "en_US")))
+            let why = pace > speed.gpu / Double(next.gpus) * 1.05
+                ? (speed.other > speed.mac ? "Something else holds the queue up, such as downloads from iCloud."
+                   : "This Mac checks the hands itself, and any look the prompt may have asked for, because prompts are never sent. That takes about \(each) seconds per image.")
+                : "They take minutes to start, which is more than they would save."
+            choice.limit = "More than \(last.gpus) probably won’t be noticeably faster, but will cost more. \(why)"
+            break
+        }
+        return choice
     }
 }

@@ -177,6 +177,7 @@ struct RentedGPUBadge: View {
                         }
                     }
                     Spacer()
+                    AddGPUButton()
                     Button(model.rented.pods.count > 1 ? "Stop and Delete All" : "Stop and Delete Pod") { model.rented.stop() }
                         .disabled(!model.rented.pods.contains(where: \.isUsable))
                         .help("Ends the rental now. The analysis goes on with the model on this Mac.")
@@ -250,7 +251,6 @@ struct GPUTimeBar: View {
     @ViewBuilder private func button(_ outlook: RentedGPU.Outlook) -> some View {
         switch outlook {
         case .short(_, let terms):
-            AddGPUButton()
             Button("Rent Another Then (at Most \(RentedGPU.money(terms.spend)))") { model.rented.rentAnother(terms) }
                 .help("Nothing is rented until this GPU’s time is up, and you can change your mind.")
         case .planned:
@@ -333,9 +333,9 @@ struct RentedGPUPanel: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     JoinGPUButton()
-                } else {
-                    AddGPUButton()
                 }
+                AddGPUButton()
+                if rented.showsAdd, !rented.isPreparing, rented.question == nil, let why = rented.whyNotAdd { Text(why).fixedSize(horizontal: false, vertical: true) }
             }
             .font(.callout)
             .foregroundStyle(.secondary)
@@ -376,14 +376,15 @@ struct JoinGPUButton: View {
     }
 }
 
-/// Only there when another GPU would really make the queue faster.
+/// There for as long as a run uses a rented GPU. The question then says whether more would help.
 struct AddGPUButton: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if model.rented.canAdd {
-            Button("Add a GPU…", systemImage: "plus") { model.rented.offerMore() }
-                .help("Rents more GPUs that share the rest of the queue. You see time and cost first.")
+        if model.rented.showsAdd {
+            Button("Add GPUs…", systemImage: "plus") { model.rented.offerMore() }
+                .disabled(!model.rented.canAdd)
+                .help(model.rented.whyNotAdd ?? "Rents more GPUs that share the rest of the queue. You see time and cost first.")
         }
     }
 }

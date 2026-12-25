@@ -344,9 +344,10 @@ struct LayoutSnapshotTests {
         late.analyze(Array(1...60), again: true)
         while late.rented.question == nil { try await Task.sleep(for: .milliseconds(20)) }
         let many = try #require(late.rented.question)
-        #expect(many.plans.count == 2 && many.limit != nil)
+        #expect(many.plans.count == 4 && many.choice.helpful == 2 && many.choice.limit != nil)
         try await draw(GPUQuestionSheet(question: many).environment(late), "gpu-question-slider", dark: false, size: CGSize(width: 460, height: 620))
         try await draw(GPUQuestionSheet(question: many, position: 1).environment(late), "gpu-question-two", dark: true, size: CGSize(width: 460, height: 620))
+        try await draw(GPUQuestionSheet(question: many, position: 3).environment(late), "gpu-question-four", dark: false, size: CGSize(width: 460, height: 660))
         late.rented.answer(many, useGPU: true, plan: many.plans[1])
         while late.rented.readyCount != 2 || late.live?.current == nil { try await Task.sleep(for: .milliseconds(20)) }
         try await draw(bars, "gpu-two", dark: false, size: CGSize(width: 1000, height: 640))
