@@ -30,10 +30,11 @@ if part build xcode build-for-testing -quiet; then
   part live-view only "LayoutSnapshotTests/drawLive()" &
   part sheets only "LayoutSnapshotTests/drawSheets()" &
   part moving xcode test-without-building -resultBundlePath "$logs/moving.xcresult" -only-testing:$T/LibraryMoveTests "-skip-testing:$DISK" &
+  part window only WindowFitTests &
   part encryption only EncryptionTests LibrarySealTests &
   part disk-image only "${DISK#$T/}" &
   # Everything else, so a new suite is never forgotten.
-  part rest xcode test-without-building -resultBundlePath "$logs/rest.xcresult" -skip-testing:$T/LayoutSnapshotTests -skip-testing:$T/LibraryMoveTests -skip-testing:$T/EncryptionTests -skip-testing:$T/LibrarySealTests &
+  part rest xcode test-without-building -resultBundlePath "$logs/rest.xcresult" -skip-testing:$T/LayoutSnapshotTests -skip-testing:$T/WindowFitTests -skip-testing:$T/LibraryMoveTests -skip-testing:$T/EncryptionTests -skip-testing:$T/LibrarySealTests &
 fi
 wait
 echo "Total: ${SECONDS}s"

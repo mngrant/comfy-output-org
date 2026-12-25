@@ -235,8 +235,8 @@ struct GPUTimeBar: View {
                         Divider()
                         HStack(spacing: 12) {
                             Image(systemName: "clock.badge.exclamationmark").foregroundStyle(.orange).accessibilityHidden(true)
-                            Text(Self.text(outlook, model, at: context.date)).fixedSize(horizontal: false, vertical: true)
-                            Spacer()
+                            Text(Self.text(outlook, model, at: context.date))
+                                .frame(maxWidth: .infinity, alignment: .leading)  // never .fixedSize here: it makes the whole window's content taller than the window
                             button(outlook)
                         }
                         .padding(.horizontal, 14)
