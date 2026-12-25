@@ -63,6 +63,14 @@ struct RemoteSettings: View {
             }
             .disabled(rented.isBusy)
             Section {
+                Toggle("Keep this Mac free", isOn: Binding(get: { rented.keepsMacFree }, set: { rented.keepMacFree($0) }))
+                    .disabled(!rented.isOn || rented.whyNotFree != nil)
+            } header: {
+                Text("Working on this Mac meanwhile")
+            } footer: {
+                note("For when you need this Mac’s graphics power yourself. The rented GPU then does all the looking. While none is ready, the queue waits.\n\nTwo checks can only be done here: the hand checker, and whether your prompt asked for a look, because prompts are never sent. They wait, and grades without them are marked as provisional until you let this Mac catch up. Needs “Send whole images too”. You can also switch this in the live view.")
+            }
+            Section {
                 stepper("Highest price per hour", "remote_max_price", 0.1...5, 0.1) { RentedGPU.money($0) }
                 stepper("Most to spend per rental", "remote_spend_limit", 0.25...50, 0.25) { RentedGPU.money($0) }
                 stepper("Longest time", "remote_max_minutes", 10...720, 10) { "\(Int($0)) minutes" }
@@ -180,7 +188,7 @@ struct RentedGPUBadge: View {
                     AddGPUButton()
                     Button(model.rented.pods.count > 1 ? "Stop and Delete All" : "Stop and Delete Pod") { model.rented.stop() }
                         .disabled(!model.rented.pods.contains(where: \.isUsable))
-                        .help("Ends the rental now. The analysis goes on with the model on this Mac.")
+                        .help(model.rented.keepsMacFree ? "Ends the rental now. The queue then waits, because this Mac is kept free." : "Ends the rental now. The analysis goes on with the model on this Mac.")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -271,6 +279,9 @@ struct GPUTimeBar: View {
         case .planned(let terms):
             return "When this GPU’s time is up, another one is rented for up to \(terms.text(at: price)), if images are left."
         case .timeUp(let images):
+            if model.rented.keepsMacFree {
+                return "The rented GPU’s time is up, and \(AppModel.count(images, "image")) \(images == 1 ? "waits" : "wait") because this Mac is kept free."
+            }
             let time = model.rented.timeLeft(at: now).map { " This Mac needs about \(RentedGPU.time($0)) for \(images == 1 ? "it" : "them")." } ?? ""
             let why = model.rented.explanation.map { $0.hasPrefix("No other GPU") ? " \($0)" : "" } ?? ""
             return "The rented GPU’s time is up, and \(AppModel.count(images, "image")) \(images == 1 ? "is" : "are") left.\(time)\(why)"
@@ -297,7 +308,7 @@ struct RentedGPUPanel: View {
                         TimelineView(.periodic(from: .now, by: 1)) { context in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(status.step.number): \(status.step.text)").foregroundStyle(.primary)
-                                Text("\(Duration.seconds(max(0, context.date.timeIntervalSince(status.since))).formatted(.time(pattern: .minuteSecond))) so far. Starting usually takes 4 to 10 minutes. Until then, close-ups are checked on this Mac.")
+                                Text("\(Duration.seconds(max(0, context.date.timeIntervalSince(status.since))).formatted(.time(pattern: .minuteSecond))) so far. Starting usually takes 4 to 10 minutes. \(rented.keepsMacFree ? "Until then, the queue waits." : "Until then, close-ups are checked on this Mac.")")
                                     .monospacedDigit()
                             }
                             .fixedSize(horizontal: false, vertical: true)
@@ -336,6 +347,7 @@ struct RentedGPUPanel: View {
                 }
                 AddGPUButton()
                 if rented.showsAdd, !rented.isPreparing, rented.question == nil, let why = rented.whyNotAdd { Text(why).fixedSize(horizontal: false, vertical: true) }
+                KeepMacFreeToggle()
             }
             .font(.callout)
             .foregroundStyle(.secondary)
@@ -361,6 +373,35 @@ struct RentedGPUPanel: View {
         }
         let sent = kinds.isEmpty ? "Nothing was sent yet." : "Sent: \(kinds.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))). Answered: \(tally.answered.formatted())."
         return tally.here == 0 ? sent : "\(sent) Checked on this Mac: \(tally.here.formatted())."
+    }
+}
+
+/// In the live view, so that this Mac can be had back at any time.
+struct KeepMacFreeToggle: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let rented = model.rented
+        VStack(alignment: .leading, spacing: 3) {
+            Toggle(isOn: Binding(get: { rented.keepsMacFree && rented.whyNotFree == nil }, set: { rented.keepMacFree($0) })) {
+                Text("Keep This Mac Free").foregroundStyle(.primary).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(rented.whyNotFree != nil)
+            Text(explanation).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 4)
+    }
+
+    private var explanation: String {
+        let rented = model.rented
+        if let why = rented.whyNotFree { return why }
+        guard rented.keepsMacFree else { return "Leaves this Mac’s models off, so you can use its graphics power yourself." }
+        if rented.isHolding, rented.status == nil, model.queue.isEmpty { return "The last image waits for a GPU. Turn this off to finish it on this Mac." }
+        if rented.isHolding, rented.status == nil { return "The queue waits. Rent another GPU, or turn this off to go on with this Mac." }
+        if rented.isHolding, rented.readyCount > 0 { return "What is left waits, because you haven’t agreed to send it. Turn this off to check it on this Mac." }
+        return "The hand checker and questions about your prompts wait until you turn this off. Until then, those grades are provisional."
     }
 }
 

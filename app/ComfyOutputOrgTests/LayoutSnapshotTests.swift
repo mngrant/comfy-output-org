@@ -245,7 +245,7 @@ struct LayoutSnapshotTests {
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
         try await draw(GradingSettings().environment(model), "settings-grading", dark: false, size: CGSize(width: 580, height: 900))
 
-        try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1450))
+        try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1520))
     }
 
     @Test(.enabled(if: directory != nil), .timeLimit(.minutes(2))) func drawOtherLibraries() async throws {
@@ -334,6 +334,9 @@ struct LayoutSnapshotTests {
         FileManager.default.createFile(atPath: long.folder.appending(path: "times-up").path, contents: nil)
         while !late.rented.isTimeUp { try await Task.sleep(for: .milliseconds(20)) }
         try await draw(bars, "gpu-time-up", dark: false, size: CGSize(width: 1000, height: 640))
+        late.rented.keepMacFree(true)
+        try await draw(bars, "gpu-mac-free", dark: false, size: CGSize(width: 1000, height: 640))
+        late.rented.keepMacFree(false)
         try FileManager.default.removeItem(at: long.folder.appending(path: "hold"))
         while late.job != nil { try await Task.sleep(for: .milliseconds(20)) }
 

@@ -124,6 +124,11 @@ private struct SingleImageDetails: View {
             } else {
                 Button("Analyze This Image") { model.analyze([item.id]) }.disabled(model.job != nil)
             }
+            if item.isProvisional {
+                Label("Provisional grade. The hand or prompt check still has to be done on this Mac.", systemImage: "hourglass")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("Finish Check") { model.finishProvisional([item.id]) }.disabled(model.job != nil)
+            }
             if let date = item.analyzedAt {
                 Text("Analyzed \(Date(timeIntervalSince1970: date).formatted(date: .abbreviated, time: .shortened))")
                     .font(.callout).foregroundStyle(.secondary)

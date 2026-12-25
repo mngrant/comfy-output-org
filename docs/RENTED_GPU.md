@@ -60,6 +60,18 @@ The last two rows are from before the second look was replaced by a **comparison
 ### Whole images
 Without whole images, the rented GPU mostly waits: this Mac looks at each whole image itself, and that takes the longest. With **Send whole images too**, the pod does it, and the app prepares up to six images ahead, so there is always something waiting for the pod. This Mac keeps the work it is quick at or that must stay here: finding faces and hands and cutting the close-ups takes it about 0.1 seconds per image, and the hand checker and the likeness comparison run here too. When eight or more pictures are waiting, the vision model on this Mac also takes some from the end of the line.
 
+### Keep this Mac free
+For when you need this Mac's graphics power for something else during a run. **Keep This Mac Free** is in the live view and under **Settings > Rented GPU**, and you can turn it on and off at any time. It needs **Send whole images too**. While it is on:
+
+- **No model runs on this Mac.** It still finds faces and hands, cuts the close-ups, compares faces and downloads from iCloud.
+- **The queue waits when no GPU is ready**, for example because its time is up. The app says so and offers another one. Images you haven't agreed to send wait too. An image you stop while it waits is next again.
+- **Two checks are put off:** the hand checker, which only runs here, and whether your prompt asked for a look, because prompts are never sent. Grades without them are **provisional** and have a small hourglass.
+- **A picture that three attempts gave no usable answer for** is noted as not checked, instead of being checked here.
+
+When you turn it off, the running analysis goes on with this Mac's help and also does the checks that were put off. After a run, **Finish Checks** at the bottom of the window does that. Only those checks run, on the answers that were saved, so nothing is sent again. Images that are only in iCloud are downloaded again for this.
+
+The switch is about runs with a rented GPU. Quick analysis, and runs you choose to do on this Mac only, use this Mac as before.
+
 ### When a run ends
 The pod stays on for 15 minutes, so the next batch starts at once, whatever its size. **When a run ends**, under **Limits**, changes that to 5 to 60 minutes, or to deleting it right away.
 - **Stop** asks whether to leave the GPU on for another batch or delete it. Your answer counts for this pod, whatever the setting says.

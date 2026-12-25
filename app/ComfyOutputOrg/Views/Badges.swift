@@ -181,6 +181,7 @@ extension ImageItem {
         if status == .missing { parts.append("missing") }
         if isGraded {
             parts.append("grade \([letter, grade.map { String(Int($0.rounded())) }].compactMap(\.self).joined(separator: ", "))")
+            if isProvisional { parts.append("provisional") }
             if let likeness, likeness != .notGraded || hasLikenessTransfer { parts.append(likeness.label) }
             if issueCount > 0 { parts.append(AppModel.count(issueCount, "issue")) }
         } else {

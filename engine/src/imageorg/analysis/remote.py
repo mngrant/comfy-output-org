@@ -29,7 +29,7 @@ from PIL import Image
 from ..common import home
 from . import prompts
 from .images import Box, View, covered, jpeg
-from .ollama import Pieces, _NoRedirect
+from .ollama import BadReply, Pieces, _NoRedirect
 
 API = "https://api.runpod.io/v2"
 POD = "https://{id}-8000.proxy.runpod.net"
@@ -44,6 +44,7 @@ _MAX_REPLY = 2_000_000
 SPOTS = 3  # spot checks for one image, at most
 _GIVE_UP_AFTER = 6  # failed views in a row, such as both views of three hands
 _ANOTHER_CHANCE = 60.0  # seconds until such a pod is tried again. It costs money either way
+_TRIES = 3  # for a picture without a usable answer, when this Mac is kept free
 _FACE_SHARE = 0.25  # a hand close-up counts as a picture of a face when it shows more of the face than this, or is more face than this
 
 
@@ -53,6 +54,10 @@ class RemoteProblem(Exception):
     def __init__(self, message: str, status: int = 0):
         super().__init__(message)
         self.status = status
+
+
+class PutBack(Exception):
+    """The person stopped the analysis while an image waited for a rented GPU. It is as if it had never been its turn."""
 
 
 # No proxies, no redirects, certificates always checked.
@@ -353,6 +358,11 @@ class _Line:
         self._helping = True
         threading.Thread(target=self._help, daemon=True).start()
 
+    def look_again(self) -> None:
+        """Whether this Mac may help has changed."""
+        with self._change:
+            self._change.notify_all()
+
     def stop_helping(self) -> None:
         with self._change:
             self._helping = False
@@ -383,7 +393,7 @@ class _Line:
             while self._helping:
                 # A shorter line is finished by the rented GPU before one answer is written here. With several of them, everything
                 # waits for the hand checks, and an answer written here would only slow those down.
-                if len(self._waiting) >= AT_ONCE and not self._hand_checks and len(self._run.pods()[0]) == 1:
+                if len(self._waiting) >= AT_ONCE and not self._run.mac_is_free and not self._hand_checks and len(self._run.pods()[0]) == 1:
                     for asked in reversed(self._waiting):
                         if asked.can_stay:
                             self._waiting.remove(asked)
@@ -447,8 +457,9 @@ class CloseUps:
     engine is killed a moment later. What can't be recorded isn't sent.
     """
 
-    def __init__(self, pod_keys: str, settings: dict, save: Callable[[int, list[dict]], None] | None = None):
+    def __init__(self, pod_keys: str, settings: dict, save: Callable[[int, list[dict]], None] | None = None, stopped: Callable[[], bool] = lambda: False):
         """`pod_keys`, separated by spaces, can also hold keys of pods that are rented later in this run."""
+        self._stopped = stopped
         self.save, self._keys = save, {pod_name(key): key for key in pod_keys.split()}
         self.whole = settings.get("remote_whole") == "1"
         self.kinds = {"hand", "mouth"} | ({"face"} if self.whole or settings.get("remote_faces") == "1" else set()) | ({"full", "scene", "fit", "spot"} if self.whole else set())
@@ -456,6 +467,24 @@ class CloseUps:
         self._failed_at: dict[str, float] = {}
         self.speed = Speed()
         self.line = _Line(self)
+        self.mac_is_free = False
+        self.keep_mac_free(settings.get("remote_only") == "1")
+
+    def keep_mac_free(self, on: bool) -> None:
+        """The person can change this at any time. Only possible when everything may be sent: otherwise nothing would get done."""
+        if (on := on and self.whole) != self.mac_is_free:
+            self.mac_is_free = on
+            self.line.look_again()
+
+    def wait_for_pod(self) -> bool:
+        """While this Mac is kept free, everything waits for a rented GPU. False when this Mac may do it after all."""
+        while self.mac_is_free:
+            if self._stopped():
+                raise PutBack
+            if self.pods()[0]:
+                return True
+            time.sleep(0.1)
+        return False
 
     def begin(self, image_id: int) -> Sending:
         """A new image, of which nothing has been sent."""
@@ -513,6 +542,10 @@ class Sending:
             gone = [(place, {**check, "sent": asked.cancel() if asked else True}) for place, (asked, check) in self._sent.items()]
         return _as_crops([(place, check) for place, check in gone if check["sent"]])
 
+    @property
+    def mac_is_free(self) -> bool:
+        return self._run.mac_is_free
+
     def ask(self, view: View, record: dict, heard, tell, here: Callable[[], dict]) -> dict:
         """`here` asks the model on this Mac. Notes in `record` where this view was checked."""
         place, check = _place(view), {"view": view.name, "on": "mac", "sent": False}
@@ -525,29 +558,38 @@ class Sending:
             told(why="faces")
             with self.only_here():
                 return here()
-        asked, (pods, why) = self._take(place), self._run.pods()
-        if asked is None and pods and view.kind == "spot" and not self._room():
-            why = "Enough of this image was sent already."
-        elif asked is None and pods:
-            self._send([view], first=True)
-            asked = self._take(place)
-            why = "What is sent could not be recorded, so nothing was sent."
-        if asked:
-            with self._lock:
-                self._sent[place] = asked, check
-            self._run.line.hurry(asked)
-            asked.wait()
-            check["sent"], why = asked.sent, asked.problem
-            if asked.answer is not None:
-                if asked.on == "runpod":
-                    check.update(on="runpod", model=asked.model)
-                    told(seconds=asked.seconds)
-                else:
-                    told()
-                if heard:
-                    for piece in Pieces().feed(asked.text):
-                        heard(piece)
-                return asked.answer
+        tries = 0
+        while True:
+            asked, (pods, why) = self._take(place), self._run.pods()
+            if asked is None and pods and view.kind == "spot" and not self._room() and not check["sent"]:
+                why, tries = "Enough of this image was sent already.", _TRIES
+            elif asked is None and pods:
+                self._send([view], first=True)
+                asked = self._take(place)
+                why = "What is sent could not be recorded, so nothing was sent."
+            if asked:
+                with self._lock:
+                    self._sent[place] = asked, check
+                self._run.line.hurry(asked)
+                asked.wait()
+                check["sent"], why = check["sent"] or asked.sent, asked.problem
+                if asked.answer is not None:
+                    if asked.on == "runpod":
+                        check.update(on="runpod", model=asked.model)
+                        told(seconds=asked.seconds)
+                    else:
+                        told()
+                    if heard:
+                        for piece in Pieces().feed(asked.text):
+                            heard(piece)
+                    return asked.answer
+            if pods:
+                tries += 1
+            if self.mac_is_free and tries >= _TRIES:
+                check["on"] = None
+                raise BadReply(f"{why} This Mac is kept free, so it didn’t check this instead.")
+            if not self._run.wait_for_pod():
+                break
         if tell and why not in self._told:
             self._told.add(why)
             tell(kind="note", text=f"{why} This Mac checks the {'image' if view.kind in ('full', 'scene') else 'close-up'} instead.")

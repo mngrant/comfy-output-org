@@ -47,6 +47,9 @@ class Prepared:
     grain: dict | None  # of the main face, see `_fit`
 
 
+_NOT_YET = {}  # instead of the hand checker's opinion, when this Mac was kept free
+
+
 # Finding faces and comparing them happens in two threads when images are prepared ahead.
 _one_at_a_time = threading.Lock()
 
@@ -74,7 +77,7 @@ def _prepare(image, quick: bool, away: remote.Sending | None, here: Callable[[Vi
             record = {"kind": view.kind, "box": list(view.frame), "answer": answer, "enlarged": view.factor}
             full, records = (answer, []) if view.kind == "full" else ({}, [record])
             hands = [frame for kind, frame in frames if kind == "hand"]
-            found = [i for i in _weigh(full, records, seen)[0]  # hands have close-ups that may settle it
+            found = [i for i in _weigh(full, records, [f.box for f in seen.faces], _unsure(seen))[0]  # hands have close-ups that may settle it
                      if not (i["category"] == "hands" and i["x"] is not None and any(covered(findings.box_of(i), h) > 0.6 for h in hands))]
             return [_spot_view(im, *place) for place in findings.spots(found, [f.box for f in seen.faces], _MAX_SPOTS)] if not quick else []
 
@@ -118,6 +121,8 @@ class Ahead:
 
     def _check_hand(self, view: View) -> Future:
         def check() -> dict | None:
+            if self._away.mac_is_free:
+                return _NOT_YET
             with self._away.line.hand_check():
                 return judge.look(self._settings["hand_model"], view)
 
@@ -151,7 +156,7 @@ def analyze_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: di
     sending = ready[0] if ready else away.begin(image_row["id"]) if away else None
     try:
         issues = _analyze(conn, image_row, settings, quick, analysis, tell, sending, ready and ready[1])
-    except EngineError:
+    except (EngineError, remote.PutBack):
         raise
     except (ImageProblem, ollama.BadReply) as e:
         analysis["error"] = str(e)
@@ -161,6 +166,40 @@ def analyze_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: di
         analysis["raw_json"] = json.dumps({"crops": crops})  # nothing else is kept of a failed image, but this has to be
     analysis["duration_s"] = round(time.time() - started, 3)
     analysis["analyzed_at"] = time.time()
+    return {"analysis": analysis, "issues": issues}
+
+
+def finish_image(conn: sqlite3.Connection, image_row: sqlite3.Row, settings: dict, tell: Tell | None = None) -> dict | None:
+    """The checks that were postponed while this Mac was kept free, and the grade with them. Everything else stays as it was
+    answered. None when there is nothing to go on, so that the image needs a whole analysis. Raises ImageProblem."""
+    settings = {**DEFAULTS, **{k: v for k, v in settings.items() if v not in (None, "")}}
+    model, prompt, say, started = settings["vision_model"], image_row["positive_prompt"], tell or (lambda **_: None), time.time()
+    old = conn.execute("SELECT * FROM analyses WHERE image_id=? AND grade IS NOT NULL", (image_row["id"],)).fetchone()
+    try:
+        raw = json.loads(old["raw_json"])
+        records, faces = raw["crops"], raw["vision"]["faces"]
+        waiting = [r for r in records if r.get("later")]
+    except (TypeError, ValueError, LookupError):
+        return None
+    if not waiting:
+        return None
+    im = load_rgb(image_row["path"])
+    say(kind="open", model=settings["hand_model"] if all(r["later"] == "hand" for r in waiting) else model, rest=True)
+    for record in waiting:
+        kind = record["kind"]
+        views = close_up_views(kind, im, tuple(record["box"]), image_row["is_composite"])
+        if record.pop("later") == "prompt":
+            _ask_about_prompt(model, prompt, views[0], record, tell, None)
+        elif opinion := judge.look(settings["hand_model"], views[1]):
+            _hear_opinion(record, opinion, tell)
+    boxes, unsure = [f["box"] for f in faces], unsure_faces(faces)
+    _check_spots(model, prompt, im, raw["full"], records, boxes, unsure, say, None)
+    issues, dropped = findings.combine(raw["full"], records, prompts.CATEGORIES, boxes, raw.get("again"), unsure)
+    issues += [dict(r) for r in conn.execute("SELECT * FROM issues WHERE image_id=? AND detector NOT LIKE 'vlm:%'", (image_row["id"],))]
+    analysis = {k: old[k] for k in old.keys() if k != "image_id"} | grading.grade(issues, settings, old["likeness_verdict"])
+    analysis |= {"raw_json": json.dumps(raw, ensure_ascii=False), "duration_s": round((old["duration_s"] or 0) + time.time() - started, 3)}
+    say(kind="graded", issues=issues, ruled_out=[i["description"] for i in dropped], likeness=old["likeness_verdict"],
+        **{k: analysis[k] for k in ("grade", "letter", "verdict", "summary")})
     return {"analysis": analysis, "issues": issues}
 
 
@@ -248,7 +287,7 @@ def _analyze(conn, image, settings: dict, quick: bool, analysis: dict, tell: Tel
         if kind == "face" and findings.not_a_face(record.get("answer") or {}):
             say(kind="note", text="This isn’t a face, so nothing about it counts.")
     if not quick:
-        _check_spots(model, prompt, im, answer, raw["crops"], seen, say, away)
+        _check_spots(model, prompt, im, answer, raw["crops"], [f.box for f in seen.faces], _unsure(seen), say, away)
     if away:
         raw["crops"] += away.rest()
     boxes = [f.box for f in seen.faces]
@@ -284,20 +323,22 @@ def _unsure(seen: vision.Detections) -> list[Box]:
     return unsure_faces([vars(f) for f in seen.faces])
 
 
-def _weigh(answer: dict, records: list[dict], seen: vision.Detections) -> tuple[list[dict], list[dict]]:
-    return findings.weigh(answer, records, prompts.CATEGORIES, findings.real_faces([f.box for f in seen.faces], records), unsure=_unsure(seen))
+def _weigh(answer: dict, records: list[dict], faces: list[Box], unsure: list[Box]) -> tuple[list[dict], list[dict]]:
+    return findings.weigh(answer, records, prompts.CATEGORIES, findings.real_faces(faces, records), unsure=unsure)
 
 
 def _same_face(a: Box, b: Box) -> bool:
     return iou(a, b) > 0.2 or covered(a, b) > 0.6
 
 
-def _check_spots(model: str, prompt: str | None, im: Image.Image, answer: dict, records: list[dict], seen: vision.Detections,
-                 say: Tell, away: remote.Sending | None) -> None:
+def _check_spots(model: str, prompt: str | None, im: Image.Image, answer: dict, records: list[dict], found_faces: list[Box],
+                 unsure: list[Box], say: Tell, away: remote.Sending | None) -> None:
     """Looks once more, and without saying what for, at every place with a serious complaint. Adds the answers to `records`."""
-    faces = findings.real_faces([f.box for f in seen.faces], records)
-    places = findings.spots(_weigh(answer, records, seen)[0], faces, _MAX_SPOTS)
+    faces = findings.real_faces(found_faces, records)
+    places = findings.spots(_weigh(answer, records, found_faces, unsure)[0], faces, _MAX_SPOTS)
     for about, spot in places:
+        if findings.was_checked((about, spot), records):  # before this Mac caught up
+            continue
         view = _spot_view(im, about, spot)
         record = {"kind": "spot", "about": about, "box": [round(v, 5) for v in view.frame], "spot": [round(v, 5) for v in spot]}
         records.append(record)
@@ -363,6 +404,27 @@ def _may_be_wanted(kind: str, record: dict, prompt: str | None) -> bool:
     return kind == "scene" and bool(record["answer"].get("issues"))
 
 
+def _ask_about_prompt(model: str, prompt: str | None, view: View, record: dict, tell: Tell | None, away: remote.Sending | None) -> None:
+    """Whether the prompt asked for the look that a rented GPU complained about. `record` holds the answer that counts then."""
+    here = away.only_here if away else contextlib.nullcontext
+    with here():
+        settled = wanted.settle(model, prompt, record, tell)
+    if not settled:
+        if tell:
+            tell(kind="again", text="The prompt may have asked for this look. Prompts stay on this Mac, so it checks that here.")
+        record["checks"].append({"view": "prompt", "on": "mac", "sent": False})
+        with contextlib.suppress(ollama.BadReply), here():  # then the first answer stands
+            record["answer"] = _ask_here(model, prompt, view, _listener(tell, prompts.CATEGORIES[record["kind"]], "vlm:scene", view.frame))
+
+
+def _hear_opinion(record: dict, opinion: dict, tell: Tell | None) -> float:
+    record["judge"], doubt = opinion, judge.doubt(opinion)
+    if tell:
+        tell(kind="note", text="The hand checker sees a problem." if doubt >= findings.BROKEN
+             else "The hand checker finds this hand fine." if doubt < findings.FINE else "The hand checker isn’t sure.")
+    return doubt
+
+
 def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, frame: Box, record: dict,
                   tell: Tell | None, away: remote.Sending | None = None, hand_model: str = judge.OFF,
                   hand_check: Future | None = None, sheet: int | None = 0) -> list[dict]:
@@ -379,20 +441,25 @@ def _inspect_crop(model: str, prompt: str | None, im: Image.Image, kind: str, fr
     record["enlarged"] = round(wide.factor, 2)
     # A rented GPU is never told the prompt. If that may have asked for this look, the model here decides, from the text if that is enough.
     if _may_be_wanted(kind, record, prompt):
-        with away.only_here():
-            settled = wanted.settle(model, prompt, record, tell)
-        if not settled:
+        if away.mac_is_free:
+            record["later"] = "prompt"
             if tell:
-                tell(kind="again", text="The prompt may have asked for this look. Prompts stay on this Mac, so it checks that here.")
-            record["checks"].append({"view": "prompt", "on": "mac", "sent": False})
-            with contextlib.suppress(ollama.BadReply), away.only_here():  # then the first answer stands
-                record["answer"] = _ask_here(model, prompt, wide, _listener(tell, categories, "vlm:scene", frame))
-    if closer and (opinion := hand_check.result() if hand_check else judge.look(hand_model, closer[0])):
-        record["judge"] = opinion
-        doubt = judge.doubt(opinion)
-        if tell:
-            tell(kind="note", text="The hand checker sees a problem." if doubt >= findings.BROKEN
-                 else "The hand checker finds this hand fine." if doubt < findings.FINE else "The hand checker isn’t sure.")
+                tell(kind="note", text="The prompt may have asked for this look. This Mac checks that later.")
+        else:
+            _ask_about_prompt(model, prompt, wide, record, tell, away)
+    opinion = None
+    if closer:
+        opinion = hand_check.result() if hand_check else _NOT_YET
+        if opinion == _NOT_YET:
+            if away and away.mac_is_free:
+                if judge.available(hand_model):
+                    record["later"] = "hand"
+                    if tell:
+                        tell(kind="note", text="The hand checker on this Mac looks at this later.")
+            else:
+                opinion = judge.look(hand_model, closer[0])
+    if opinion:
+        doubt = _hear_opinion(record, opinion, tell)
         # When both find it fine, another written answer would only cost time. A view that was sent away is there already.
         if away is None and doubt < findings.FINE and not findings.serious(findings.close_up_issues(kind, record, categories)[0]):
             closer = []

@@ -72,6 +72,89 @@ struct RentedGPUTests {
     private func touch(_ library: TestLibrary, _ name: String) throws { try Data().write(to: library.folder.appending(path: name)) }
     private func has(_ library: TestLibrary, _ name: String) -> Bool { FileManager.default.fileExists(atPath: library.folder.appending(path: name).path) }
 
+    // MARK: Keeping this Mac free
+
+    private static let free = ["remote_enabled": "1", "remote_whole": "1", "remote_only": "1", "remote_min_images": "20", "remote_keep_minutes": "0"]
+
+    /// Images 3 and 4 have grades that miss a check.
+    private func addProvisional(_ library: TestLibrary, _ model: AppModel) async throws {
+        let db = try SQLiteConnection(path: library.database.path, create: false)
+        for id in [3, 4] as [Int64] { try db.addAnalysis(id, grade: 60, letter: "D", verdict: "review") }
+        try db.execute("INSERT INTO postponed VALUES (3, 'hand'), (4, 'hand prompt')")
+        await model.reload()
+    }
+
+    @Test func aFreeMacStartsNothingWithoutAGPU() async throws {
+        let (library, model) = try await prepared(Self.free)
+        defer { library.remove() }
+        #expect(model.rented.keepsMacFree)
+        model.analyze([1])  // even one image would use this Mac
+        try await until("asking") { model.rented.question != nil }
+        model.rented.question = nil
+        try touch(library, "no-gpu")
+        model.analyze([1, 2])
+        try await until("alert") { model.alert != nil }
+        #expect(model.alert?.text.contains("Nothing was started") == true && model.job == nil && !model.rented.isBusy)
+        #expect(!library.text("calls.txt").contains(" analyze "))
+        model.setSetting("remote_whole", "0")
+        #expect(!model.rented.keepsMacFree && model.rented.whyNotFree != nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func theQueueWaitsUntilThisMacMayGoOn() async throws {
+        let (library, model) = try await prepared(Self.free)
+        defer { library.remove() }
+        try await addProvisional(library, model)
+        try touch(library, "hold")
+        model.analyze([1, 2])
+        try await until("asking") { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until("ready") { model.rented.readyCount == 1 && model.job != nil && library.text("calls.txt").contains(" analyze ") }
+        #expect(!model.rented.isHolding && model.rented.whyNotFree == nil)
+        #expect(model.canBeNext == model.queue)
+        try touch(library, "times-up")
+        try await until("time up") { model.rented.isTimeUp }
+        #expect(model.rented.isHolding && model.rented.timeLeft() == nil && !model.rented.analyzeArguments.isEmpty)
+        let outlook = try #require(model.rented.outlook())
+        #expect(GPUTimeBar.text(outlook, model).contains("because this Mac is kept free"))
+        #expect(model.queue == [1, 2])
+        model.rented.keepMacFree(false)
+        #expect(!model.rented.isHolding && model.setting("remote_only") == "0" && model.rented.analyzeArguments.isEmpty)
+        #expect(model.queue == [1, 2, 3, 4])  // and what was left out so far
+        model.rented.keepMacFree(true)
+        #expect(model.rented.isHolding)
+        #expect(model.canBeNext == [1, 2] && model.queue.count == 4)  // only these are worth downloading
+        model.removeFromQueue([1, 2, 3, 4])
+        #expect(!model.rented.isHolding)  // nothing is left to wait
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until("done") { model.job == nil }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func anImageThatWaitedIsNextAgain() async throws {
+        let (library, model) = try await prepared(Self.free)
+        defer { library.remove() }
+        func event(_ kind: String) -> String { #"{"event":"live","image_id":2,"path":"/nowhere/2.png","kind":"\#(kind)"}"# + "\n" }
+        try Data((event("open") + event("putback")).utf8).write(to: library.folder.appending(path: "live.txt"))
+        try touch(library, "hold")
+        model.analyze([1, 2])
+        try await until("asking") { model.rented.question != nil }
+        model.rented.answer(try #require(model.rented.question), useGPU: true)
+        try await until("back") { model.queue == [2, 1] }
+        #expect(model.rented.agreed == [1, 2])
+        try FileManager.default.removeItem(at: library.folder.appending(path: "hold"))
+        try await until("done") { model.job == nil }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func missingChecksAreDoneOnThisMac() async throws {
+        let (library, model) = try await prepared(Self.free)
+        defer { library.remove() }
+        try await addProvisional(library, model)
+        #expect(model.provisional.sorted() == [3, 4] && model.item(3)?.spokenDescription.contains("provisional") == true)
+        model.finishProvisional([1, 3, 4])
+        try await until("done") { model.notice != nil && model.job == nil }
+        let call = try #require(library.text("calls.txt").split(separator: "\n").first { $0.contains(" analyze ") })
+        #expect(!call.contains("--remote") && !call.contains("--force") && model.rented.question == nil)
+    }
+
     @Test func offByDefaultChangesNothing() async throws {
         let (library, model) = try await prepared(["remote_min_images": "1"])
         defer { library.remove() }
@@ -635,6 +718,7 @@ struct RentedGPUTests {
         try await Task.sleep(for: .milliseconds(300))
         #expect(count("remote run", in: library) == 1 && model.rented.next == nil && model.alert == nil)
         #expect(model.rented.isTimeUp == ["taken back", "no GPU"].contains(why))
+        if why == "no GPU" { try await until("the reason") { GPUTimeBar.text(.timeUp(images: 3), model).contains("No GPU from your list") } }
         if why == "no GPU" { #expect(GPUTimeBar.text(.timeUp(images: 3), model).contains("No other GPU was rented. No GPU from your list")) }
         try go(library, 1, 2, 3, 4)
         try await until("the end") { model.job == nil && !model.rented.isBusy }

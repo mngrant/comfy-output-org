@@ -130,7 +130,7 @@ final class RentedGPU {
     /// The first pod stays when this run ends. The person can also decide that when stopping.
     private var staysAfterRun = false
     /// From the answer to the question until the run has ended.
-    private var runIsOpen = false
+    private(set) var runIsOpen = false
     @ObservationIgnored private var agreedFile: URL?
 
     init(keys: any KeyStore, podKeys: any KeyStore) {
@@ -141,6 +141,35 @@ final class RentedGPU {
     var isOn: Bool { model?.setting("remote_enabled") == "1" }
     var sendsWholeImages: Bool { model?.setting("remote_whole") == "1" }
     var sendsFaces: Bool { sendsWholeImages || model?.setting("remote_faces") == "1" }
+    /// Runs with a rented GPU leave the models on this Mac off. What only they can do waits, and so does the queue without a GPU.
+    var keepsMacFree: Bool { isOn && sendsWholeImages && model?.setting("remote_only") == "1" }
+    /// Why the person can't choose that now.
+    var whyNotFree: String? {
+        if !sendsWholeImages { return "This needs “Send whole images too” in Settings > Rented GPU. Without it, this Mac has to look at every image." }
+        return model?.queueIsOpen == true && !runIsOpen ? "This run doesn’t use a rented GPU, so this Mac has to do it." : nil
+    }
+    /// The queue stands still, because this Mac is kept free.
+    var isHolding: Bool {
+        guard keepsMacFree, runIsOpen, let model, model.queueIsOpen, model.job?.isStopping == false else { return false }
+        return readyCount == 0 ? !model.queue.isEmpty || model.opened != nil : !model.queue.isEmpty && waitingForPod == 0 && model.opened == nil
+    }
+
+    /// Can be changed at any time. The running analysis notices within a moment.
+    func keepMacFree(_ on: Bool) {
+        if !on { model?.queueProvisional() }
+        model?.setSetting("remote_only", on ? "1" : "0")
+    }
+
+    /// What happens to a run when no GPU can be rented for it.
+    private var otherwise: String { keepsMacFree ? "Nothing was started, because this Mac is kept free." : "The images are analyzed on this Mac instead." }
+
+    /// This image was agreed to in this run and waits again.
+    func putBack(_ id: Int64) {
+        guard runIsOpen, let agreedFile else { return }
+        agreed.insert(id)
+        try? AppModel.write(Array(agreed), to: agreedFile)
+    }
+
     /// How long an unused pod waits for the next run.
     var keepMinutes: Int { Int(model?.setting("remote_keep_minutes") ?? "") ?? 0 }
     /// From before the question until the run has ended. What may be sent must not change in between.
@@ -298,8 +327,8 @@ final class RentedGPU {
             } catch {
                 isPreparing = false
                 explanation = "No GPU was rented. \(AppModel.plain(error))"
-                model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) The images are analyzed on this Mac instead.")
-                if let work { await run(work) }
+                model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) \(otherwise)")
+                if let work, !keepsMacFree { await run(work) }
             }
         }
     }
@@ -310,7 +339,7 @@ final class RentedGPU {
         let least = Int(model.setting("remote_min_images")) ?? 20
         if !keys.hasKey { return "There is no Runpod key yet." }
         if model.quickAnalysis { return "Quick analysis always stays on this Mac." }
-        if count < least, !canReuse { return "This run has \(AppModel.count(count, "image")). A GPU is only rented for \(least.formatted()) or more, because it takes minutes to start." }
+        if count < least, !canReuse, !keepsMacFree { return "This run has \(AppModel.count(count, "image")). A GPU is only rented for \(least.formatted()) or more, because it takes minutes to start." }
         return nil
     }
 
@@ -318,7 +347,9 @@ final class RentedGPU {
     func note(_ event: JSONValue) {
         if event["kind"]?.string == "checked" { tally.add(event) }
         if event["kind"]?.string == "speed", let gpu = event["gpu"]?.double, let mac = event["mac"]?.double, gpu > 0 { speed = Speed(gpu: gpu, mac: mac) }
-        if event["kind"]?.string == "open" {
+        if event["kind"]?.string == "open", event["rest"]?.bool == true {
+            pace.restart()  // only a part of an image
+        } else if event["kind"]?.string == "open" {
             pace.open(on: isUsedByRun && readyCount > 0 ? .gpus(readyCount) : .mac)
             dropUnneeded(opening: event["image_id"]?.int.map(Int64.init))
         }
@@ -338,8 +369,18 @@ final class RentedGPU {
         if !useGPU { explanation = "You chose to analyze this run on this Mac only." }
         Task {
             if useGPU { begin(question, terms, more) }
+            if useGPU, keepsMacFree, pods.isEmpty { return forgetRun() }
             await run(work)
         }
+    }
+
+    /// No GPU could be rented, and this Mac isn't to be used.
+    private func forgetRun() {
+        runIsOpen = false
+        agreed = []
+        if let agreedFile { try? FileManager.default.removeItem(at: agreedFile) }
+        agreedFile = nil
+        if model?.alert == nil { model?.notice = Notice(text: "\(explanation ?? "No GPU was rented.") \(otherwise)", isProblem: true) }
     }
 
     /// The running analysis goes on with the GPU, for the images that were asked about and still wait.
@@ -420,7 +461,7 @@ final class RentedGPU {
 
     /// For `analyze`: only the images from the question may send close-ups, even if more join the queue later.
     var analyzeArguments: [String] {
-        guard !pods.isEmpty, let agreedFile else { return [] }
+        guard let agreedFile, !pods.isEmpty || keepsMacFree && runIsOpen else { return [] }
         return ["--remote", agreedFile.path]
     }
 
@@ -461,7 +502,7 @@ final class RentedGPU {
             if let more { for _ in 1..<more.gpus { try rent(question.offer, more.terms) } }
         } catch {
             explanation = "No GPU was rented. \(AppModel.plain(error))"
-            model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) The images are analyzed on this Mac instead.")
+            model.alert = AlertMessage(title: "No GPU was rented", text: "\(AppModel.plain(error)) \(otherwise)")
         }
     }
 
@@ -522,7 +563,7 @@ final class RentedGPU {
             return
         }
         if let problem {
-            model.alert = AlertMessage(title: "The rented GPU had a problem", text: "\(problem) Close-ups are checked on this Mac.")
+            model.alert = AlertMessage(title: "The rented GPU had a problem", text: "\(problem) \(keepsMacFree && runIsOpen ? "The queue waits, because this Mac is kept free." : "Close-ups are checked on this Mac.")")
             explanation = "The rented GPU had a problem. \(problem)"
         }
         if let ending, ending.reason != "none" {
@@ -622,7 +663,7 @@ final class RentedGPU {
         guard let status else { return isTimeUp && isOn && hasKey ? .timeUp(images: model.queue.count) : nil }
         guard isUsedByRun else { return nil }
         let waiting = waitingForPod, short = waiting - capacity(at: now)
-        guard short >= max(worthwhile, waiting / 20) else { return nil }
+        guard short >= (keepsMacFree ? 1 : max(worthwhile, waiting / 20)) else { return nil }
         let pace = gpuPace(at: now), one = readyCount > 1 ? knownSpeed(at: now).speed.pace(with: 1) : pace.seconds  // one follows, however many there are
         return .short(images: short, Self.terms(images: short, pace: one, isMeasured: pace.isMeasured, price: status.price))
     }
@@ -631,9 +672,10 @@ final class RentedGPU {
     func timeLeft(at now: Date = .now) -> Double? {
         guard let model, runGoesOn else { return nil }
         let count = model.queue.count, mac = macPace(at: now)
-        guard isUsedByRun else { return Double(count) * mac }
+        guard isUsedByRun else { return isHolding ? nil : Double(count) * mac }
         let gpu = gpuPace(at: now).seconds, waiting = waitingForPod, inTime = min(waiting, capacity(at: now)), late = waiting - inTime
         let start = pods.filter(\.isUsable).map { start($0.status, at: now) }.min() ?? 0
+        if keepsMacFree { return start + Double(waiting) * gpu }
         return start + Double(inTime) * gpu + (late > 0 && next != nil ? Self.startTime + Double(late) * gpu : Double(late) * mac) + Double(count - waiting) * mac
     }
 
@@ -649,7 +691,7 @@ final class RentedGPU {
     private func rentNext(_ terms: Terms, for agreed: Set<Int64>) async {
         guard let model, !isPreparing, question == nil else { return }
         func images() -> [Int64] { model.queue.filter(agreed.contains) }
-        guard images().count >= worthwhile else {
+        guard images().count >= (keepsMacFree ? 1 : worthwhile) else {
             isTimeUp = false
             explanation = "No other GPU was rented, because this Mac does the few images that are left sooner."
             return

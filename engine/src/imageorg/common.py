@@ -24,6 +24,7 @@ DEFAULTS: dict[str, str] = {
     "remote_enabled": "0",
     "remote_faces": "0",
     "remote_whole": "0",              # whole images too, and with them everything else
+    "remote_only": "0",              # with whole images: the models on this Mac stay off, and what only they can do waits
     "remote_keep_minutes": "15",     # how long an unused pod waits for the next run, also while the app is closed
     "remote_max_price": "1.20",      # USD per hour
     "remote_spend_limit": "1.00",    # USD per pod

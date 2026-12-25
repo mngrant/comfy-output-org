@@ -159,6 +159,10 @@ def spots(found: list[Issue], faces: Iterable[Box], most: int) -> list[tuple[str
     return places
 
 
+def was_checked(place: tuple[str, Box], records: list[dict]) -> bool:
+    return any(r["kind"] == "spot" and _same_spot(place, (r["about"], tuple(r["spot"]))) for r in records)
+
+
 def counted_too_many(full_answer: dict) -> set[str]:
     """What the look at the whole image counted more of than one person can have."""
     people = full_answer.get("people")

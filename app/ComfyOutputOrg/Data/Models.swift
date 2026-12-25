@@ -90,6 +90,8 @@ struct ImageItem: Identifiable, Sendable, Equatable {
     var likenessScore: Double?
     var likeness: LikenessVerdict?
     var issueCount = 0
+    /// The grade still misses a check that only this Mac can do, because it was kept free.
+    var isProvisional = false
 
     var review = Review()
 

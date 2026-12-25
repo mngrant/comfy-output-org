@@ -85,6 +85,11 @@ CREATE TABLE IF NOT EXISTS analyses (
   sharpness REAL, aesthetic REAL,
   duration_s REAL, analyzed_at REAL NOT NULL, error TEXT, raw_json TEXT
 );
+-- Grades that still miss a check only this Mac can do, because it was to be kept free (setting `remote_only`).
+CREATE TABLE IF NOT EXISTS postponed (
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  what TEXT NOT NULL                    -- 'hand', 'prompt' or both with a space; raw_json says which close-ups
+);
 CREATE TABLE IF NOT EXISTS issues (
   id INTEGER PRIMARY KEY,
   image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,

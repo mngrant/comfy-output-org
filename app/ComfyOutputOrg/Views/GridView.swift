@@ -288,8 +288,9 @@ struct ImageCell: View {
 
     @ViewBuilder private var marks: some View {
         let hasLikeness = item.isGraded && item.likeness != nil && (item.likeness != .notGraded || item.hasLikenessTransfer)
-        if hasLikeness || item.issueCount > 0 {
+        if hasLikeness || item.issueCount > 0 || item.isProvisional {
             HStack(spacing: 5) {
+                if item.isProvisional { Image(systemName: "hourglass").help("Provisional grade. A check on this Mac is still missing.") }
                 LikenessMark(item: item)
                 if item.issueCount > 0 {
                     HStack(spacing: 2) {

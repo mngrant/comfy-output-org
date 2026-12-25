@@ -1458,6 +1458,178 @@ def test_what_waits_in_line_is_not_sent_to_a_pod_that_is_ending(conn, image, ima
     assert len(ollama.chats) == 6 * 7 - 5
 
 
+# ---- this Mac is kept free ----
+
+ARTIFICIAL = {**SCENE, "issues": [issue("skin", severity=4, confidence=0.9, description="The skin looks like plastic.")]}
+
+
+@pytest.fixture
+def hand_checker(ollama, monkeypatch):
+    """Notes every use. Finds all hands fine."""
+    used = []
+    ollama.models[HANDS] = {"capabilities": ["decision", "vision"]}
+    monkeypatch.setattr(pipeline.judge, "_missing", set())
+    fine = {**dict.fromkeys(pipeline.judge._BROKEN, 0.1), **dict.fromkeys(pipeline.judge._FINE, 0.9)}
+    monkeypatch.setattr(pipeline.judge, "look", lambda model, view: used.append(view.name) or dict(fine))
+    return used
+
+
+def free(conn, on=True):
+    conn.execute("INSERT OR REPLACE INTO settings VALUES ('remote_only', ?)", ("1" if on else "0",))
+
+
+def meanwhile(conn, *steps):
+    """Does each step as soon as its condition holds, beside a running analysis. With a connection of its own."""
+    where = conn.execute("PRAGMA database_list").fetchone()["file"]
+
+    def work():
+        with contextlib.closing(db.connect(Path(where))) as own:
+            for holds, act in steps:
+                end = time.monotonic() + 10
+                while not holds(own) and time.monotonic() < end:
+                    time.sleep(0.02)
+                act(own)
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    return thread
+
+
+def graded(conn):
+    return conn.execute("SELECT COUNT(*) FROM analyses WHERE grade IS NOT NULL").fetchone()[0]
+
+
+def postponed(conn):
+    return {r["image_id"]: r["what"] for r in conn.execute("SELECT * FROM postponed")}
+
+
+def test_a_free_mac_uses_no_model_and_catches_up_later(conn, image, images, runpod, ollama, hand_checker, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    runpod.pause = 0.02
+    runpod.answers["scene"] = ARTIFICIAL
+    monkeypatch.setattr(prompts, "may_want_unreal", lambda prompt: True)
+    monkeypatch.setattr(remote, "AT_ONCE", 1)  # a long line, so this Mac would help
+    run = wholes(conn, image, tmp_path, monkeypatch, images, helps=True, remote_only="1", scene_check="1", hand_model=HANDS)
+    assert run() == 0
+    heard = events()
+    assert heard[-1]["analyzed"] == 6 and not ollama.chats and not hand_checker
+    assert postponed(conn) == dict.fromkeys(range(1, 7), "hand prompt")
+    before = {r["image_id"]: dict(r) for r in conn.execute("SELECT * FROM analyses")}
+    sent = len(runpod.asked)
+
+    # Later, without a rented GPU: only what was left out, from the saved answers. The switch is about rented GPUs, so it doesn't matter.
+    settled = []
+    def settle(model, prompt, record, tell=None):
+        settled.append(prompt)
+        record["answer"] = {**record["answer"], "issues": []}
+        return True
+    monkeypatch.setattr(wanted, "settle", settle)
+    where = conn.execute("PRAGMA database_list").fetchone()["file"]
+    assert cli.main(["--db", where, "analyze", "--all"]) == 0
+    heard = events()
+    assert heard[-1]["analyzed"] == 6 and postponed(conn) == {} and len(runpod.asked) == sent and not ollama.chats
+    assert hand_checker == ["closer"] * 12 and settled.count(SECRET) >= 1 and len(settled) == 6
+    assert all(e.get("rest") for e in heard if e.get("kind") == "open")
+    for r in conn.execute("SELECT * FROM analyses"):
+        raw, old = json.loads(r["raw_json"]), before[r["image_id"]]
+        assert all(c["judge"] for c in raw["crops"] if c["kind"] == "hand") and not any("later" in c for c in raw["crops"])
+        assert r["grade"] > old["grade"] and r["analyzed_at"] == old["analyzed_at"] and r["likeness_reason"] == old["likeness_reason"]
+    assert cli.main(["--db", where, "analyze", "--all"]) == 0 and events()[-1]["analyzed"] == 0  # nothing is left
+
+
+def test_catching_up_gives_the_grade_of_an_ordinary_run(conn, image, runpod, ollama, hand_checker, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    runpod.answers["hand"] = {**HAND, "issues": [issue("hands", severity=5, confidence=0.9, description="Two fingers are fused.")]}
+    runpod.answers["spot"] = FINE
+    results = []
+    for on in "01":
+        conn.execute("DELETE FROM analyses")
+        conn.execute("DELETE FROM issues")
+        run = wholes(conn, image, tmp_path, monkeypatch, [image], remote_only=on, hand_model=HANDS)
+        assert run() == 0
+        if on == "1":
+            assert postponed(conn) == {1: "hand"}
+            assert cli.main(["--db", run.arguments[1], "analyze", "--all"]) == 0
+        row = conn.execute("SELECT grade, letter, verdict, summary FROM analyses").fetchone()
+        results.append((tuple(row), [tuple(r)[2:] for r in conn.execute("SELECT * FROM issues ORDER BY category, severity, x")]))
+    assert results[0] == results[1] and not ollama.chats
+
+
+def test_a_free_mac_waits_for_a_gpu(conn, image, images, runpod, ollama, hand_checker, tmp_path, monkeypatch, events):
+    run = wholes(conn, image, tmp_path, monkeypatch, images, remote_only="1", hand_model=HANDS)
+    seen, start = [], time.monotonic()
+    meanwhile(conn, (lambda c: time.monotonic() > start + 1, lambda c: (seen.append(graded(c)), pod_is(runpod))))
+    assert run() == 0 and seen == [0]
+    assert events()[-1]["analyzed"] == 6 and not ollama.chats and not hand_checker
+
+
+def test_a_free_mac_also_waits_when_no_pod_is_left_at_the_start(conn, image, images, runpod, ollama, hand_checker, tmp_path, monkeypatch, events):
+    run = wholes(conn, image, tmp_path, monkeypatch, images, remote_only="1", hand_model=HANDS)
+    seen, start = [], time.monotonic()
+    meanwhile(conn, (lambda c: time.monotonic() > start + 1, lambda c: (seen.extend([graded(c), len(ollama.chats)]), free(c, False))))
+    with standard_input({}):
+        assert cli.main(run.arguments) == 0
+    assert seen == [0, 0] and graded(conn) == 6 and ollama.chats and not runpod.asked
+
+
+def test_turning_it_off_lets_this_mac_go_on_and_catch_up(conn, image, images, runpod, ollama, hand_checker, tmp_path, monkeypatch, events):
+    """The pod goes halfway. Everything waits until the switch is turned off; then this Mac does the rest, also what was left out."""
+    pod_is(runpod)
+    runpod.pause = 0.02
+    seen = []
+    (tmp_path / "queue.txt").write_text("\n".join(map(str, range(1, 7))))
+    run = wholes(conn, image, tmp_path, monkeypatch, images, remote_only="1", hand_model=HANDS)
+    since = []
+    def gone(c):
+        pod_is(runpod, state="ending")
+        since.append(time.monotonic())
+    meanwhile(conn, (lambda c: graded(c) >= 2, gone), (lambda c: time.monotonic() > since[0] + 1, lambda c: (seen.extend([graded(c), len(ollama.chats)]), free(c, False))))
+    with standard_input({"pod_key": POD_KEY}):
+        assert cli.main([*run.arguments[:3], "--ids-file", str(tmp_path / "queue.txt"), "--follow", *run.arguments[4:]]) == 0
+    assert seen[0] < 6 and seen[1] == 0 and ollama.chats and graded(conn) == 6
+    assert postponed(conn) == {} and hand_checker
+
+
+def test_stopping_while_an_image_waits_puts_it_back(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    run = wholes(conn, image, tmp_path, monkeypatch, images, remote_only="1")
+    monkeypatch.setattr(remote, "AT_ONCE", 1)
+    runpod.pause = 0.02
+    runpod.fails = lambda text: len(runpod.asked) >= 3 and pod_is(runpod, state="ending")
+    start = time.monotonic()
+    monkeypatch.setattr(cli, "stopped", lambda: time.monotonic() > start + 1.5)
+    run()
+    heard = events()
+    assert heard[-1]["event"] == "cancelled" and heard[-1]["done"] == 0 and not ollama.chats
+    assert [e["image_id"] for e in heard if e.get("kind") == "putback"] == [1]
+    row, raw = stored(conn)
+    assert row["error"] and len([k for c in raw["crops"] for k in c["checks"]]) >= 3  # tried again next time, and what left is on record
+
+
+def test_images_without_a_yes_wait_until_this_mac_may_be_used(conn, image, images, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    run = wholes(conn, image, tmp_path, monkeypatch, images, yes={2, 5}, remote_only="1")
+    seen = []
+    meanwhile(conn, (lambda c: graded(c) == 2, lambda c: time.sleep(0.6)), (lambda c: True, lambda c: (seen.extend([graded(c), len(ollama.chats)]), free(c, False))))
+    assert run() == 0 and seen == [2, 0] and graded(conn) == 6
+    assert len(ollama.chats) == 4 * 7 and len(runpod.asked) == 2 * 7
+
+
+def test_a_picture_without_an_answer_is_given_up_when_this_mac_is_free(conn, image, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    mouths = lambda: [b for _, b in runpod.asked if b["response_format"]["json_schema"]["name"] == "mouth"]
+    runpod.answers["mouth"] = "no answer"
+    run = wholes(conn, image, tmp_path, monkeypatch, [image], remote_only="1")
+    assert run() == 0 and events()[-1]["analyzed"] == 1 and not ollama.chats
+    assert len(mouths()) == remote._TRIES
+    assert [("error" in c) for c in stored(conn)[1]["crops"]] == [False, True, False, False]
+
+
+def test_without_whole_images_the_switch_does_nothing(conn, image, runpod, ollama, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    assert not remote.CloseUps(POD_KEY, {**SETTINGS, "remote_only": "1"}).mac_is_free
+    assert cli_ready(conn, image, tmp_path, monkeypatch, remote_only="1")() == 0 and ollama.chats
+
+
 @pytest.fixture
 def cloud(monkeypatch, conn, images):
     """Images that are only in iCloud until their id is in `here`."""
@@ -1953,3 +2125,44 @@ def test_a_note_from_before_there_were_several_is_picked_up(runpod):
     remote.note_path().write_text(json.dumps({k: v for k, v in note.items() if k != "place"}))
     result = rent(resume=True, stop_after=0.4)
     assert result["ended"] == "stopped" and deleted(runpod) and len(runpod.calls("POST", "/api/pods")) == 1
+
+
+@pytest.mark.parametrize("gap", [0, 0.6])  # between the list and the switch
+def test_a_free_mac_with_images_from_icloud(gap, conn, image, images, runpod, ollama, hand_checker, cloud, tmp_path, monkeypatch, events):
+    """The ones without a yes are first in the list and never arrive. Later the copies of graded images leave, and come again for the rest."""
+    pod_is(runpod)
+    runpod.pause = 0.02
+    monkeypatch.setattr(cli, "_LOOK_FOR", 2)
+    run = wholes(conn, image, tmp_path, monkeypatch, images, yes={4, 5}, remote_only="1", hand_model=HANDS)
+    listed = tmp_path / "queue.txt"
+    listed.write_text("1 2 3 4 5")
+    cloud.here.update({4, 5})
+    seen, tried = [], []
+    real = cli.indexer.is_away
+    monkeypatch.setattr(cli.indexer, "is_away", lambda path: (gone := real(path)) and tried.append(path) or gone)
+
+    def rest(c):
+        seen.extend([graded(c), postponed(c)])
+        cloud.here.clear()  # both copies leave at once
+        listed.write_text("4 5")
+        time.sleep(gap)
+        free(c, False)
+        end = time.monotonic() + 1
+        while not tried and time.monotonic() < end:
+            time.sleep(0.02)
+        cloud.here.update({4, 5})
+    meanwhile(conn, (lambda c: len(postponed(c)) == 2, rest))
+    with standard_input({"pod_key": POD_KEY}):
+        assert cli.main([*run.arguments[:3], "--ids-file", str(listed), "--follow", "--wait", *run.arguments[4:]]) == 0
+    assert seen == [2, {4: "hand", 5: "hand"}] and postponed(conn) == {} and len(hand_checker) == 4 and not ollama.chats
+
+
+def test_a_missing_copy_keeps_the_check_for_later(conn, image, images, runpod, ollama, hand_checker, cloud, tmp_path, monkeypatch, events):
+    pod_is(runpod)
+    cloud.here.add(1)
+    conn.execute("UPDATE images SET status='present' WHERE id=1")
+    run = wholes(conn, image, tmp_path, monkeypatch, [image], remote_only="1", hand_model=HANDS)
+    assert run() == 0 and postponed(conn) == {1: "hand"}
+    cloud.here.clear()
+    assert cli.main(["--db", run.arguments[1], "analyze", "--all"]) == 0
+    assert postponed(conn) == {1: "hand"} and graded(conn) == 1 and [e for e in events() if e["event"] == "warning"]

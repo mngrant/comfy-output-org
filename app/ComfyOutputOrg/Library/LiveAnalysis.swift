@@ -55,7 +55,7 @@ struct LiveAnalysis: Sendable, Equatable {
             path = event["path"]?.string ?? ""
             modelName = event["model"]?.string ?? ""
             startedAt = now
-            steps = [Step(id: 0, title: "Find faces and hands", progress: .now)]
+            steps = [Step(id: 0, title: event["rest"]?.bool == true ? "Catch up on the checks that waited for this Mac" : "Find faces and hands", progress: .now)]
         case "plan":
             faces = Self.boxes(event["faces"])
             hands = Self.boxes(event["hands"])

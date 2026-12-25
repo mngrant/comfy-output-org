@@ -40,7 +40,9 @@ struct WindowFitTests {
         let long = try TestLibrary()
         defer { long.remove() }
         try long.create { db in
-            for id in 1...60 { try db.addImage(Int64(id)) }
+            for id in 1...61 { try db.addImage(Int64(id)) }
+            try db.addAnalysis(61, grade: 60, letter: "D", verdict: "review")
+            try db.execute("INSERT INTO postponed VALUES (61, 'hand')")
             try db.execute("INSERT INTO settings VALUES ('remote_enabled', '1'), ('remote_min_images', '2'), ('remote_whole', '1'), ('remote_max_minutes', '10'), ('app_gpu_pace_whole', '20')")
         }
         try long.writeEngine(RentedGPUTests.engine)
@@ -73,9 +75,16 @@ struct WindowFitTests {
         try await expectFit(model, "time up")
         model.openLive()
         try await expectFit(model, "live, time up")
+        model.rented.keepMacFree(true)
+        #expect(model.rented.isHolding)
+        try await expectFit(model, "live, waiting")
+        model.closeViewer()
+        try await expectFit(model, "waiting")
+        model.rented.keepMacFree(false)
         model.closeViewer()
         try FileManager.default.removeItem(at: long.folder.appending(path: "hold"))
         try await wait { model.job != nil }
+        #expect(model.provisional == [61])
         try await expectFit(model, "done")
         await model.rented.end()
     }

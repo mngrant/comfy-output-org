@@ -81,7 +81,7 @@ struct LibraryView: View {
         } detail: {
             content
                 .frame(minWidth: 420)
-                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); GPUTimeBar(); SavedQueueBar(); RecipeBar(); StatusBar() } }
+                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); GPUTimeBar(); SavedQueueBar(); ProvisionalBar(); RecipeBar(); StatusBar() } }
                 .inspector(isPresented: Binding(get: { model.showInspector && model.viewer != .live },
                                                 set: { if model.viewer != .live { model.showInspector = $0 } })) {
                     Group { if model.query.scope == .recipes { RecipeInspector() } else { InspectorView() } }
@@ -289,6 +289,30 @@ struct SavedQueueBar: View {
     }
 }
 
+/// Grades that miss a check because this Mac was kept free.
+private struct ProvisionalBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let ids = model.job == nil ? model.provisional : []
+        if !ids.isEmpty {
+            VStack(spacing: 0) {
+                Divider()
+                HStack(spacing: 12) {
+                    Image(systemName: "hourglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text("\(AppModel.count(ids.count, "grade")) \(ids.count == 1 ? "is" : "are") provisional. The hand or prompt check still has to be done on this Mac.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Finish Checks", systemImage: "play.fill") { model.finishProvisional(ids) }
+                        .help("Uses the models on this Mac. Nothing is sent, and what the rented GPU answered stays.")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+            .background(.bar)
+        }
+    }
+}
+
 /// Says that nothing but rejects is left to grade. The analysis goes on unless the person ends it here.
 private struct OnlyRejectsBar: View {
     @Environment(AppModel.self) private var model
@@ -366,6 +390,7 @@ struct StatusBar: View {
     private func label(_ job: Job) -> String {
         guard let total = job.total, total > 0 else { return job.done > 0 ? "\(job.title): \(job.done.formatted())" : "\(job.title)…" }
         return "\(job.title): \(job.done.formatted()) of \(total.formatted())" + (job.step.map { ", \($0)" } ?? "")
+            + (job.isAnalysis && model.rented.isHolding ? model.rented.readyCount == 0 ? ". Waiting for a rented GPU" : ". Waiting for your yes or this Mac" : "")
             + (job.isAnalysis ? model.rented.timeLeft().map { ". About \(RentedGPU.time($0)) left" } ?? "" : "")
     }
 

@@ -40,6 +40,16 @@ def save_analysis(conn, image_id: int, result: dict) -> None:
         conn.execute("DELETE FROM issues WHERE image_id=?", (image_id,))
         conn.execute(f"INSERT OR REPLACE INTO analyses(image_id,{','.join(cols)}) VALUES (?{',?' * len(cols)})", (image_id, *(a[c] for c in cols)))
         _insert_issues(conn, image_id, result["issues"])
+        conn.execute("DELETE FROM postponed WHERE image_id=?", (image_id,))
+        if what := _postponed(a):
+            conn.execute("INSERT INTO postponed VALUES (?,?)", (image_id, what))
+
+
+def _postponed(analysis: dict) -> str:
+    """The kinds of checks that wait until this Mac may be used again."""
+    if analysis.get("grade") is None:
+        return ""
+    return " ".join(sorted({c["later"] for c in json.loads(analysis.get("raw_json") or "{}").get("crops", []) if c.get("later")}))
 
 
 def _insert_issues(conn, image_id: int, issues: list[dict]) -> None:
@@ -99,16 +109,20 @@ def cmd_analyze(conn, a) -> dict | None:
 
     def waiting() -> list[int]:
         ids = db.read_ids(conn, a.ids_file)
+        if away and away.mac_is_free:  # what has to wait must not keep the others from being looked for
+            yes, later = agreed(), {r["image_id"] for r in conn.execute("SELECT image_id FROM postponed")} if not a.force else ()
+            ids.sort(key=lambda iid: iid not in yes or iid in later)
         coming[:] = []
         for iid in ids:
             if len(coming) == _LOOK_FOR:
                 break
             if iid not in usable:
-                r = conn.execute("SELECT i.status, a.image_id AS has, a.error FROM images i LEFT JOIN analyses a ON a.image_id=i.id WHERE i.id=?", (iid,)).fetchone()
+                r = conn.execute("""SELECT i.status, a.image_id AS has, a.error, p.what FROM images i LEFT JOIN analyses a ON a.image_id=i.id
+                                    LEFT JOIN postponed p ON p.image_id=i.id WHERE i.id=?""", (iid,)).fetchone()
                 if a.wait and r and r["status"] == "cloud_only":
                     coming.append(iid)
                 else:
-                    usable[iid] = bool(r and r["status"] == "present" and (a.force or not r["has"] or r["error"]))
+                    usable[iid] = bool(r and r["status"] == "present" and (a.force or not r["has"] or r["error"] or r["what"]))
         return [iid for iid in ids if usable.get(iid)]
 
     todo = waiting()
@@ -119,8 +133,11 @@ def cmd_analyze(conn, a) -> dict | None:
         analysis.preflight(settings)
     ahead = analysis.Ahead(away, settings) if away and away.whole else None
     ended = threading.Event()
+    where = conn.execute("PRAGMA database_list").fetchone()["file"]
     if a.wait:
-        threading.Thread(target=_watch_cloud, args=(conn.execute("PRAGMA database_list").fetchone()["file"], coming, usable, ended), daemon=True).start()
+        threading.Thread(target=_watch_cloud, args=(where, coming, usable, ended), daemon=True).start()
+    if away and away.whole:
+        threading.Thread(target=_watch_switch, args=(where, away, ended), daemon=True).start()
     try:
         finished = _analyze_all(conn, a, settings, todo, waiting, coming, away, agreed, ahead)
     finally:
@@ -151,9 +168,20 @@ def _watch_cloud(where: str, coming: list[int], usable: dict[int, bool], ended: 
                 pass  # the library was busy, so it is tried again
 
 
+def _watch_switch(where: str, away, ended: threading.Event) -> None:
+    """Hears within a moment when the person wants this Mac for something else, or has no more need of it."""
+    with contextlib.closing(db.connect(where)) as own:
+        while not ended.wait(0.3):
+            with contextlib.suppress(sqlite3.OperationalError, OSError):
+                row = own.execute("SELECT value FROM settings WHERE key='remote_only'").fetchone()
+                away.keep_mac_free(bool(row) and row["value"] == "1")
+
+
 def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list[int], away, may_go, ahead) -> tuple[int, int] | None:
     """How many worked and how many failed. None when it was stopped."""
     from . import analysis
+    from .analysis.images import ImageProblem
+    from .analysis.remote import PutBack
 
     def image(iid: int):
         return conn.execute("SELECT * FROM images WHERE id=?", (iid,)).fetchone()
@@ -170,18 +198,38 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list
         except OSError as e:
             emit("warning", message=f"Could not write the sidecar file: {e.strerror}", path=path)
 
+    def is_postponed(iid: int) -> bool:
+        """Has a grade that only misses what this Mac has to do. To be graded again is another matter, unless that was in this run."""
+        return (not a.force or iid in just_postponed) and conn.execute("SELECT 1 FROM postponed WHERE image_id=?", (iid,)).fetchone() is not None
+
+    def may_be_next(iid: int, agreed) -> bool:
+        return iid in agreed and not is_postponed(iid)
+
     handled: set[int] = set()
+    just_postponed: set[int] = set()  # may be put into the list once more, when this Mac can be used again
     good = failed = 0
     app = os.getppid()
 
     def look_again() -> list[int]:
         try:
-            return [i for i in waiting() if i not in handled]
+            return [i for i in waiting() if i not in handled or i in just_postponed and not away.mac_is_free]
         except EngineError:
             coming[:] = []  # nobody writes the list any more
             return todo  # keep going with the list from before
 
-    while todo or coming:
+    def may_catch_up() -> bool:
+        """Asked before the end. The app lists the images that miss a check a moment before the switch is off, so both are looked at again."""
+        end = time.monotonic() + 1.5
+        while just_postponed and away.mac_is_free and time.monotonic() < end and not stopped():
+            with contextlib.suppress(EngineError):
+                if just_postponed.isdisjoint(waiting()):
+                    break
+            time.sleep(0.1)
+        if just_postponed and not away.mac_is_free:
+            todo[:] = look_again()
+        return bool(todo or coming)
+
+    while todo or coming or may_catch_up():
         if stopped():
             emit("cancelled", done=len(handled))
             return None
@@ -191,9 +239,45 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list
             time.sleep(0.1)
             todo = look_again()
             continue
-        iid = todo.pop(0)
+        agreed = may_go()
+        if away and away.mac_is_free:  # only what may be sent, and only while there is a rented GPU
+            iid = next((i for i in todo if may_be_next(i, agreed)), None) if away.pods()[0] else None
+            if iid is None:
+                if os.getppid() != app:
+                    break
+                time.sleep(0.2)
+                todo = look_again()
+                continue
+            todo.remove(iid)
+        else:
+            iid = todo.pop(0)
         handled.add(iid)
-        row, agreed = image(iid), may_go()
+        row = image(iid)
+        if is_postponed(iid):
+            if a.wait and indexer.is_away(row["path"]) and os.getppid() == app:  # its copy just left, and the app gets it again
+                handled.discard(iid)
+                time.sleep(0.1)
+                todo = look_again()
+                continue
+            just_postponed.discard(iid)
+            try:
+                result = analysis.finish_image(conn, row, settings, _live(iid, row["path"]))
+            except ImageProblem as e:  # the grade stays as it is
+                result = {}
+                if not indexer.is_away(row["path"]):
+                    conn.execute("DELETE FROM postponed WHERE image_id=?", (iid,))
+                emit("warning", message=str(e), path=row["path"])
+            if result is not None:
+                if result:
+                    save_analysis(conn, iid, result)
+                    write_sidecar(iid, row["path"])
+                    for sheet in sheets.follow(conn, iid):
+                        write_sidecar(sheet, image(sheet)["path"])
+                    good += 1
+                if a.follow:
+                    todo = look_again()
+                emit("progress", done=len(handled), total=len(handled) + len(todo), path=row["path"], image_id=iid)
+                continue
         if only_a_sheet(iid):
             sheets.follow(conn, sheets.shown_by(conn, iid))
             write_sidecar(iid, row["path"])
@@ -203,9 +287,16 @@ def _analyze_all(conn, a, settings: dict, todo: list[int], waiting, coming: list
             emit("progress", done=len(handled), total=len(handled) + len(todo), path=row["path"], image_id=iid)
             continue
         if ahead:
-            ahead.plan([row if i == iid else image(i) for i in [iid, *todo[:ahead.count]] if i in agreed and (i == iid or not only_a_sheet(i))])
-        result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]), **({"away": away, "ahead": ahead} if iid in agreed else {}))
+            ahead.plan([row if i == iid else image(i) for i in [iid, *todo[:ahead.count]] if i in agreed and (i == iid or not (is_postponed(i) or only_a_sheet(i)))])
+        try:
+            result = analysis.analyze_image(conn, row, settings, a.quick, _live(iid, row["path"]), **({"away": away, "ahead": ahead} if iid in agreed else {}))
+        except PutBack:
+            handled.discard(iid)
+            _live(iid, row["path"])(kind="putback")
+            continue  # and stop
         save_analysis(conn, iid, result)
+        if _postponed(result["analysis"]):
+            just_postponed.add(iid)
         if err := result["analysis"].get("error"):
             failed += 1
             emit("warning", message=err, path=row["path"])
@@ -227,8 +318,8 @@ def _close_ups(conn, a, settings: dict):
     if not a.remote or a.quick or settings["remote_enabled"] != "1":
         return None, frozenset
     from .analysis import remote
-    pod_key = keys().get("pod_key")
-    if not pod_key:
+    pod_key = keys().get("pod_key") or ""
+    if not pod_key and not (settings.get("remote_whole") == settings.get("remote_only") == "1"):  # then it waits for one
         return None, frozenset
     here, where = threading.get_ident(), conn.execute("PRAGMA database_list").fetchone()["file"]
 
@@ -246,7 +337,7 @@ def _close_ups(conn, a, settings: dict):
             known = frozenset(db.read_ids(conn, a.remote))
         return known
 
-    return remote.CloseUps(pod_key, settings, save), agreed
+    return remote.CloseUps(pod_key, settings, save, stopped), agreed
 
 
 def cmd_remote(conn, a) -> dict:

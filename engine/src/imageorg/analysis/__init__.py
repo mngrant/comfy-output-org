@@ -3,6 +3,6 @@ until the person turns it on: remote.py can send close-ups, or whole images, to 
 from .doctor import doctor_checks, preflight
 from .facemodels import setup_models
 from .ollama import list_vision_models
-from .pipeline import Ahead, analyze_image
+from .pipeline import Ahead, analyze_image, finish_image
 
-__all__ = ["Ahead", "analyze_image", "doctor_checks", "list_vision_models", "preflight", "setup_models"]
+__all__ = ["Ahead", "analyze_image", "doctor_checks", "finish_image", "list_vision_models", "preflight", "setup_models"]

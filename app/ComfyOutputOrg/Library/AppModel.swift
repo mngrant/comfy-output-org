@@ -696,6 +696,7 @@ final class AppModel {
                         live?.apply(moment)
                         rented.note(moment)
                         if moment["kind"]?.string == "open", let id = moment["image_id"]?.int { open(Int64(id)) }
+                        if moment["kind"]?.string == "putback", let id = moment["image_id"]?.int { putBack(Int64(id)) }
                     case .result(let value):
                         result = value
                     case .cancelled(let done):
@@ -1223,6 +1224,13 @@ final class AppModel {
         }
     }
 
+    /// The queue without what has to wait until this Mac may be used, or that would take the place of the others.
+    var canBeNext: [Int64] {
+        guard rented.keepsMacFree, rented.runIsOpen else { return queue }
+        let asksAgain = rented.status == nil  // the next question is about all of them
+        return queue.filter { (asksAgain || rented.agreed.contains($0)) && item($0)?.isProvisional != true }
+    }
+
     private func downloadAhead() async {
         var lost: Set<Int64> = []
         func fail(_ id: Int64, _ path: String, _ text: String) {
@@ -1244,7 +1252,7 @@ final class AppModel {
             lost = []
         }
         forget()
-        let wanted = queue.prefix(max(Self.cloudAhead, 8 + 8 * rented.pods.count)).compactMap(item).filter {
+        let wanted = canBeNext.prefix(max(Self.cloudAhead, 8 + 8 * rented.pods.count)).compactMap(item).filter {
             cloudRun.arriving[$0.id] == nil && !cloudDownload.isLocal($0.path)
         }
         let next = Array(wanted.prefix(cloudDownload.window - cloudRun.arriving.count))
@@ -1414,7 +1422,7 @@ final class AppModel {
     /// Some of those were to be graded again.
     @ObservationIgnored private var waitingAgain = false
     /// The image that is being looked at.
-    @ObservationIgnored private var opened: Int64?
+    @ObservationIgnored private(set) var opened: Int64?
 
     /// Those that can still be graded.
     var stillWaiting: [Int64] {
@@ -1426,6 +1434,33 @@ final class AppModel {
         waiting.removeAll { $0 == id }
         opened = id
         keepQueue()
+    }
+
+    /// It was stopped while it waited for a rented GPU, so it is next again.
+    private func putBack(_ id: Int64) {
+        opened = nil
+        queue = [id] + queue.filter { $0 != id }
+        keepQueue()
+        rented.putBack(id)
+    }
+
+    // MARK: Checks that waited for this Mac
+
+    /// Images whose grade still misses a check, because this Mac was kept free. Those that can be opened.
+    var provisional: [Int64] { items.filter { $0.isProvisional && [.present, .cloudOnly].contains($0.status) }.map(\.id) }
+
+    /// This Mac may be used again, so the running analysis also does what was left out so far.
+    func queueProvisional() {
+        guard queueIsOpen, let job, !job.isStopping else { return }
+        let known = Set(queue), new = provisional.filter { !known.contains($0) && (job.usesCloud || item($0)?.status == .present) }
+        editQueue { $0 += new }
+    }
+
+    /// Does only the checks that are missing, all of them on this Mac.
+    func finishProvisional(_ ids: [Int64]) {
+        let possible = Set(provisional), ids = ids.filter(possible.contains)
+        guard !ids.isEmpty, job == nil else { return }
+        Task { if cloudOnly(ids).isEmpty { await analyzeHere(ids, again: false) } else { await analyzeFromCloud(ids, continuing: false) } }
     }
 
     /// Saved in the library with every change, so that nothing is lost however the app ends.
@@ -1686,7 +1721,7 @@ final class AppModel {
         "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "scene_check": "1", "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
         "app_keep_previews": "1",
-        "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_keep_minutes": "15", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
+        "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_only": "0", "remote_keep_minutes": "15", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
         "remote_max_minutes": "60", "remote_min_images": "20",
         "remote_model": "Qwen/Qwen3.8-27B-FP8", "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
         "remote_gpus": "NVIDIA L40,NVIDIA L40S,NVIDIA RTX 6000 Ada Generation,NVIDIA RTX A6000,NVIDIA A40",

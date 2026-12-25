@@ -53,7 +53,7 @@ struct GPUQuestionSheet: View {
                 if question.isAdding {
                     button("Cancel", role: .cancel) { model.rented.question = nil }
                 } else if question.isForRunning {
-                    button("Keep Them on This Mac", role: .cancel) { model.rented.answer(question, useGPU: false) }
+                    button(model.rented.keepsMacFree ? "Leave Them Waiting" : "Keep Them on This Mac", role: .cancel) { model.rented.answer(question, useGPU: false) }
                 } else {
                     button("Analyze on This Mac Only") { model.rented.answer(question, useGPU: false) }
                     button("Cancel", role: .cancel) { model.rented.question = nil }

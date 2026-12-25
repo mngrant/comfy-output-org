@@ -208,6 +208,14 @@ def index(conn, paths: list[str], source_dirs: list[str], include_cloud: bool, s
     return counts
 
 
+def is_away(path: str) -> bool:
+    """Whether only iCloud has the contents of this file."""
+    try:
+        return is_dataless(os.stat(path))
+    except OSError:
+        return False
+
+
 def arrived(conn, ids: list[int]) -> list[int]:
     """Those of these images that were only in iCloud and are on this Mac now. Reads what is new about them, so they can be
     analyzed. Grouping has to look at the whole library, so that waits for the next `index`."""
