@@ -939,6 +939,113 @@ struct RentedGPUTests {
         #expect(notes(library).isEmpty)
     }
 
+    // MARK: Nothing fails or waits without a word
+
+    @Test(.timeLimit(.minutes(1))) func aProblemWithAnotherGPUIsSaid() async throws {
+        let (library, model) = try await several(1)
+        defer { library.remove() }
+        try touch(library, "no-gpu")
+        model.rented.offerMore()
+        #expect(model.rented.isPreparing)
+        try await until("the reason") { model.alert != nil }
+        #expect(model.alert?.title == "No other GPU was rented" && model.rented.trouble?.contains("No GPU from your list") == true && !model.rented.isPreparing)
+        model.alert = nil
+        try FileManager.default.removeItem(at: library.folder.appending(path: "no-gpu"))
+        model.rented.offerMore()
+        try await until("asking") { model.rented.question != nil }
+        #expect(model.rented.trouble == nil)
+        // It breaks before it was ever ready.
+        try library.writeEngine("if [ \"$CMD\" = remote ]; then echo '{\"event\":\"error\",\"message\":\"The library is busy.\"}'; exit 1; fi")
+        let question = try #require(model.rented.question)
+        model.rented.answer(question, useGPU: true, plan: question.plans[0])
+        try await until("the reason") { model.alert != nil }
+        #expect(model.alert?.title == "The other GPU couldn’t be started" && model.rented.trouble?.contains("The library is busy. One is still there.") == true)
+        #expect(model.rented.isUsedByRun && model.rented.pods.count == 1)
+        try library.writeEngine(Self.steps)
+        try go(library, 1, 2, 3, 4)
+        try await until("the end") { model.job == nil && !model.rented.isBusy }
+        await model.rented.end()
+        let log = library.text("activity.jsonl")
+        for event in ["run_start", "gpu_ready", "gpu_add_failed", "gpu_end", "run_end"] { #expect(log.contains("\"event\":\"\(event)\""), "\(event)") }
+        #expect(log.contains("The library is busy.") && !log.contains("nowhere") && !log.contains(".png") && !log.contains(Self.key) && !log.contains(library.folder.lastPathComponent))
+    }
+
+    private static let waiting = tight.merging(["remote_only": "1"]) { $1 }
+
+    @Test(.timeLimit(.minutes(1))) func aGPUThatWasAgreedToIsTriedAgain() async throws {
+        let (library, model) = try await running(Self.waiting)
+        defer { library.remove() }
+        #expect(model.rented.uncovered() == 2 && (model.rented.timeLeft() ?? 9999) < 600)  // the time is only for what can be done
+        model.rented.beat = .milliseconds(20)
+        model.rented.retryPause = 0.3
+        model.rented.rentAnother(.init(minutes: 30, spend: 0.5))
+        try touch(library, "no-gpu")
+        try touch(library, "times-up")
+        try await until("the first try") { model.rented.retry != nil && !model.rented.isPreparing }
+        #expect(model.rented.isHolding && WaitingBar.isShown(model) && WaitingBar.title(model).contains("because the rented GPU’s time is up"))
+        #expect(WaitingBar.text(model).contains("No GPU from your list") && WaitingBar.text(model).contains("tries again"))
+        #expect(GPUTimeBar.text(.timeUp(images: 3), model).contains("No GPU from your list"))
+        try FileManager.default.removeItem(at: library.folder.appending(path: "no-gpu"))
+        try await until("the next pod") { model.rented.status?.state == .ready }
+        #expect(model.rented.retry == nil && !WaitingBar.isShown(model) && model.alert == nil && count("remote run", in: library) == 2)
+        try go(library, 1, 2, 3, 4)
+        try await until("the end") { model.job == nil && !model.rented.isBusy }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false]) func thisMacFillsInWhileNobodyUsesIt(_ mayFillIn: Bool) async throws {
+        let (library, model) = try await prepared(Self.waiting.merging(["app_mac_when_idle": mayFillIn ? "1" : "0"]) { $1 })
+        defer { library.remove() }
+        try library.writeEngine(Self.steps)
+        var still = 0.0
+        model.rented.stillFor = { still }
+        model.rented.beat = .milliseconds(20)
+        try await rent(model, for: [1, 2, 3, 4])
+        try await until("the first") { model.live?.imageID == 1 && model.rented.status?.state == .ready }
+        still = 3600
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(model.rented.keepsMacFree)  // the GPU works, so there is no need
+        still = 60
+        try touch(library, "times-up")
+        try await until("waiting") { model.rented.holdingSince != nil && model.rented.pods.isEmpty }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(model.rented.keepsMacFree)
+        still = 3600
+        guard mayFillIn else {
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(model.rented.keepsMacFree && model.rented.isHolding)
+            model.rented.keepMacFree(false)
+            try go(library, 1, 2, 3, 4)
+            return try await until("the end") { model.job == nil && !model.rented.isBusy }
+        }
+        try await until("filling in") { model.rented.isFillingIn }
+        #expect(model.setting("remote_only") == "idle" && model.rented.wantsMacFree && !model.rented.isHolding && !model.rented.analyzeArguments.isEmpty)
+        still = 0
+        try await until("free again") { model.rented.keepsMacFree && model.rented.isHolding }
+        still = 3600
+        try await until("filling in again") { model.rented.isFillingIn }
+        try go(library, 1, 2, 3, 4)
+        try await until("the end") { model.job == nil && !model.rented.isBusy }
+        #expect(model.setting("remote_only") == "1")  // the choice is as it was
+        #expect(library.text("activity.jsonl").contains("mac_fills_in"))
+    }
+
+    @Test func imagesFromICloudAreEstimatedApart() async throws {
+        let (library, model) = try await prepared(["remote_enabled": "1", "remote_min_images": "2", "remote_keep_minutes": "0", "remote_whole": "1", "app_gpu_speed_whole": "4.00 1.00 0.00", "app_gpu_pace_whole": "4"])
+        defer { library.remove() }
+        try SQLiteConnection(path: library.database.path, create: false).execute("UPDATE images SET status = 'cloud_only' WHERE id > 2")
+        await model.reload()
+        model.analyze([1, 2])
+        try await until("asking") { model.rented.question != nil }
+        #expect(model.rented.gpuPace.seconds == 4 && model.rented.gpuPace.isMeasured)
+        model.rented.question = nil
+        model.startCloudAnalysis([3, 4])
+        try await until("asking") { model.rented.question != nil }
+        #expect(model.rented.isFromCloud && model.rented.gpuPace.seconds == RentedGPU.usualCloudPace && !model.rented.gpuPace.isMeasured)
+        model.setSetting("app_gpu_speed_whole_cloud", "4.00 1.00 31.00")
+        model.setSetting("app_gpu_pace_whole_cloud", "31")
+        #expect(model.rented.gpuPace.seconds == 31 && model.rented.gpuPace.isMeasured)
+    }
+
     // MARK: Whole images
 
     @Test func wholeImagesAreAnnouncedPlainly() async throws {

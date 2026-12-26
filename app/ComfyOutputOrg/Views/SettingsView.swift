@@ -43,9 +43,41 @@ private struct GeneralSettings: View {
                 Text("Copies are kept with the library, so likeness can still be graded if the original is moved.")
                     .foregroundStyle(.secondary)
             }
+            ActivityLogSettings()
         }
         .formStyle(.grouped)
         .disabled(model.phase == .starting)
+    }
+}
+
+struct ActivityLogSettings: View {
+    @Environment(AppModel.self) private var model
+    @AppStorage("keepsActivityLog") private var isOn = true
+    @State private var isConfirming = false
+    @State private var exists = false
+
+    var body: some View {
+        Section {
+            Toggle("Keep an activity log on this Mac", isOn: $isOn)
+            HStack {
+                Spacer()
+                Button("Show in Finder") {
+                    model.log.flush()
+                    NSWorkspace.shared.activateFileViewerSelecting([model.log.file])
+                }
+                Button("Delete Log…") { isConfirming = true }
+            }
+            .disabled(!exists)
+        } footer: {
+            Text("Notes what you do and what the app decides and why: how long runs take compared with the estimate, when the queue waits, what happens to rented GPUs, which lists and keys you use, and how often you agree with the grades. It never holds file names, folders, prompts or keys, and is never sent anywhere.")
+                .foregroundStyle(.secondary)
+        }
+        .onChange(of: isOn) { model.log.isOn = isOn }
+        .task { exists = FileManager.default.fileExists(atPath: model.log.file.path) }
+        .confirmationDialog("Delete the activity log?", isPresented: $isConfirming, titleVisibility: .visible) {
+            Button("Delete Log", role: .destructive) { model.log.clear(); exists = false }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Your images, grades and settings stay as they are.") }
     }
 }
 

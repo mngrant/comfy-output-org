@@ -241,6 +241,9 @@ struct KeyCommandTests {
         #expect(key("", 124, .shift) == .move(.right, extend: true))
         #expect(key("a", 0, .command) == .selectAll)
         #expect(key("k", 40, .command) == nil)
+        // The same with the left hand alone.
+        #expect(key("d") == .decide(.keep) && key("z") == .decide(Decision.none) && key("z", 6, .command) == nil)
+        #expect(key("a") == .move(.left, extend: false) && key("f") == .move(.right, extend: false))
     }
 
     @Test func typingNeverTriggersThem() {
@@ -250,6 +253,10 @@ struct KeyCommandTests {
         #expect(key("a", 0, .command, .text) == nil)
         #expect(key("", 125, [], .list) == nil)  // the sidebar keeps its arrow keys
         #expect(key("k", 40, [], .list) == .decide(.keep))
+        // With a large image open, the arrow keys go through the images, whatever was clicked last.
+        func viewing(_ code: UInt16, _ focus: KeyCommand.FocusKind) -> KeyCommand? { KeyCommand(characters: "", keyCode: code, modifiers: [], focus: focus, isViewing: true) }
+        #expect(viewing(124, .list) == .move(.right, extend: false) && viewing(123, .otherControl) == .move(.left, extend: false))
+        #expect(viewing(49, .list) == .toggleViewer && viewing(49, .otherControl) == nil && viewing(124, .text) == nil)
     }
 }
 

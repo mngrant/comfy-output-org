@@ -88,6 +88,8 @@ final class AppModel {
     /// Goes up whenever stored details may have changed, so open panels reload.
     private(set) var revision = 0
     @ObservationIgnored private var indexOf: [Int64: Int] = [:]
+    /// The files that show each image beside its inputs.
+    @ObservationIgnored private var sheetsOf: [Int64: [Int64]] = [:]
 
     // MARK: What is on screen
 
@@ -109,6 +111,7 @@ final class AppModel {
 
     /// Shows another list, with the grouping and sorting last used there.
     func show(_ scope: Scope) {
+        log.count("list.\(scope.logName)")
         var next = query
         next.scope = scope
         if scope.arrangementKeys != query.scope.arrangementKeys { (next.groups, next.sort) = Self.savedArrangement(scope, defaults) }
@@ -127,10 +130,20 @@ final class AppModel {
 
     // MARK: Viewer
 
-    enum ViewerMode: Equatable { case closed, single, compare([Int64]), live }
+    enum ViewerMode: Equatable {
+        case closed, single, compare([Int64]), live
+
+        /// One or a few large images, which the arrow keys go through.
+        var showsPicked: Bool { self != .closed && self != .live }
+        var logName: String { switch self { case .closed: "grid"; case .single: "viewer"; case .compare: "compare"; case .live: "live" } }
+    }
     private(set) var viewer = ViewerMode.closed
     /// Fixed when the viewer opens, so an image leaving a list (such as Not Reviewed) doesn't upset the order.
     private(set) var viewerOrder: [Int64] = []
+    /// What the viewer was opened with when that isn't the list behind it, such as the queue of the live view.
+    @ObservationIgnored private var viewerSource: [Int64]?
+    /// The viewer was opened from the live view, so closing it leads back there.
+    private(set) var returnsToLive = false
     var showIssueBoxes: Bool { didSet { defaults.set(showIssueBoxes, forKey: "showIssueBoxes") } }
     var showSource: Bool { didSet { defaults.set(showSource, forKey: "showSource") } }
     var autoAdvance: Bool { didSet { defaults.set(autoAdvance, forKey: "autoAdvance") } }
@@ -139,7 +152,13 @@ final class AppModel {
 
     // MARK: Engine
 
-    var job: Job?
+    var job: Job? {
+        didSet {
+            guard (job == nil) != (awake == nil) else { return }
+            if let awake { ProcessInfo.processInfo.endActivity(awake) }
+            awake = job.map { ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: $0.title.isEmpty ? "Working" : $0.title) }
+        }
+    }
     /// The analysis running now, or the last one.
     private(set) var live: LiveAnalysis?
     var notice: Notice?
@@ -191,6 +210,9 @@ final class AppModel {
     @ObservationIgnored let undoManager = UndoManager()
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored let engine = EngineClient()
+    @ObservationIgnored let log: ActivityLog
+    /// Keeps macOS from slowing the app down or going to sleep while it works out of sight.
+    @ObservationIgnored private var awake: (any NSObjectProtocol)?
     let rented: RentedGPU
     let recipes = RecipeBook()
     let versions = VersionFinder()
@@ -207,6 +229,7 @@ final class AppModel {
         rented = RentedGPU(keys: keys, podKeys: podKeys)
         self.libraryKeys = libraryKeys
         self.location = location
+        log = ActivityLog(home: location.home, isOn: defaults.object(forKey: "keepsActivityLog") as? Bool ?? true)
         store = LibraryStore(home: location.home)
         self.defaults = defaults
         defaults.register(defaults: ["thumbnailSize": 180.0, "showIssueBoxes": true, "autoAdvance": true,
@@ -250,6 +273,8 @@ final class AppModel {
             if !location.isFixed { await previews.open(location.library, seal: seal) }
             await reload()
             readQueue()
+            log.note("launch", ["images": .count(items.count), "waiting": .count(stillWaiting.count), "encrypted": .flag(isLibraryEncrypted), "rented_gpu": .flag(rented.isOn)])
+            rented.forgetIdle()
             recipes.removeDraggedFiles()
             if isLibraryEncrypted {
                 setSetting("sidecar_location", "off")  // in the library, so the engine follows it in Terminal too
@@ -289,6 +314,7 @@ final class AppModel {
             await recipes.load()
             items = snapshot.items
             indexOf = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) })
+            sheetsOf = Dictionary(grouping: items.filter { $0.shows != nil }, by: { $0.shows! }).mapValues { $0.map(\.id) }
             for (id, review) in freshReviews { indexOf[id].map { items[$0].review = review } }
             roots = snapshot.roots
             settings = snapshot.settings.merging(freshSettings) { $1 }
@@ -313,16 +339,34 @@ final class AppModel {
         for var item in updated {
             guard let index = indexOf[item.id] else { continue }
             item.review = items[index].review
+            if let shows = item.shows, sheetsOf[shows]?.contains(item.id) != true { sheetsOf[shows, default: []].append(item.id) }
             items[index] = item
         }
         revision += 1
         rearrange()
     }
 
+    @ObservationIgnored private var justGraded: [Int64] = []
+    @ObservationIgnored private var gradedTask: Task<Void, Never>?
+    @ObservationIgnored private var lastGraded = ContinuousClock.now
+
+    /// Loads new grades at most every two seconds, and the last ones also when nothing follows them for hours.
+    private func showGraded(_ id: Int64) {
+        justGraded.append(id)
+        guard gradedTask == nil else { return }
+        gradedTask = Task {
+            try? await Task.sleep(until: lastGraded + .seconds(2), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            let ids = justGraded
+            (justGraded, gradedTask, lastGraded) = ([], nil, .now)
+            await refresh(ids)
+        }
+    }
+
     func item(_ id: Int64) -> ImageItem? { indexOf[id].map { items[$0] } }
 
     /// A file that shows this image beside its inputs.
-    func sheet(of id: Int64) -> ImageItem? { items.first { $0.shows == id && SmartList.all.contains($0) } }
+    func sheet(of id: Int64) -> ImageItem? { sheetsOf[id]?.lazy.compactMap(item).first { $0.shows == id && SmartList.all.contains($0) } }
 
     func detail(_ id: Int64) async -> ImageDetail? { try? await database?.detail(id: id) }
 
@@ -337,9 +381,9 @@ final class AppModel {
 
     func rearrange() {
         arrangeTask?.cancel()
-        let items = items, query = query
+        let items = items, query = query, line = query.scope == .queue ? queueLine : QueueLine()
         arrangeTask = Task { [weak self] in
-            let result = await Self.arrange(items, query)
+            let result = await Self.arrange(items, query, line)
             guard !Task.isCancelled else { return }
             self?.show(result, for: query)
         }
@@ -349,16 +393,17 @@ final class AppModel {
     func settle() async { await arrangeTask?.value }
 
     @concurrent
-    private static func arrange(_ items: [ImageItem], _ query: ViewQuery) async -> Arrangement {
-        Arrangement.make(items: items, query: query)
+    private static func arrange(_ items: [ImageItem], _ query: ViewQuery, _ line: QueueLine) async -> Arrangement {
+        Arrangement.make(items: items, query: query, line: line)
     }
 
     private func show(_ result: Arrangement, for query: ViewQuery) {
         let oldOrder = layout.order
-        let sameQuery = arrangedQuery == query
+        let sameQuery = arrangedQuery == query, arrangedBefore = arrangedQuery
         arrangement = result
         arrangedQuery = query
         rebuildLayout()
+        if viewer == .single, let old = arrangedBefore, old.scope == query.scope, old.filter != query.filter || old.search != query.search { reorderViewer() }
 
         let visible = Set(result.order)
         let hadSelection = !selection.isEmpty
@@ -436,13 +481,33 @@ final class AppModel {
 
     // MARK: Viewer
 
-    func openViewer(_ id: Int64? = nil) {
+    /// `order` is what the arrow keys go through, when that isn't the list on screen. The image is always part of it, or
+    /// they would do nothing.
+    func openViewer(_ id: Int64? = nil, among order: [Int64]? = nil) {
         guard let id = id ?? cursor ?? layout.order.first else { return }
-        viewerOrder = layout.order.contains(id) ? layout.order : arrangement.order
+        let lists = [order, layout.order, arrangement.order, queueLine.parts.flatMap(\.items)].compactMap(\.self)
+        viewerOrder = lists.first { $0.contains(id) } ?? [id]
+        viewerSource = order == nil ? nil : viewerOrder
+        returnsToLive = viewer == .live
         cursor = id
         if !selection.contains(id) { selection = [id] }
         highlightedIssue = nil
         viewer = .single
+        log.count("open.\(returnsToLive ? "live" : query.scope.logName)")
+        NSApp?.keyWindow?.makeFirstResponder(nil)  // take the keyboard back from a list, a button or the search field
+    }
+
+    /// The filter or the search changed while an image is open.
+    private func reorderViewer() {
+        let search = SearchText(query.search)
+        let order = viewerSource.map { $0.filter { item($0).map { query.filter.matches($0) && search.matches($0) } ?? false } } ?? layout.order
+        guard let first = order.first else { return closeViewer() }
+        let old = viewerOrder
+        viewerOrder = order
+        guard let cursor, !order.contains(cursor) else { return }
+        let known = Set(order), place = old.firstIndex(of: cursor) ?? 0
+        self.cursor = old[place...].first(where: known.contains) ?? first
+        highlightedIssue = nil
     }
 
     var canCompare: Bool { (2...4).contains(selection.count) }
@@ -460,6 +525,13 @@ final class AppModel {
         viewer = .live
     }
 
+    /// Back to where the viewer was opened from.
+    func goBack() {
+        let toLive = viewer == .single && returnsToLive && live != nil
+        closeViewer()
+        if toLive { openLive() }
+    }
+
     func closeViewer() {
         guard viewer != .closed else { return }
         if viewer == .single, let cursor {
@@ -475,7 +547,11 @@ final class AppModel {
 
     func step(_ offset: Int) {
         let order: [Int64] = if case .compare(let ids) = viewer { ids } else { viewerOrder }
-        guard let cursor, let position = order.firstIndex(of: cursor) else { return }
+        guard !order.isEmpty else { return }
+        guard let cursor, let position = order.firstIndex(of: cursor) else {
+            self.cursor = order[0]
+            return
+        }
         let next = min(max(position + offset, 0), order.count - 1)
         guard next != position else { return }
         self.cursor = order[next]
@@ -486,6 +562,12 @@ final class AppModel {
 
     /// Returns false when the key should go on to whatever has focus.
     func handle(_ command: KeyCommand) -> Bool {
+        let isUsed = perform(command)
+        log.count("key.\(command.name).\(viewer.logName)\(isUsed ? "" : ".ignored")")
+        return isUsed
+    }
+
+    private func perform(_ command: KeyCommand) -> Bool {
         // With no images, Return belongs to the Continue button on the first-run screen.
         guard phase == .ready, !items.isEmpty else { return false }
         let isViewing = viewer != .closed
@@ -505,10 +587,10 @@ final class AppModel {
                 cursor = next
             }
         case .toggleViewer:
-            if isViewing { closeViewer() } else { openViewer() }
+            if isViewing { goBack() } else { openViewer() }
         case .closeViewer:
             guard isViewing else { return false }
-            closeViewer()
+            goBack()
         case .decide(let decision):
             guard !reviewTargets.isEmpty else { return false }
             decide(decision)
@@ -547,6 +629,10 @@ final class AppModel {
             guard let old = item(id)?.review else { continue }
             let new = change.apply(to: old)
             if new != old { updated[id] = new }
+        }
+        if let decision = change.decision, decision != .none {
+            // Whether the grades agree with the person is worth knowing.
+            for id in updated.keys { log.count("\(decision.rawValue).\(item(id)?.verdict?.rawValue ?? "ungraded")") }
         }
         setReviews(updated, named: name)
     }
@@ -635,6 +721,8 @@ final class AppModel {
         var isFinished = false
         let showsParts = phase == .moving || arguments.first == "trash-sidecars"
         defer {
+            gradedTask?.cancel()  // everything is loaded again after a run
+            (gradedTask, justGraded) = (nil, [])
             if !isPart {
                 job = nil
                 if queueIsOpen {  // together with the job, so a new analysis can start right away
@@ -650,8 +738,6 @@ final class AppModel {
 
         var arguments = arguments
         var warnings: [String] = []
-        var changed: [Int64] = []
-        var lastRefresh = ContinuousClock.now
         var earlier = 0, hasSwitched = false  // `earlier`: done before the analysis moved to a rented GPU
         while true {  // more than once only when it moves
             var result: JSONValue?
@@ -679,14 +765,10 @@ final class AppModel {
                         }
                         if let id, arguments.first == "analyze" {
                             opened = nil
-                            changed.append(id)
+                            showGraded(id)
+                            runDone = [id] + runDone.filter { $0 != id }
+                            if query.scope == .queue { rearrange() }
                             if job?.usesCloud == true { cloudRun.graded.append(id) } else { Task(priority: .utility) { await makePreview(id) } }
-                        }
-                        if !changed.isEmpty, lastRefresh.duration(to: .now) > .seconds(2) {
-                            let ids = changed
-                            changed = []
-                            lastRefresh = .now
-                            await refresh(ids)
                         }
                     case .warning(let message, let path):
                         if warnings.count < 200 {
@@ -906,6 +988,8 @@ final class AppModel {
         await rented.endBeforeQuitting(deleting: deletingPod)
         await recipes.stop()
         await finishWrites()
+        log.flush()
+        log.note("quit")
         // Usually instant. The engine finishes on its own if it needs longer.
         let deadline = ContinuousClock.now + .seconds(3)
         for _ in 1...2 {  // twice, because the first may be work that began before the last edit
@@ -1214,14 +1298,20 @@ final class AppModel {
     }
 
     @ObservationIgnored private var cloudRun = CloudRun()
+    /// Not here yet, for the activity log.
+    var arrivingCount: Int { cloudRun.arriving.count }
+    /// Of the next images in the queue, how many are on this Mac.
+    var readyAhead: Int { canBeNext.prefix(Self.cloudAhead).count { id in item(id).map { $0.status == .present || cloudDownload.isLocal($0.path) } ?? false } }
 
     /// Runs beside the analysis until that ends.
     private func feedFromCloud() async {
+        // Side by side, so that saving previews never holds up the next downloads.
+        async let returning: Void = { while !Task.isCancelled { await giveBackGraded(); try? await Task.sleep(for: cloudDownload.pause) } }()
         while !Task.isCancelled {
-            await giveBackGraded()
             if job?.isStopping == false, cloudRun.failure == nil { await downloadAhead() }
             try? await Task.sleep(for: cloudDownload.pause)
         }
+        await returning
     }
 
     /// The queue without what has to wait until this Mac may be used, or that would take the place of the others.
@@ -1273,7 +1363,8 @@ final class AppModel {
         }
         forget()
         let count = cloudRun.arriving.count
-        job?.step = count == 0 ? "grading" : live?.imageID == nil ? "downloading \(count)" : "grading, downloading \(count)"
+        let step = count == 0 ? "grading" : live?.imageID == nil ? "downloading \(count)" : "grading, downloading \(count)"
+        if job != nil, job?.step != step { job?.step = step }  // setting it draws the whole window again
         if count > 0, cloudRun.lastArrival.duration(to: .now) > cloudDownload.patience {
             giveUpDownloading("iCloud stopped responding. Check your connection, then try again.")
         }
@@ -1348,8 +1439,17 @@ final class AppModel {
     @ObservationIgnored private var unfinishedQueue: [Int64] = []
     @ObservationIgnored private var takenOut: Set<Int64> = []
 
+    /// Graded in this run or the last one, latest first.
+    private(set) var runDone: [Int64] = []
+
+    /// For the list of the queue.
+    var queueLine: QueueLine {
+        QueueLine(now: opened.map { [$0] } ?? [], next: queueIsOpen ? queue : [], earlier: stillWaiting, done: runDone)
+    }
+
     private func openQueue(_ ids: [Int64], again: Bool) {
         queue = ids
+        runDone = []
         hadOthers = ids.contains { !isReject($0) }
         queueAgain = again
         takenOut = []
@@ -1465,6 +1565,7 @@ final class AppModel {
 
     /// Saved in the library with every change, so that nothing is lost however the app ends.
     private func keepQueue() {
+        if query.scope == .queue { rearrange() }
         var ids = queueIsOpen ? (opened.map { [$0] } ?? []) + queue : []
         let known = Set(ids), again = queueIsOpen && queueAgain || !waiting.isEmpty && waitingAgain
         ids += waiting.filter { !known.contains($0) }
@@ -1514,19 +1615,29 @@ final class AppModel {
         if !new.isEmpty, rented.isUsedByRun { rented.offerToRunning() }  // nothing goes there without a yes
     }
 
-    func analyzeNext(_ id: Int64) {
-        editQueue { list in
-            guard let index = list.firstIndex(of: id) else { return }
-            list.insert(list.remove(at: index), at: 0)
-        }
+    func analyzeNext(_ id: Int64) { analyzeNext([id]) }
+
+    func analyzeNext(_ ids: [Int64]) {
+        let ids = Set(ids)
+        editQueue { list in list = list.filter(ids.contains) + list.filter { !ids.contains($0) } }
     }
 
     func moveInQueue(from source: IndexSet, to destination: Int) {
         editQueue { $0.move(fromOffsets: source, toOffset: destination) }
     }
 
+    /// Those that wait, in the running analysis or from an earlier one.
+    func inQueue(_ ids: [Int64]) -> [Int64] {
+        let known = Set(queueIsOpen ? queue : []).union(waiting)
+        return ids.filter(known.contains)
+    }
+
     func removeFromQueue(_ ids: [Int64]) {
         let ids = Set(ids)
+        if waiting.contains(where: ids.contains) {
+            waiting.removeAll(where: ids.contains)
+            keepQueue()
+        }
         editQueue { $0.removeAll(where: ids.contains) }
     }
 
@@ -1721,7 +1832,7 @@ final class AppModel {
         "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "scene_check": "1", "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
         "app_keep_previews": "1",
-        "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_only": "0", "remote_keep_minutes": "15", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
+        "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_only": "0", "app_mac_when_idle": "1", "remote_keep_minutes": "15", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
         "remote_max_minutes": "60", "remote_min_images": "20",
         "remote_model": "Qwen/Qwen3.8-27B-FP8", "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",
         "remote_gpus": "NVIDIA L40,NVIDIA L40S,NVIDIA RTX 6000 Ada Generation,NVIDIA RTX A6000,NVIDIA A40",

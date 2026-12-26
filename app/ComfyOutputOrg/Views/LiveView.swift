@@ -92,7 +92,7 @@ struct LiveView: View {
                 Text("Just graded").foregroundStyle(.secondary)
                 ForEach(images) { image in
                     let name = (image.path as NSString).lastPathComponent
-                    Button { model.openViewer(image.id) } label: {
+                    Button { model.openViewer(image.id, among: images.map(\.id).filter { model.item($0) != nil }) } label: {
                         HStack(spacing: 5) {
                             GradeBadge(letter: image.letter, grade: image.grade)
                             Text(name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 130)
@@ -116,12 +116,14 @@ private struct LiveQueue: View {
 
     var body: some View {
         let isStopping = model.job?.isStopping ?? true
+        let filter = model.query.filter, shown = filter.isActive ? model.queue.filter { model.item($0).map(filter.matches) ?? false } : model.queue
         VStack(spacing: 0) {
             HStack {
                 Text(model.queue.isEmpty ? "Nothing else is waiting" : "Up Next: \(model.queue.count.formatted())").font(.headline)
                 if !model.queue.isEmpty {
-                    Text(model.rented.timeLeft().map { "about \(RentedGPU.time($0))" } ?? "").foregroundStyle(.secondary)
+                    Text(model.rented.timeLeft().map { "about \(RentedGPU.time($0))" } ?? "").foregroundStyle(.secondary).lineLimit(1).fixedSize()
                     Spacer()
+                    FilterButton(isCompact: true).controlSize(.small)
                     Button("Remove All") { model.removeFromQueue(model.queue) }
                         .controlSize(.small)
                         .help("Finish the current image, then stop. Nothing is deleted.")
@@ -142,12 +144,14 @@ private struct LiveQueue: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
             }
-            if !model.queue.isEmpty {
+            if shown.isEmpty, !model.queue.isEmpty {
+                Text("None of them match the filter.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !model.queue.isEmpty {
                 List {
-                    ForEach(model.queue, id: \.self) { id in
-                        if let item = model.item(id) { row(item, isFirst: id == model.queue.first) }
+                    ForEach(shown, id: \.self) { id in
+                        if let item = model.item(id) { row(item, among: shown, isFirst: id == model.queue.first) }
                     }
-                    .onMove { model.moveInQueue(from: $0, to: $1) }
+                    .onMove(perform: filter.isActive ? nil : { model.moveInQueue(from: $0, to: $1) })
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
@@ -156,7 +160,7 @@ private struct LiveQueue: View {
         .disabled(isStopping)
     }
 
-    private func row(_ item: ImageItem, isFirst: Bool) -> some View {
+    private func row(_ item: ImageItem, among shown: [Int64], isFirst: Bool) -> some View {
         HStack(spacing: 8) {
             ThumbnailView(item: item, size: 42)
                 .clipShape(.rect(cornerRadius: 4))
@@ -169,7 +173,8 @@ private struct LiveQueue: View {
                     Text(subject).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            DecisionMark(decision: item.review.decision)
             if model.rented.status != nil, model.rented.agreed.contains(item.id) {
                 Image(systemName: "network").foregroundStyle(.orange)
                     .help(model.rented.sendsWholeImages ? "This image may be sent to the rented GPU" : "Close-ups of this image may be sent to the rented GPU")
@@ -183,7 +188,12 @@ private struct LiveQueue: View {
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
+        .contentShape(.rect)
+        .onTapGesture { model.openViewer(item.id, among: shown) }
+        .help("Open \(item.filename) to rate, keep or reject it. The analysis continues.")
+        .accessibilityAction(named: "Open") { model.openViewer(item.id, among: shown) }
         .contextMenu {
+            Button("Open in Viewer") { model.openViewer(item.id, among: shown) }
             Button("Analyze Next") { model.analyzeNext(item.id) }.disabled(isFirst)
             Button("Remove from Queue") { model.removeFromQueue([item.id]) }
         }

@@ -120,6 +120,8 @@ struct AppCommands: Commands {
             Button("Watch Analysis Live") { model.openLive() }
                 .keyboardShortcut("l", modifiers: [.command, .option])
                 .disabled(model.live == nil || model.viewer == .live)
+            Button("Show Queue") { model.closeViewer(); model.show(.queue) }
+                .keyboardShortcut("j", modifiers: [.command, .option])
             Button("Collapse All Groups") { model.setAllCollapsed(true) }
             Button("Expand All Groups") { model.setAllCollapsed(false) }
             Divider()
@@ -129,10 +131,10 @@ struct AppCommands: Commands {
             Button("Compare Selected Images") { model.openCompare() }
                 .disabled(!model.canCompare)
             Divider()
-            // K, X and U work without a modifier too. They aren't menu shortcuts, because those would fire while typing.
-            Button("Keep (K)") { model.decide(.keep) }.disabled(targets.isEmpty)
+            // D, X and Z work without a modifier too. They aren't menu shortcuts, because those would fire while typing.
+            Button("Keep (D)") { model.decide(.keep) }.disabled(targets.isEmpty)
             Button("Reject (X)") { model.decide(.reject) }.disabled(targets.isEmpty)
-            Button("Clear Decision (U)") { model.decide(.none) }.disabled(targets.isEmpty)
+            Button("Clear Decision (Z)") { model.decide(.none) }.disabled(targets.isEmpty)
             Button("Keep Largest Version, Reject the Others") { model.requestKeepLargest(model.versionSets(of: targets)) }
                 .keyboardShortcut("k")
                 .disabled(model.versionSets(of: targets).isEmpty)

@@ -1,6 +1,6 @@
 import Foundation
 
-enum FileStatus: String, Sendable {
+enum FileStatus: String, Sendable, CaseIterable {
     case present, cloudOnly = "cloud_only", missing, trashed
 }
 
@@ -16,7 +16,7 @@ enum Verdict: String, Sendable, CaseIterable {
     }
 }
 
-enum LikenessVerdict: String, Sendable {
+enum LikenessVerdict: String, Sendable, CaseIterable {
     case pass, review, fail, notGraded = "not_graded"
 
     var label: String {
@@ -90,6 +90,8 @@ struct ImageItem: Identifiable, Sendable, Equatable {
     var likenessScore: Double?
     var likeness: LikenessVerdict?
     var issueCount = 0
+    /// The kinds of its issues, such as "hands".
+    var issueKinds: Set<String> = []
     /// The grade still misses a check that only this Mac can do, because it was kept free.
     var isProvisional = false
 
@@ -201,7 +203,9 @@ struct Issue: Identifiable, Sendable, Equatable {
     let detector: String
     let box: NormalizedBox?
 
-    var categoryLabel: String { category != "other" ? category.capitalized : detector == "vlm:scene" ? "Artificial look" : "Other issue" }
+    var categoryLabel: String { category == "other" && detector == "vlm:scene" ? "Artificial look" : Self.kindLabel(category) }
+
+    static func kindLabel(_ kind: String) -> String { kind == "other" ? "Other issue" : kind.capitalized }
 }
 
 struct NamedModel: Identifiable, Sendable, Equatable {

@@ -72,6 +72,9 @@ extension RentedGPU {
     /// Seconds per image before anything was measured. With whole images, from the first long run: 12 to 14, although the pod could do more. The others are guesses.
     nonisolated static func usualPace(withWhole: Bool, checksScene: Bool) -> Double { withWhole ? 12 : checksScene ? 25 : 15 }
 
+    /// Images that have to come from iCloud first hardly came faster than this, whatever looked at them.
+    nonisolated static let usualCloudPace = 20.0
+
     /// "50 minutes", "1.5 hours"
     nonisolated static func time(_ seconds: Double) -> String {
         let minutes = Int((max(0, seconds) / 60).rounded())

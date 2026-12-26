@@ -53,21 +53,22 @@ struct ViewerView: View {
     private var topBar: some View {
         @Bindable var model = model
         return HStack(spacing: 12) {
-            Button("Back to Grid", systemImage: "square.grid.2x2") { model.closeViewer() }
-                .help("Back to the grid (Esc)")
+            Button(model.returnsToLive ? "Back to Live View" : "Back to Grid", systemImage: model.returnsToLive ? "eye" : "square.grid.2x2") { model.goBack() }
+                .help(model.returnsToLive ? "Back to the live view (Esc)" : "Back to the grid (Esc)")
             Button("Previous Image", systemImage: "chevron.left") { model.step(-1) }
                 .labelStyle(.iconOnly)
-                .help("Previous image (Left Arrow)")
+                .help("Previous image (A or Left Arrow)")
                 .disabled(model.viewerPosition == 0)
             Button("Next Image", systemImage: "chevron.right") { model.step(1) }
                 .labelStyle(.iconOnly)
-                .help("Next image (Right Arrow)")
+                .help("Next image (F or Right Arrow)")
                 .disabled(model.viewerPosition == model.viewerOrder.count - 1)
             if let position = model.viewerPosition {
                 Text("\((position + 1).formatted()) of \(model.viewerOrder.count.formatted())")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
+            FilterButton()
             Spacer()
             Button("Fit") { zoom = ZoomState() }
                 .disabled(zoom.isFit)

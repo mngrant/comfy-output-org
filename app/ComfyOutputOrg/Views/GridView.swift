@@ -7,6 +7,7 @@ struct GridView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if model.query.scope == .queue { QueueHeader() }
             ArrangeBar()
             Divider()
             if model.arrangement.count == 0 {
@@ -84,6 +85,11 @@ private struct ArrangeBar: View {
     }
 
     @ViewBuilder private var grouping: some View {
+        FilterButton()
+        if model.query.scope == .queue { Text("In the order they are analyzed").foregroundStyle(.secondary).fixedSize() } else { levels }
+    }
+
+    @ViewBuilder private var levels: some View {
         Text("Group by").foregroundStyle(.secondary).fixedSize()
         ForEach(0..<min(model.query.groups.count + 1, 3), id: \.self) { level in
             if level > 0 { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true) }
@@ -93,12 +99,14 @@ private struct ArrangeBar: View {
 
     @ViewBuilder private var sorting: some View {
         @Bindable var model = model
-        Picker("Sort", selection: $model.query.sort) {
-            ForEach(SortOrder.allCases) { Text($0.label).tag($0) }
+        if model.query.scope != .queue {
+            Picker("Sort", selection: $model.query.sort) {
+                ForEach(SortOrder.allCases) { Text($0.label).tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityLabel("Sort order")
         }
-        .labelsHidden()
-        .fixedSize()
-        .accessibilityLabel("Sort order")
         Slider(value: $model.thumbnailSize, in: 100...420) {
             Text("Thumbnail size")
         } minimumValueLabel: {
@@ -126,7 +134,7 @@ private struct ArrangeBar: View {
             })) {
             Text(level == 0 ? "Nothing" : "Then by…").tag(GroupKey?.none)
             Divider()
-            ForEach(GroupKey.allCases.filter { key in !groups.prefix(level).contains(key) }) { key in
+            ForEach(GroupKey.choices.filter { key in !groups.prefix(level).contains(key) }) { key in
                 Label(key.label, systemImage: key.symbol).tag(GroupKey?.some(key))
             }
         }
@@ -425,6 +433,11 @@ struct ImageMenu: View {
             Button("Analyze from iCloud, Then Remove Copy") { model.requestCloudAnalysis(ids) }
                 .disabled(model.job != nil || model.cloudToAnalyze(ids).isEmpty)
             Button("Download from iCloud and Keep") { model.requestDownload(ids) }.disabled(model.job != nil)
+        }
+        let waiting = model.inQueue(ids)
+        if !waiting.isEmpty {
+            if model.queueIsOpen { Button("Analyze Next") { model.analyzeNext(waiting) } }
+            Button("Remove from Queue") { model.removeFromQueue(waiting) }
         }
         if model.queueIsOpen {
             Button("Add to Analysis Queue") { model.addToQueue(ids) }.disabled(model.queueable(ids).isEmpty)

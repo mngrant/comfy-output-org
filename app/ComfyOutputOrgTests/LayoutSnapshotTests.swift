@@ -88,6 +88,14 @@ struct LayoutSnapshotTests {
         try await draw(InspectorView().environment(model), "inspector", dark: false, size: CGSize(width: 310, height: 1000))
         try await draw(SidebarView().environment(model), "sidebar", dark: false, size: CGSize(width: 230, height: 620))
         try await draw(ArrangedNarrow().environment(model), "narrow", dark: false, size: CGSize(width: 440, height: 400))
+        model.query.filter = ImageFilter(letters: ["D", "F"], issues: ["hands"])
+        await model.settle()
+        try await draw(RootView().environment(model), "filtered", dark: false)
+        try await draw(FilterPanel().environment(model), "filter", dark: false, size: CGSize(width: 380, height: 520))
+        try await draw(FilterPanel(forRecipes: true).environment(model), "filter-recipes", dark: true, size: CGSize(width: 380, height: 220))
+        model.query.filter = ImageFilter(leastRating: 5)
+        await model.settle()
+        try await draw(RootView().environment(model), "filtered-empty", dark: true)
     }
 
     @Test(.enabled(if: directory != nil)) func drawRecipes() async throws {
@@ -186,6 +194,11 @@ struct LayoutSnapshotTests {
         model.analyze([9, 10, 12, 3, 14, 5, 16, 18], again: true)
         while model.live?.issues.count != 2 { try await Task.sleep(for: .milliseconds(10)) }
         try await draw(RootView().environment(model), "live-button", dark: false)
+        model.show(.queue)
+        await model.settle()
+        try await draw(RootView().environment(model), "queue", dark: false)
+        model.show(.smart(.all))
+        await model.settle()
         model.openLive()
         try await draw(RootView().environment(model), "live", dark: true)
         try FileManager.default.removeItem(at: hold)
@@ -324,7 +337,7 @@ struct LayoutSnapshotTests {
         late.rented.answer(question, useGPU: true)
         while late.rented.status?.state != .ready || late.live?.current == nil { try await Task.sleep(for: .milliseconds(20)) }
         // Bars with see-through backgrounds don't draw inside the full window.
-        let bars = VStack(spacing: 0) { RentedGPUPanel().frame(width: 330); Spacer(); RentedGPUBadge(); GPUTimeBar(); StatusBar() }
+        let bars = VStack(spacing: 0) { RentedGPUPanel().frame(width: 330); Spacer(); WaitingBar(); RentedGPUBadge(); GPUTimeBar(); StatusBar() }
             .background(Color(nsColor: .windowBackgroundColor)).environment(late)
         try await draw(bars, "gpu-too-short", dark: false, size: CGSize(width: 1000, height: 640))
         guard case .short(_, let terms) = late.rented.outlook() else { throw CancellationError() }
@@ -336,6 +349,9 @@ struct LayoutSnapshotTests {
         try await draw(bars, "gpu-time-up", dark: false, size: CGSize(width: 1000, height: 640))
         late.rented.keepMacFree(true)
         try await draw(bars, "gpu-mac-free", dark: false, size: CGSize(width: 1000, height: 640))
+        late.show(.queue)
+        await late.settle()
+        try await draw(QueueHeader().environment(late), "queue-waiting", dark: true, size: CGSize(width: 900, height: 70))
         late.rented.keepMacFree(false)
         try FileManager.default.removeItem(at: long.folder.appending(path: "hold"))
         while late.job != nil { try await Task.sleep(for: .milliseconds(20)) }

@@ -64,7 +64,9 @@ Without whole images, the rented GPU mostly waits: this Mac looks at each whole 
 For when you need this Mac's graphics power for something else during a run. **Keep This Mac Free** is in the live view and under **Settings > Rented GPU**, and you can turn it on and off at any time. It needs **Send whole images too**. While it is on:
 
 - **No model runs on this Mac.** It still finds faces and hands, cuts the close-ups, compares faces and downloads from iCloud.
-- **The queue waits when no GPU is ready**, for example because its time is up. The app says so and offers another one. Images you haven't agreed to send wait too. An image you stop while it waits is next again.
+- **The queue waits when no GPU is ready**, for example because its time is up. A bar in every view says how many images wait and why, and offers **Rent a GPU…** and **Use This Mac**. Images you haven't agreed to send wait too. An image you stop while it waits is next again.
+- **This Mac goes on by itself when nobody uses it.** If the queue waits because there is no GPU, and the keyboard and mouse were still for 15 minutes, this Mac does the work until you are back or a GPU is there. The switch stays on. Turn this off with **Go on with this Mac when nobody uses it** in Settings.
+- **A GPU you agreed to in advance** that can't be rented is tried again every two minutes, for as long as the queue waits.
 - **Two checks are put off:** the hand checker, which only runs here, and whether your prompt asked for a look, because prompts are never sent. Grades without them are **provisional** and have a small hourglass.
 - **A picture that three attempts gave no usable answer for** is noted as not checked, instead of being checked here.
 

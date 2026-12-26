@@ -130,25 +130,18 @@ struct RecipeTests {
             model.review(ReviewChange(decision: .reject), for: [1, 2, 3], named: "Reject")
             try library.writeEngine("""
                 if [ "$CMD" = trash ]; then echo '{"event":"result","batch_id":9,"trashed":1,"failed":0}'; exit 0; fi
-                case "$ARGS" in
-                  *--without-file*) echo '{"event":"result","saved":1,"recipes":1,"new":0,"no_workflow":1,"left":[],"failed":[],"no_preview":[]}';;
-                  *) echo '{"event":"warning","message":"No recipe was saved: the file is damaged","path":"/nowhere/3.png"}'
-                     echo '{"event":"result","saved":1,"recipes":1,"new":0,"no_workflow":0,"left":[2],"failed":[3],"no_preview":[]}';;
-                esac
+                echo '{"event":"warning","message":"No recipe was saved: the file is damaged","path":"/nowhere/3.png"}'
+                echo '{"event":"result","saved":1,"recipes":1,"new":0,"no_workflow":0,"left":[2],"failed":[3],"no_preview":[]}'
                 """)
             await model.recipes.saveAndTrash([1, 2, 3])
             #expect(library.text("ids-trash.txt") == "1\n" && !library.text("calls.txt").contains("--include-cloud"))
-            let question = try #require(model.recipes.cloudQuestion)
-            #expect(question.ids == [2] && question.trashes)
             let message = try #require(model.recipes.message)
-            #expect(message.isProblem && message.text.contains("1 image couldn’t be read and stayed where it was") && message.details == ["3.png: No recipe was saved: the file is damaged"])
-            await model.recipes.saveAndTrash(question.ids, cloud: .withoutWorkflow)
-            #expect(library.text("ids-trash.txt") == "2\n")
+            #expect(message.isProblem && message.text.contains("2 images couldn’t be read and stayed where they were") && message.details == ["3.png: No recipe was saved: the file is damaged"])
 
             // When saving fails as a whole, nothing is moved.
             try library.writeEngine("echo '{\"event\":\"error\",\"message\":\"The disk is full.\"}'; exit 1")
             await model.recipes.saveAndTrash([3])
-            #expect(library.text("ids-trash.txt") == "2\n" && model.alert?.text == "The disk is full.")
+            #expect(library.text("ids-trash.txt") == "1\n" && model.alert?.text == "The disk is full.")
         }
     }
 
@@ -165,12 +158,9 @@ struct RecipeTests {
         try library.writeEngine("""
             case "$ARGS" in *--include-cloud*) touch "\(here.path)"; echo \(Self.saved);; *) echo '{"event":"result","saved":0,"recipes":0,"new":0,"no_workflow":0,"left":[1],"failed":[],"no_preview":[]}';; esac
             """)
-        model.recipes.save([1])
+        model.recipes.save([1])  // no question: it downloads, saves, and gives the space back
         await model.recipes.finish()
-        let question = try #require(model.recipes.cloudQuestion)
-        #expect(!question.trashes && !library.text("calls.txt").contains("--include-cloud"))
-        model.recipes.answer(question, .download)
-        await model.recipes.finish()
+        #expect(library.text("calls.txt").components(separatedBy: "save-recipes --picked --include-cloud").count == 2 && model.alert == nil && model.recipes.message == nil)
         #expect(library.text("removed") == "/nowhere/1.png" && model.borrowed.isEmpty)
     }
 

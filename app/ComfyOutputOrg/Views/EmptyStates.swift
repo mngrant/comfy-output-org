@@ -77,7 +77,9 @@ struct LibraryBanner: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if model.query.scope == .smart(.versions), model.viewer == .closed {
+        if model.query.scope == .queue {
+            EmptyView()
+        } else if model.query.scope == .smart(.versions), model.viewer == .closed {
             VersionsBanner()
         } else if model.job == nil, model.viewer == .closed {
             if model.query.scope == .smart(.cloudOnly) || model.notAnalyzedCount == 0 { CloudBanner() } else { AnalyzeBanner() }
@@ -213,6 +215,16 @@ struct EmptyListView: View {
         Group {
             if !model.query.search.isEmpty {
                 ContentUnavailableView.search(text: model.query.search)
+            } else if model.query.filter.isActive {
+                ContentUnavailableView {
+                    Label("Nothing Matches the Filter", systemImage: "line.3.horizontal.decrease.circle")
+                } description: {
+                    Text("Showing only: \(model.query.filter.summary())")
+                } actions: {
+                    Button("Clear Filter") { model.query.filter = ImageFilter() }
+                }
+            } else if model.query.scope == .queue {
+                ContentUnavailableView("The Queue Is Empty", systemImage: "list.bullet", description: Text("Choose Analyze to grade images. They are listed here in the order they are done, and you can open, rate, keep or reject them meanwhile."))
             } else {
                 ContentUnavailableView(title, systemImage: symbol, description: Text(text))
             }
@@ -230,7 +242,7 @@ struct EmptyListView: View {
         case nil, .all: "Choose Refresh to look for new images."
         case .versions: "Copies in other sizes, upscaled or refined results, and the same run made on another computer appear here, until you decide which to keep."
         case .notReviewed: "Every image has been marked Keep or Reject."
-        case .keep, .reject: "Select an image and press K to keep it or X to reject it."
+        case .keep, .reject: "Select an image and press D to keep it or X to reject it."
         case .recentlyAnalyzed, .passed, .needsLook, .failed, .likenessFailed, .likenessNotGraded: "Images appear here after they are analyzed."
         case .notAnalyzed:
             switch model.cloudToAnalyze(model.items.map(\.id)).count {

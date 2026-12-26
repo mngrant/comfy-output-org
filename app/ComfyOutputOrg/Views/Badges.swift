@@ -148,7 +148,7 @@ struct DecisionButtons: View {
         HStack(spacing: 6) {
             Button { set(decision == .keep ? .none : .keep) } label: { Label("Keep", systemImage: "checkmark.circle") }
                 .tint(decision == .keep ? .green : nil)
-                .help("Keep (K)")
+                .help("Keep (D or K)")
                 .accessibilityLabel("Keep")
                 .accessibilityAddTraits(decision == .keep ? .isSelected : [])
             Button { set(decision == .reject ? .none : .reject) } label: { Label("Reject", systemImage: "xmark.circle") }

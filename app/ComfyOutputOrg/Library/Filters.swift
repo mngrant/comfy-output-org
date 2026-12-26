@@ -75,6 +75,18 @@ enum Scope: Hashable, Sendable {
     case root(Int64)
     /// Not a list of images: see `RecipesView`.
     case recipes
+    /// What is being analyzed, what comes next and what was just graded.
+    case queue
+
+    /// For the activity log, which never names a folder.
+    var logName: String {
+        switch self {
+        case .smart(let list): list.rawValue
+        case .root: "folder"
+        case .recipes: "recipes"
+        case .queue: "queue"
+        }
+    }
 
     /// Two lists keep their own grouping and sorting, because the usual ones would hide what they are for.
     var arrangementKeys: (groups: String, sort: String) {
@@ -89,7 +101,7 @@ enum Scope: Hashable, Sendable {
         switch self {
         case .smart(let list): list.contains(item)
         case .root(let id): item.rootID == id && SmartList.all.contains(item)
-        case .recipes: false
+        case .recipes, .queue: false
         }
     }
 }

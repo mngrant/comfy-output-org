@@ -81,6 +81,10 @@ actor LibraryDatabase {
         _ = try? connection.query("SELECT image_id, set_id FROM image_versions WHERE 1 \(byImage)") { sets[$0.int(0)] = $0.int(1) }
         var shown: [Int64: Int64] = [:]
         _ = try? connection.query("SELECT image_id, shows FROM image_sheets WHERE 1 \(byImage)") { shown[$0.int(0)] = $0.int(1) }
+        var kinds: [Int64: Set<String>] = [:]
+        _ = try connection.query("SELECT DISTINCT image_id, category FROM issues WHERE 1 \(byImage)") { row in
+            if let kind = row.text(1) { kinds[row.int(0), default: []].insert(kind) }
+        }
         var postponed: Set<Int64> = []
         _ = try? connection.query("SELECT image_id FROM postponed WHERE 1 \(byImage)") { postponed.insert($0.int(0)) }
         return try connection.query("""
@@ -127,6 +131,7 @@ actor LibraryDatabase {
             item.likenessScore = row.optDouble(27)
             item.likeness = row.text(28).flatMap(LikenessVerdict.init)
             item.issueCount = Int(row.int(29))
+            item.issueKinds = kinds[item.id] ?? []
             item.review = Review(decision: row.text(30).flatMap(Decision.init) ?? .none, rating: Int(row.int(31)),
                                  subjectOverride: row.text(32), notes: row.text(33))
             item.analyzedAt = row.optDouble(34)

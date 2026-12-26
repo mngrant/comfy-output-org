@@ -6,7 +6,7 @@ struct RecipesView: View {
     private static let size = 190.0
 
     var body: some View {
-        let book = model.recipes, shown = book.shown(search: model.query.search)
+        let book = model.recipes, shown = book.shown(search: model.query.search, filter: model.query.filter)
         VStack(spacing: 0) {
             RecipeFilterBar()
             Divider()
@@ -44,7 +44,7 @@ struct RecipesView: View {
                 Text(model.recipes.state == .toTry ? "Nothing left to try here." : "Try another search or filter.")
             } actions: {
                 Button("Show All Recipes") {
-                    (model.recipes.state, model.recipes.model, model.query.search) = (nil, nil, "")
+                    (model.recipes.state, model.recipes.model, model.query.search, model.query.filter) = (nil, nil, "", ImageFilter())
                 }
             }
         }
@@ -57,6 +57,7 @@ private struct RecipeFilterBar: View {
     var body: some View {
         @Bindable var book = model.recipes
         HStack(spacing: 14) {
+            FilterButton(forRecipes: true)
             Picker("State", selection: $book.state) {
                 ForEach(Recipe.State.allCases, id: \.self) { state in
                     Text("\(state.label) (\(book.all.count { $0.state == state }.formatted()))").tag(Recipe.State?.some(state))
@@ -464,7 +465,7 @@ struct RecipeBar: View {
         let book = model.recipes
         if let progress = book.progress, progress.total > 1 || progress.isDownloading {
             bar {
-                Text(progress.isStopping ? "Stopping…" : "\(progress.isDownloading ? "Downloading and saving" : "Saving") recipes: \(progress.done.formatted()) of \(progress.total.formatted())").monospacedDigit()
+                Text(progress.isStopping ? "Stopping…" : "\(progress.isDownloading ? "Downloading from iCloud and saving" : "Saving") recipes: \(progress.done.formatted()) of \(progress.total.formatted())").monospacedDigit()
                 ProgressView(value: min(Double(progress.done), Double(progress.total)), total: Double(progress.total))
                 Button("Stop") { book.requestStop() }.disabled(progress.isStopping)
             }
@@ -500,15 +501,6 @@ struct RecipeQuestions: ViewModifier {
     func body(content: Content) -> some View {
         let book = model.recipes
         content
-            .confirmationDialog(cloudTitle, isPresented: Binding(get: { book.cloudQuestion != nil }, set: { if !$0 { book.cloudQuestion = nil } }),
-                                titleVisibility: .visible, presenting: book.cloudQuestion) { question in
-                Button("Download and Save") { book.answer(question, .download) }
-                Button("Save Without Workflow") { book.answer(question, .withoutWorkflow) }
-                Button(question.trashes ? "Leave Them There" : "Cancel", role: .cancel) {}
-            } message: { question in
-                let size = model.downloadSize(question.ids).formatted(.byteCount(style: .file))
-                Text("The workflow is inside the file. Downloading takes \(size), and the copies are removed from this Mac again afterwards. Without the workflow, a recipe has only what the library already knows.\(question.trashes ? " Either way, the images go to the Trash once their recipes are saved. Until then they stay where they are." : "")")
-            }
             .confirmationDialog(deleteTitle, isPresented: Binding(get: { book.deleteRequest != nil }, set: { if !$0 { book.deleteRequest = nil } }),
                                 titleVisibility: .visible, presenting: book.deleteRequest) { ids in
                 Button(ids.count == 1 ? "Delete Recipe" : "Delete Recipes", role: .destructive) { Task { await book.delete(ids) } }
@@ -517,11 +509,6 @@ struct RecipeQuestions: ViewModifier {
                 Text(ids.contains { book.recipe($0).map { book.originals($0).isEmpty } ?? true }
                      ? "Where the image is already gone, this deletes the last copy of its workflow. This can’t be undone." : "The images stay in the library. This can’t be undone.")
             }
-    }
-
-    private var cloudTitle: String {
-        let count = model.recipes.cloudQuestion?.ids.count ?? 0
-        return count == 1 ? "This image is only in iCloud. Download it to save its recipe?" : "\(count.formatted()) images are only in iCloud. Download them to save their recipes?"
     }
 
     private var deleteTitle: String {

@@ -63,12 +63,14 @@ struct RemoteSettings: View {
             }
             .disabled(rented.isBusy)
             Section {
-                Toggle("Keep this Mac free", isOn: Binding(get: { rented.keepsMacFree }, set: { rented.keepMacFree($0) }))
+                Toggle("Keep this Mac free", isOn: Binding(get: { rented.wantsMacFree }, set: { rented.keepMacFree($0) }))
                     .disabled(!rented.isOn || rented.whyNotFree != nil)
+                Toggle("Go on with this Mac when nobody uses it", isOn: Binding(get: { model.setting("app_mac_when_idle") == "1" }, set: { model.setSetting("app_mac_when_idle", $0 ? "1" : "0") }))
+                    .disabled(!rented.wantsMacFree)
             } header: {
                 Text("Working on this Mac meanwhile")
             } footer: {
-                note("For when you need this Mac’s graphics power yourself. The rented GPU then does all the looking. While none is ready, the queue waits.\n\nTwo checks can only be done here: the hand checker, and whether your prompt asked for a look, because prompts are never sent. They wait, and grades without them are marked as provisional until you let this Mac catch up. Needs “Send whole images too”. You can also switch this in the live view.")
+                note("For when you need this Mac’s graphics power yourself. The rented GPU then does all the looking. While none is ready, the queue waits.\n\nTwo checks can only be done here: the hand checker, and whether your prompt asked for a look, because prompts are never sent. They wait, and grades without them are marked as provisional until you let this Mac catch up. Needs “Send whole images too”. You can also switch this in the live view.\n\nWhen the queue waits because no GPU is there, and nobody touched the keyboard or mouse for 15 minutes, this Mac goes on by itself. It stops again within moments when you are back. Turn that off if other programs work on this Mac while you are away.")
             }
             Section {
                 stepper("Highest price per hour", "remote_max_price", 0.1...5, 0.1) { RentedGPU.money($0) }
@@ -179,12 +181,19 @@ struct RentedGPUBadge: View {
                     TimelineView(.periodic(from: status.since, by: 1)) { context in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(title(status)).fontWeight(.medium)
+                            if let trouble = model.rented.trouble {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Label(trouble, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                    Button("Dismiss", systemImage: "xmark") { model.rented.trouble = nil }.labelStyle(.iconOnly).buttonStyle(.borderless)
+                                }
+                            }
                             Text("\(Duration.seconds(max(0, context.date.timeIntervalSince(status.since))).formatted(.time(pattern: .minuteSecond))), about \(RentedGPU.money(model.rented.cost(at: context.date))) of at most \(RentedGPU.money(model.rented.limit))\(deletion(status, at: context.date))")
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
                     }
                     Spacer()
+                    if model.rented.isPreparing { ProgressView().controlSize(.small); Text("Asking Runpod for a price…").fixedSize() }
                     AddGPUButton()
                     Button(model.rented.pods.count > 1 ? "Stop and Delete All" : "Stop and Delete Pod") { model.rented.stop() }
                         .disabled(!model.rented.pods.contains(where: \.isUsable))
@@ -236,7 +245,7 @@ struct GPUTimeBar: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if model.queueIsOpen, model.rented.status != nil || model.rented.isTimeUp {
+        if model.queueIsOpen, model.rented.status != nil || model.rented.isTimeUp, !WaitingBar.isShown(model) {
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 if let outlook = model.rented.outlook(at: context.date) {
                     VStack(spacing: 0) {
@@ -280,7 +289,7 @@ struct GPUTimeBar: View {
             return "When this GPU’s time is up, another one is rented for up to \(terms.text(at: price)), if images are left."
         case .timeUp(let images):
             if model.rented.keepsMacFree {
-                return "The rented GPU’s time is up, and \(AppModel.count(images, "image")) \(images == 1 ? "waits" : "wait") because this Mac is kept free."
+                return "The rented GPU’s time is up, and \(AppModel.count(images, "image")) \(images == 1 ? "waits" : "wait") because this Mac is kept free.\(model.rented.explanation.map { " \($0)" } ?? "")"
             }
             let time = model.rented.timeLeft(at: now).map { " This Mac needs about \(RentedGPU.time($0)) for \(images == 1 ? "it" : "them")." } ?? ""
             let why = model.rented.explanation.map { $0.hasPrefix("No other GPU") ? " \($0)" : "" } ?? ""
@@ -316,7 +325,7 @@ struct RentedGPUPanel: View {
                     }
                     Text("\(status.gpu) on Runpod, \(RentedGPU.money(status.price)) an hour\(rented.pods.count > 1 ? " each" : "")")
                     if let left = rented.timeLeft(), rented.isUsedByRun {
-                        Text("Queue: about \(RentedGPU.time(left)). \(rented.pods.count > 1 ? "GPUs" : "GPU"): \(RentedGPU.time((rented.ends ?? status.ends).timeIntervalSinceNow)) left.").monospacedDigit()
+                        Text("Queue: \(rented.uncovered().map { "\(AppModel.count($0, "image")) won’t be done in this time" } ?? (rented.isRoughGuess ? "roughly" : "about") + " " + RentedGPU.time(left)). \(rented.pods.count > 1 ? "GPUs" : "GPU"): \(RentedGPU.time((rented.ends ?? status.ends).timeIntervalSinceNow)) left.").monospacedDigit()
                     }
                     ForEach(rented.pods) { pod in
                         if let name = pod.status.pod {
@@ -330,9 +339,8 @@ struct RentedGPUPanel: View {
                             }
                         }
                     }
-                } else if let explanation = rented.explanation {
-                    Text(explanation).fixedSize(horizontal: false, vertical: true)
                 }
+                if let explanation = rented.explanation { Text(explanation).fixedSize(horizontal: false, vertical: true) }
                 if rented.status != nil || rented.tally.sentCount > 0 {
                     Text(Self.counts(rented.tally)).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -383,7 +391,7 @@ struct KeepMacFreeToggle: View {
     var body: some View {
         let rented = model.rented
         VStack(alignment: .leading, spacing: 3) {
-            Toggle(isOn: Binding(get: { rented.keepsMacFree && rented.whyNotFree == nil }, set: { rented.keepMacFree($0) })) {
+            Toggle(isOn: Binding(get: { rented.wantsMacFree && rented.whyNotFree == nil }, set: { rented.keepMacFree($0) })) {
                 Text("Keep This Mac Free").foregroundStyle(.primary).frame(maxWidth: .infinity, alignment: .leading)
             }
             .toggleStyle(.switch)
@@ -397,6 +405,7 @@ struct KeepMacFreeToggle: View {
     private var explanation: String {
         let rented = model.rented
         if let why = rented.whyNotFree { return why }
+        if rented.isFillingIn { return "Nobody is using this Mac, so it goes on with the queue. It is free again as soon as you are back or a GPU is ready." }
         guard rented.keepsMacFree else { return "Leaves this Mac’s models off, so you can use its graphics power yourself." }
         if rented.isHolding, rented.status == nil, model.queue.isEmpty { return "The last image waits for a GPU. Turn this off to finish it on this Mac." }
         if rented.isHolding, rented.status == nil { return "The queue waits. Rent another GPU, or turn this off to go on with this Mac." }

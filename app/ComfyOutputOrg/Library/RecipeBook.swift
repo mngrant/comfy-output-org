@@ -33,12 +33,7 @@ final class RecipeBook {
     private(set) var progress: Progress?
     var message: Notice?
 
-    /// Images whose workflow is only in iCloud. Nothing is downloaded until the person has chosen.
-    struct CloudQuestion { var ids: [Int64], picked: Bool, trashes: Bool }
-    var cloudQuestion: CloudQuestion?
-
-    enum Cloud { case ask, download, withoutWorkflow }
-    private struct Request { var ids: [Int64], picked: Bool, cloud: Cloud }
+    private struct Request { var ids: [Int64], picked: Bool }
     private struct Result { var left: [Int64] = [], failed: [Int64] = [], isComplete = false }
 
     @ObservationIgnored weak var app: AppModel?
@@ -60,9 +55,9 @@ final class RecipeBook {
 
     var models: [String] { Set(all.compactMap(\.model)).sorted { $0.localizedStandardCompare($1) == .orderedAscending } }
 
-    func shown(search: String) -> [Recipe] {
+    func shown(search: String, filter: ImageFilter = ImageFilter()) -> [Recipe] {
         let search = SearchText(search)
-        return all.filter { (state == nil || $0.state == state) && (model == nil || $0.model == model) && search.matches($0.searchBytes) }
+        return all.filter { (state == nil || $0.state == state) && (model == nil || $0.model == model) && search.matches($0.searchBytes) && filter.matches($0) }
     }
 
     func click(_ id: Int64, among order: [Int64], command: Bool, shift: Bool) {
@@ -123,22 +118,13 @@ final class RecipeBook {
     // MARK: Saving
 
     /// For images the person picked. A recipe then shows the picked image, and is one to try again.
-    func save(_ ids: [Int64]) { enqueue(Request(ids: ids, picked: true, cloud: .ask)) }
-
-    /// Answers `cloudQuestion`.
-    func answer(_ question: CloudQuestion, _ cloud: Cloud) {
-        if question.trashes {
-            Task { await saveAndTrash(question.ids, cloud: cloud) }
-        } else {
-            enqueue(Request(ids: question.ids, picked: question.picked, cloud: cloud))
-        }
-    }
+    func save(_ ids: [Int64]) { enqueue(Request(ids: ids, picked: true)) }
 
     /// An image goes to the Trash only when its recipe is saved.
-    func saveAndTrash(_ ids: [Int64], cloud: Cloud = .ask) async {
+    func saveAndTrash(_ ids: [Int64]) async {
         guard let app, !ids.isEmpty else { return }
         await finish()
-        let work = Task { await run(Request(ids: ids, picked: false, cloud: cloud), trashes: true) }
+        let work = Task { await run(Request(ids: ids, picked: false), trashes: true) }
         worker = Task { _ = await work.value }  // so that quitting and moving the library wait for it
         let result = await work.value
         worker = nil
@@ -146,14 +132,13 @@ final class RecipeBook {
         guard result.isComplete else { return }
         let kept = Set(result.left + result.failed)
         await app.trash(ids.filter { !kept.contains($0) })
-        if cloud == .ask, !result.left.isEmpty { cloudQuestion = CloudQuestion(ids: result.left, picked: false, trashes: true) }
     }
 
     private func enqueue(_ request: Request) {
         guard app?.phase == .ready, !request.ids.isEmpty else { return }
         saving.formUnion(request.ids)
         // Images picked one after another while the engine is busy go together in its next run.
-        if request.cloud == .ask, let last = waiting.last, last.cloud == .ask, last.picked == request.picked {
+        if let last = waiting.last, last.picked == request.picked {
             waiting[waiting.count - 1].ids = last.ids.filter { !request.ids.contains($0) } + request.ids
         } else {
             waiting.append(request)
@@ -174,25 +159,23 @@ final class RecipeBook {
         await app.finishWrites()  // the subject and notes go into the recipe
         let ids = request.ids
         saving.formUnion(ids)
-        progress = Progress(total: ids.count, isDownloading: request.cloud == .download)
+        // The workflow is inside the file. One that is only in iCloud is downloaded for it, and that copy goes again right after.
+        let files = ids.compactMap(app.item).filter { !app.cloudDownload.isLocal($0.path) && app.cloudDownload.stamp($0.path) != nil }
+        progress = Progress(total: ids.count, isDownloading: !files.isEmpty)
         defer {
             progress = nil
             saving.subtract(ids)
         }
         var arguments = ["save-recipes"] + (request.picked ? ["--picked"] : [])
         var borrowed: [String: String] = [:]
-        switch request.cloud {
-        case .ask: break
-        case .withoutWorkflow: arguments.append("--without-file")
-        case .download:
-            let files = app.cloudOnly(ids).compactMap(app.item)
+        if !files.isEmpty {
             if let problem = app.spaceProblem(for: files) {
                 app.alert = AlertMessage(title: "Not enough space", text: problem)
                 return Result()
             }
             arguments.append("--include-cloud")
-            // Copies that are here already, or that an analysis is using, aren't this one's to remove.
-            for path in files.map(\.path) where !app.cloudDownload.isLocal(path) && app.borrowed[path] == nil { borrowed[path] = app.cloudDownload.stamp(path) }
+            // Copies that an analysis is using aren't this one's to remove.
+            for path in files.map(\.path) where app.borrowed[path] == nil { borrowed[path] = app.cloudDownload.stamp(path) }
             app.borrowed.merge(borrowed) { old, _ in old }  // removed even if the app quits partway
             await CloudPreviews.shared.willDownload(files.map(\.path))
         }
@@ -224,8 +207,7 @@ final class RecipeBook {
         }
         await load()
         let result = Result(left: list("left"), failed: list("failed"), isComplete: true)
-        if request.cloud == .ask, !trashes, !result.left.isEmpty { cloudQuestion = CloudQuestion(ids: result.left, picked: request.picked, trashes: false) }
-        message = Self.summary(values, of: ids.count, left: request.cloud == .ask ? 0 : result.left.count, trashes: trashes, notes: notes)
+        message = Self.summary(values, of: ids.count, left: result.left.count, trashes: trashes, notes: notes)
         return result
     }
 

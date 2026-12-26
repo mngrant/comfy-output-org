@@ -18,10 +18,16 @@ uv sync --python 3.12
 2. Choose your image folder (ComfyUI's output) and, for face swaps, your source photos (usually ComfyUI's input). Run the **Health Check** on the same screen, then press **Continue**.
 3. Press **Analyze All** or **Try 50 First** in the bar above your images. Try a small batch first and compare the grades with your own judgment.
 
-   While it works, press **Watch Live** to see each image as the vision model checks it: what it is looking at, what it says, and the grade. The queue there shows what comes next. Drag to reorder, or add more images from the grid with **Add to Analysis Queue**. Images you have rejected wait at the end. When only those are left, a bar offers **Skip Rejects**; otherwise they are graded too.
+   While it works, press **Watch Live** to see each image as the vision model checks it: what it is looking at, what it says, and the grade. The queue there shows what comes next. Click a row to open it, drag to reorder, or add more images from the grid with **Add to Analysis Queue**. Images you have rejected wait at the end. When only those are left, a bar offers **Skip Rejects**; otherwise they are graded too.
 
    The queue is saved in your library all the time. After a stop, a quit or a crash, the bar at the bottom shows how many images are left. Press **Continue Analyzing** to go on.
-4. Mark images Keep (K) or Reject (X). After 20 or more, use **Calibrate** in Settings to tune the pass marks to your taste.
+
+   **Queue** in the sidebar shows the same as a full list: what is being analyzed, what comes next and what was just graded, with the pace and the time left. Open, rate, keep or reject images there while the analysis goes on.
+4. Mark images Keep (D) or Reject (X). After 20 or more, use **Calibrate** in Settings to tune the pass marks to your taste.
+
+**With the left hand alone:** **A** and **F** go to the previous and next image, **D** keeps, **X** rejects, **S** saves the recipe, **R** rejects and saves the recipe, **Z** clears the decision, and **1** to **5** rate. The arrow keys, **K** and **U** work too.
+
+**Filter:** the button is in every list, in the viewer, in the live view and in Recipes. Choose grades, decisions, ratings, kinds of issues, likeness, model families and more. The filter stays on when you open another list, until you clear it.
 
 Grades are a sorting aid and accuracy varies by style, so look before you delete.
 
@@ -62,7 +68,7 @@ Some images fail, but the idea is worth another try. A recipe keeps what you nee
 - **Clean up:** **Move Rejects to Trash** offers **Save Recipes, Then Move to Trash**. An image goes only once its recipe is saved.
 - **Try again:** open **Recipes** in the sidebar. Note what to try next, copy the prompt, or drag the workflow into ComfyUI's window. Mark a recipe as done when you're finished with it.
 - **One recipe per workflow:** images that differ only in their seed share a recipe, which lists every seed. It shows the best graded image, or the one you saved last by hand.
-- **Images in iCloud:** the workflow is inside the file, so the app asks before it downloads anything, and removes the copy afterwards. You can also save the recipe without its workflow.
+- **Images in iCloud:** the workflow is inside the file, so the app downloads the image, saves the recipe and removes the downloaded copy again. The image itself stays in iCloud.
 
 Recipes are in the library, so they move with it and are encrypted with it. A workflow you copy, save or drag out is plain text. Source photos aren't part of a recipe, only their names.
 
@@ -137,10 +143,14 @@ The first of these that gives a readable name. No face recognition or image anal
 | Moved library | `Comfy Output Org Library` in the folder you chose. `library.json` in the support folder says where |
 | Previews | `previews.noindex` next to the library file |
 | Recipes | Inside the library file |
+| Activity log | `~/Library/Application Support/ImageOrg/activity.jsonl`. See below |
 | Face models | `~/Library/Application Support/ImageOrg/models` |
 | Sidecars | Off for new libraries. When on, `IMAGE.png.imageorg.json` beside each image or in a hidden folder. These are plain text, and anyone who can open the folder can read them |
 | Design and contract | `docs/CONTRACT.md` |
 | Public test images | `samples/` (from ComfyUI's official examples; not checked in) |
+
+### The activity log
+The app notes what happens during use, so that problems and slow spots can be found later: how long runs take compared with the estimate, when and why the queue waits, what happens to rented GPUs, which lists and keys are used, and how often your decisions agree with the grades. It holds only numbers and fixed words, and the reasons of errors with names and paths taken out. It has no file names, folders, prompts or keys, and it is never sent anywhere. Turn it off, open it or delete it under **Settings > General**. It keeps at most about 2 MB.
 
 ## Tests
 ```bash

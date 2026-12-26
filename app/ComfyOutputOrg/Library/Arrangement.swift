@@ -3,6 +3,11 @@ import Synchronization
 
 enum GroupKey: String, CaseIterable, Sendable, Identifiable {
     case subject, model, family, date, month, source, prompt, lora, workflow, folder, verdict, batch, versions
+    /// Only for the queue, which is always in these parts.
+    case queue
+
+    /// What the person can group by.
+    static let choices = allCases.filter { $0 != .queue }
 
     var id: String { rawValue }
 
@@ -21,6 +26,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .verdict: "Verdict"
         case .batch: "Analysis Batch"
         case .versions: "Versions"
+        case .queue: "Queue"
         }
     }
 
@@ -37,6 +43,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .verdict: "checkmark.seal"
         case .batch: "clock.arrow.circlepath"
         case .versions: "square.on.square"
+        case .queue: "list.bullet"
         }
     }
 
@@ -53,6 +60,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .folder: "Unknown folder"
         case .verdict, .batch: "Not analyzed"
         case .versions: "No other versions"
+        case .queue: "Not in the queue"
         }
     }
 
@@ -72,6 +80,7 @@ enum GroupKey: String, CaseIterable, Sendable, Identifiable {
         case .verdict: item.verdict?.rawValue
         case .batch: item.batchStart.map { String($0) }
         case .versions: item.versionSet.map(String.init)
+        case .queue: nil
         }
         return raw?.isEmpty == true ? nil : raw
     }
@@ -200,6 +209,7 @@ struct ViewQuery: Sendable, Equatable {
     var sort: SortOrder = .newest
     /// Only for the list of versions, which holds undecided sets otherwise.
     var showsDecidedVersions = false
+    var filter = ImageFilter()
 }
 
 /// The result of filtering, sorting and grouping the library.
@@ -212,10 +222,13 @@ struct Arrangement: Sendable, Equatable {
     var rootCounts: [Int64: Int] = [:]
     /// The images of each set of versions, best first, whatever this list shows.
     var versionSets: [Int64: [Int64]] = [:]
+    /// What the filter offers, from the whole library.
+    var families: [String] = []
+    var issueKinds: [String] = []
 
     var order: [Int64] { groups.isEmpty ? flat : groups.flatMap(\.allItems) }
 
-    static func make(items: [ImageItem], query: ViewQuery) -> Arrangement {
+    static func make(items: [ImageItem], query: ViewQuery, line: QueueLine = QueueLine()) -> Arrangement {
         var items = items
         if query.groups.contains(.batch) { AnalysisBatches.assign(&items) }  // from all images, so filtering never splits one
         var result = Arrangement()
@@ -224,11 +237,26 @@ struct Arrangement: Sendable, Equatable {
         var found: Set<Int64> = []  // a search for one version shows its whole set
         let search = SearchText(query.search)
         var matching: [Int] = []
+        var families: Set<String> = [], kinds: Set<String> = []
         for (index, item) in items.enumerated() {
+            if SmartList.all.contains(item) { families.insert(item.family ?? "") }
+            kinds.formUnion(item.issueKinds)
             for list in SmartList.allCases where list.contains(item) { result.smartCounts[list, default: 0] += 1 }
             if SmartList.all.contains(item) { result.rootCounts[item.rootID, default: 0] += 1 }
             let isInScope = query.scope.contains(item) || isVersions && query.showsDecidedVersions && item.versionSet != nil
-            if isInScope && search.matches(item) { if isVersions { found.insert(item.versionSet!) } else { matching.append(index) } }
+            if isInScope && search.matches(item) && query.filter.matches(item) { if isVersions { found.insert(item.versionSet!) } else { matching.append(index) } }
+        }
+        result.families = families.sorted { $0.isEmpty ? false : $1.isEmpty ? true : $0.localizedStandardCompare($1) == .orderedAscending }
+        result.issueKinds = kinds.sorted()
+        if query.scope == .queue {
+            let place = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+            var seen: Set<Int64> = []  // graded again counts once, where it comes first
+            result.groups = line.parts.compactMap { part in
+                let ids = part.items.filter { id in place[id].map { search.matches(items[$0]) && query.filter.matches(items[$0]) } == true && seen.insert(id).inserted }
+                return ids.isEmpty ? nil : GroupNode(id: "\u{1F}queue=\(part.id)", key: .queue, title: part.title, depth: 0, count: ids.count, children: [], items: ids)
+            }
+            result.count = seen.count
+            return result
         }
         if isVersions { matching = items.indices.filter { items[$0].versionSet.map(found.contains) ?? false } }
         matching.sort { query.sort.areInOrder(items[$0], items[$1]) }

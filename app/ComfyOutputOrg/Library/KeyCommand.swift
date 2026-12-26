@@ -12,15 +12,20 @@ enum KeyCommand: Equatable, Sendable {
 
     enum FocusKind { case text, list, otherControl, none }
 
-    /// - Parameter focus: What has the keyboard. Typing in a text field never triggers a shortcut.
-    init?(characters: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags, focus: FocusKind) {
+    /// Everything for reviewing is under the left hand: A and F go back and forth, D keeps, X rejects, S saves the recipe, R
+    /// rejects and saves it, Z clears. The arrow keys, K and U do the same as ever.
+    /// - Parameters:
+    ///   - focus: What has the keyboard. Typing in a text field never triggers a shortcut.
+    ///   - isViewing: One large image is open. No list can be seen to move in then, so the arrow keys go through the images
+    ///     whatever was clicked before.
+    init?(characters: String, keyCode: UInt16, modifiers: NSEvent.ModifierFlags, focus: FocusKind, isViewing: Bool = false) {
         guard focus != .text else { return nil }
         let flags = modifiers.intersection([.command, .option, .control, .shift])
         if flags == .command, characters.lowercased() == "a" { self = .selectAll; return }
         guard flags.isEmpty || flags == .shift else { return nil }
 
         // A focused list or button keeps the keys it needs itself.
-        if focus == .none {
+        if focus == .none || isViewing && (focus == .list || (123...126).contains(keyCode)) {
             switch keyCode {
             case 123: self = .move(.left, extend: flags == .shift); return
             case 124: self = .move(.right, extend: flags == .shift); return
@@ -33,14 +38,30 @@ enum KeyCommand: Equatable, Sendable {
         if keyCode == 53 { self = .closeViewer; return }
         guard flags.isEmpty else { return nil }
         switch characters.lowercased() {
-        case "k": self = .decide(.keep)
+        case "d", "k": self = .decide(.keep)
         case "x": self = .decide(.reject)
-        case "u": self = .decide(.none)
+        case "z", "u": self = .decide(.none)
+        case "a": self = .move(.left, extend: false)
+        case "f": self = .move(.right, extend: false)
         case "c": self = .compare
         case "s": self = .saveRecipe(rejects: false)
         case "r": self = .saveRecipe(rejects: true)
         case let digit where digit.count == 1 && ("0"..."5").contains(digit): self = .rate(Int(digit)!)
         default: return nil
+        }
+    }
+
+    /// For the activity log.
+    var name: String {
+        switch self {
+        case .move: "move"
+        case .toggleViewer: "open"
+        case .closeViewer: "close"
+        case .decide(let decision): decision == .none ? "clear" : decision.rawValue
+        case .rate: "rate"
+        case .selectAll: "all"
+        case .compare: "compare"
+        case .saveRecipe(let rejects): rejects ? "reject_recipe" : "recipe"
         }
     }
 

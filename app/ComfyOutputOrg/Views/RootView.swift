@@ -81,7 +81,7 @@ struct LibraryView: View {
         } detail: {
             content
                 .frame(minWidth: 420)
-                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { RentedGPUBadge(); GPUTimeBar(); SavedQueueBar(); ProvisionalBar(); RecipeBar(); StatusBar() } }
+                .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { WaitingBar(); RentedGPUBadge(); GPUTimeBar(); SavedQueueBar(); ProvisionalBar(); RecipeBar(); StatusBar() } }
                 .inspector(isPresented: Binding(get: { model.showInspector && model.viewer != .live },
                                                 set: { if model.viewer != .live { model.showInspector = $0 } })) {
                     Group { if model.query.scope == .recipes { RecipeInspector() } else { InspectorView() } }
@@ -170,12 +170,13 @@ struct LibraryView: View {
         case .smart(let list): list.label
         case .root(let id): model.roots.first { $0.id == id }?.name ?? "Folder"
         case .recipes: "Recipes"
+        case .queue: "Queue"
         }
     }
 
     private var subtitle: String {
-        if model.query.scope == .recipes { return AppModel.count(model.recipes.shown(search: model.query.search).count, "recipe") }
-        let total = AppModel.count(model.arrangement.count, "image")
+        if model.query.scope == .recipes { return AppModel.count(model.recipes.shown(search: model.query.search, filter: model.query.filter).count, "recipe") }
+        let total = AppModel.count(model.arrangement.count, "image") + (model.query.filter.isActive ? ", filtered" : "")
         return model.selection.count > 1 ? "\(total), \(model.selection.count.formatted()) selected" : total
     }
 
@@ -361,7 +362,7 @@ struct StatusBar: View {
                     Button("Watch Live", systemImage: "eye") { model.openLive() }
                         .help("See what the vision model is looking at and what it finds")
                 }
-                if job.isAnalysis, !model.rented.isTimeUp { JoinGPUButton() }  // the bar above has one then
+                if job.isAnalysis, !model.rented.isTimeUp, !WaitingBar.isShown(model) { JoinGPUButton() }  // the bar above has one then
                 Button("Stop") { model.requestStop() }
                     .disabled(job.isStopping)
             }
@@ -391,7 +392,13 @@ struct StatusBar: View {
         guard let total = job.total, total > 0 else { return job.done > 0 ? "\(job.title): \(job.done.formatted())" : "\(job.title)…" }
         return "\(job.title): \(job.done.formatted()) of \(total.formatted())" + (job.step.map { ", \($0)" } ?? "")
             + (job.isAnalysis && model.rented.isHolding ? model.rented.readyCount == 0 ? ". Waiting for a rented GPU" : ". Waiting for your yes or this Mac" : "")
-            + (job.isAnalysis ? model.rented.timeLeft().map { ". About \(RentedGPU.time($0)) left" } ?? "" : "")
+            + (job.isAnalysis ? timeLeft : "")
+    }
+
+    private var timeLeft: String {
+        guard let left = model.rented.timeLeft() else { return "" }
+        if let count = model.rented.uncovered() { return ". \(AppModel.count(count, "image")) won’t be done in the GPU’s time" }
+        return model.rented.isRoughGuess ? ". Roughly \(RentedGPU.time(left)) left" : ". About \(RentedGPU.time(left)) left"
     }
 
     private func bar(@ViewBuilder _ content: () -> some View) -> some View {
@@ -447,7 +454,7 @@ struct KeyMonitor: NSViewRepresentable {
         private func handle(_ event: NSEvent) -> Bool {
             guard let window, event.window === window, window.attachedSheet == nil, NSApp.modalWindow == nil,
                   let command = KeyCommand(characters: event.charactersIgnoringModifiers ?? "", keyCode: event.keyCode,
-                                           modifiers: event.modifierFlags, focus: KeyCommand.focusKind(in: window))
+                                           modifiers: event.modifierFlags, focus: KeyCommand.focusKind(in: window), isViewing: model.viewer.showsPicked)
             else { return false }
             return model.handle(command)
         }

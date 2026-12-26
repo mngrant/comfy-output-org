@@ -1562,10 +1562,11 @@ def test_a_free_mac_waits_for_a_gpu(conn, image, images, runpod, ollama, hand_ch
     assert events()[-1]["analyzed"] == 6 and not ollama.chats and not hand_checker
 
 
-def test_a_free_mac_also_waits_when_no_pod_is_left_at_the_start(conn, image, images, runpod, ollama, hand_checker, tmp_path, monkeypatch, events):
+@pytest.mark.parametrize("value", ["0", "idle"])  # the app sets the second when nobody uses this Mac
+def test_a_free_mac_also_waits_when_no_pod_is_left_at_the_start(value, conn, image, images, runpod, ollama, hand_checker, tmp_path, monkeypatch, events):
     run = wholes(conn, image, tmp_path, monkeypatch, images, remote_only="1", hand_model=HANDS)
     seen, start = [], time.monotonic()
-    meanwhile(conn, (lambda c: time.monotonic() > start + 1, lambda c: (seen.extend([graded(c), len(ollama.chats)]), free(c, False))))
+    meanwhile(conn, (lambda c: time.monotonic() > start + 1, lambda c: (seen.extend([graded(c), len(ollama.chats)]), c.execute("UPDATE settings SET value=? WHERE key='remote_only'", (value,)))))
     with standard_input({}):
         assert cli.main(run.arguments) == 0
     assert seen == [0, 0] and graded(conn) == 6 and ollama.chats and not runpod.asked

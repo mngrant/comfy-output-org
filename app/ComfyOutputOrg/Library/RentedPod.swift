@@ -13,6 +13,8 @@ final class RentedPod: Identifiable {
     @ObservationIgnored var watching: Task<Void, Never>?
 
     nonisolated var id: Int { place }
+    /// It did or could do something for this run.
+    @ObservationIgnored var wasReady = false
     var isUsable: Bool { status.state != .ending }
 
     init(place: Int, key: String, status: RentedGPU.Status) {

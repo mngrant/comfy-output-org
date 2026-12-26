@@ -9,6 +9,12 @@ struct SidebarView: View {
             Section("Review") {
                 ForEach([SmartList.all, .recentlyAnalyzed, .notReviewed, .versions, .keep, .reject]) { row($0) }
             }
+            Section("Analysis") {
+                Label("Queue", systemImage: "list.bullet")
+                    .badge(model.queueIsOpen ? model.queue.count : model.stillWaiting.count)
+                    .help("What is being analyzed, what comes next and what was just graded")
+                    .tag(Scope.queue)
+            }
             Section("Grades") {
                 ForEach([SmartList.passed, .needsLook, .failed, .likenessFailed, .likenessNotGraded, .notAnalyzed]) { row($0) }
             }
