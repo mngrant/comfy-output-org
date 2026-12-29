@@ -90,8 +90,6 @@ struct GradingSettings: View {
     @Environment(AppModel.self) private var model
     @State private var models: [AppModel.VisionModel]?
     @State private var modelProblem: String?
-    @State private var calibration: AppModel.Calibration?
-    @State private var calibrationProblem: String?
 
     var body: some View {
         Form {
@@ -128,7 +126,7 @@ struct GradingSettings: View {
             } header: {
                 Text("Image grade, 0 to 100")
             } footer: {
-                Text("Grades in between go to Needs a Look. New levels are applied to images you already graded, without analyzing them again.").foregroundStyle(.secondary)
+                Text("Grades in between go to Needs a Look. New levels are applied to images you already graded, without analyzing them again. Accuracy in the sidebar suggests levels from what you kept and rejected.").foregroundStyle(.secondary)
             }
             Section {
                 threshold("Pass at or above", key: "likeness_pass_cosine", range: 0.05...1, step: 0.01, digits: 2)
@@ -140,18 +138,6 @@ struct GradingSettings: View {
                 Text("Face match, 0 to 1")
             } footer: {
                 Text("How close a face must be to its source photo. Higher is stricter. New levels are applied to earlier grades too.").foregroundStyle(.secondary)
-            }
-            Section {
-                if let calibration { result(calibration) }
-                if let calibrationProblem { Text(calibrationProblem) }
-                HStack {
-                    Spacer()
-                    Button("Compare Grades with My Decisions") { Task { await calibrate() } }.disabled(model.job != nil)
-                }
-            } header: {
-                Text("Calibrate")
-            } footer: {
-                Text("Uses the images you marked Keep or Reject to suggest better pass and fail levels.").foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -179,34 +165,12 @@ struct GradingSettings: View {
         }
     }
 
-    @ViewBuilder private func result(_ c: AppModel.Calibration) -> some View {
-        LabeledContent("Images you decided on", value: c.reviewed.formatted())
-        if let agreement = c.agreement {
-            LabeledContent("Grades that matched you", value: (agreement <= 1 ? agreement : agreement / 100).formatted(.percent.precision(.fractionLength(0))))
-        }
-        if !c.note.isEmpty { Text(c.note) }
-        if let fail = c.failBelow, let pass = c.passAt {
-            LabeledContent("Suggested levels", value: "Pass at \(Int(pass.rounded())), fail below \(Int(fail.rounded()))")
-            Button("Use Suggested Levels") {
-                model.setSetting("pass_at", String(Int(pass.rounded())))
-                model.setSetting("fail_below", String(Int(fail.rounded())))
-            }
-        }
-    }
-
     private func loadModels() async {
         switch await model.visionModels() {
         case .success(let found):
             models = found
             modelProblem = found.isEmpty ? "No vision models were found. Install one in Ollama, then look again." : nil
         case .failure(let failure): modelProblem = failure.text
-        }
-    }
-
-    private func calibrate() async {
-        switch await model.calibrate() {
-        case .success(let result): calibration = result; calibrationProblem = nil
-        case .failure(let failure): calibrationProblem = failure.text
         }
     }
 }

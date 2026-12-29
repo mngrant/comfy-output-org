@@ -17,6 +17,9 @@ struct SidebarView: View {
             }
             Section("Grades") {
                 ForEach([SmartList.passed, .needsLook, .failed, .likenessFailed, .likenessNotGraded, .notAnalyzed]) { row($0) }
+                Label("Accuracy", systemImage: "chart.bar")
+                    .help("Where the grades agree with what you kept and rejected, and which checks are too strict")
+                    .tag(Scope.accuracy)
             }
             Section("Try Again") {
                 Label("Recipes", systemImage: "bookmark")

@@ -77,6 +77,8 @@ enum Scope: Hashable, Sendable {
     case recipes
     /// What is being analyzed, what comes next and what was just graded.
     case queue
+    /// Not a list of images: see `AccuracyView`.
+    case accuracy
 
     /// For the activity log, which never names a folder.
     var logName: String {
@@ -85,6 +87,7 @@ enum Scope: Hashable, Sendable {
         case .root: "folder"
         case .recipes: "recipes"
         case .queue: "queue"
+        case .accuracy: "accuracy"
         }
     }
 
@@ -101,7 +104,7 @@ enum Scope: Hashable, Sendable {
         switch self {
         case .smart(let list): list.contains(item)
         case .root(let id): item.rootID == id && SmartList.all.contains(item)
-        case .recipes, .queue: false
+        case .recipes, .queue, .accuracy: false
         }
     }
 }

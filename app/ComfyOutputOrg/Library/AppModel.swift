@@ -1906,23 +1906,15 @@ final class AppModel {
         }
     }
 
-    struct Calibration: Sendable {
-        let reviewed: Int
-        let agreement: Double?
-        let failBelow: Double?
-        let passAt: Double?
-        let note: String
-    }
+    // MARK: Accuracy
 
-    func calibrate() async -> Result<Calibration, PlanFailure> {
-        switch await run("Comparing grades with your decisions", ["calibrate"]) {
-        case .finished(let r, _):
-            .success(Calibration(reviewed: r["reviewed"]?.int ?? 0, agreement: r["agreement"]?.double,
-                                 failBelow: r["suggested_fail_below"]?.double, passAt: r["suggested_pass_at"]?.double,
-                                 note: r["note"]?.string ?? ""))
-        case .cancelled: .failure(PlanFailure(text: "Stopped."))
-        case .failed(let message): .failure(PlanFailure(text: message))
-        }
+    func choices() async throws -> [Choice] { try await database?.choices() ?? [] }
+
+    /// Exactly these images, whatever list or search was open.
+    func show(_ ids: Set<Int64>, titled title: String) {
+        show(.smart(.all))
+        query.search = ""
+        query.filter = ImageFilter(picked: ImageFilter.Picked(title: title, ids: ids))
     }
 
     // MARK: Finder and clipboard

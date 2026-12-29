@@ -82,7 +82,6 @@ Every line has `event`:
 | `check-library --to DIR --opens-at DIR` | same fields. Compares the copy with the library: integrity, schema, rows and contents of every table, SHA-256 of every source photo |
 | `remove-folder PATH [--source]` | `removed, images`. Forgets a library folder (or a source photo folder). Never touches files |
 | `regrade` | `regraded, pass_at, fail_below`. Applies current pass marks to finished analyses without viewing images again; run after changing thresholds |
-| `calibrate` | `reviewed, agreement, suggested_fail_below, suggested_pass_at, note` |
 | `models` | `models`: `[{"name","size_bytes","vision":true}]` local vision models only |
 
 PLAN.json: `{"version":1,"template":"…","dest":"/…","moves":[{"image_id":1,"src":"/…","dst":"/…","renamed":false}]}`.

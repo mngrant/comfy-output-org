@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import make_png, swap_graph
 
-from imageorg import calibrate, cli, common, db, indexer, organize, sidecar
+from imageorg import cli, common, db, indexer, organize, sidecar
 from imageorg.common import EngineError
 
 never = lambda: False
@@ -462,19 +462,6 @@ def test_sidecar_locations_and_content(conn, tmp_path, library):
     d = json.loads(sidecar.path_for(r["path"], "beside").read_text())
     assert d["schema"] == 1 and d["generation"]["model"] == "qwen-image-edit-2511" and d["grouping"]["subject"] == "Jane Doe"
     assert sidecar.write(conn, r["id"], "hidden") and not sidecar.write(conn, r["id"], "off")
-
-
-def test_calibrate(conn, tmp_path):
-    for i in range(24):
-        make_png(tmp_path / f"out/{i}.png", color=(i, i, i))
-    scan(conn, tmp_path / "out")
-    assert calibrate.calibrate(conn)["suggested_pass_at"] is None
-    for n, r in enumerate(images_all(conn)):
-        keep = n % 2 == 0
-        conn.execute("INSERT INTO analyses(image_id,engine_version,analyzed_at,grade,verdict) VALUES (?,'x',0,?,?)", (r["id"], 85 if keep else 40, "pass" if keep else "fail"))
-        conn.execute("INSERT INTO reviews(image_id,decision,reviewed_at) VALUES (?,?,0)", (r["id"], "keep" if keep else "reject"))
-    c = calibrate.calibrate(conn)
-    assert (c["agreement"], c["suggested_fail_below"], c["suggested_pass_at"]) == (1.0, 41, 85)
 
 
 def fake_analysis(monkeypatch, fn):

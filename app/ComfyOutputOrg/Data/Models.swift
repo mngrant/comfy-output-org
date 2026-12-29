@@ -203,9 +203,11 @@ struct Issue: Identifiable, Sendable, Equatable {
     let detector: String
     let box: NormalizedBox?
 
-    var categoryLabel: String { category == "other" && detector == "vlm:scene" ? "Artificial look" : Self.kindLabel(category) }
+    var categoryLabel: String { Self.kindLabel(category, detector: detector) }
 
-    static func kindLabel(_ kind: String) -> String { kind == "other" ? "Other issue" : kind.capitalized }
+    static func kindLabel(_ kind: String, detector: String? = nil) -> String {
+        kind == "other" ? detector == "vlm:scene" ? "Artificial look" : "Other issue" : kind.capitalized
+    }
 }
 
 struct NamedModel: Identifiable, Sendable, Equatable {

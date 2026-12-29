@@ -145,6 +145,43 @@ struct LayoutSnapshotTests {
         try await draw(RootView().environment(model), "recipes-viewer", dark: false)
     }
 
+    @Test(.enabled(if: directory != nil)) func drawAccuracy() async throws {
+        let library = try TestLibrary()
+        defer { library.remove() }
+        try library.create { db in
+            try db.execute("BEGIN")
+            for id in 1...240 {
+                let grade = Double(id * 37 % 100), isKept = id % 9 == 0 ? grade < 60 : grade >= 60
+                try db.addImage(Int64(id), status: isKept || id % 3 == 0 ? "present" : "trashed")
+                try db.addAnalysis(Int64(id), grade: grade, letter: "C", verdict: grade >= 80 ? "pass" : grade < 55 ? "fail" : "review")
+                try db.run("INSERT INTO reviews (image_id, decision, reviewed_at) VALUES (?, ?, 0)", [.int(Int64(id)), .text(isKept ? "keep" : "reject")])
+                if id % 4 == 0 || isKept && id % 2 == 0 { try db.addIssue(Int64(id), severity: 4) }
+                if !isKept, id % 3 != 0 { try db.addIssue(Int64(id), severity: 5, category: "face", text: "Distorted") }
+                if id % 5 == 0 { try db.addIssue(Int64(id), severity: 3, category: "skin", text: "Plastic") }
+                if id % 60 == 0 { try db.addIssue(Int64(id), severity: 3, category: "text", text: "Garbled") }
+            }
+            try db.execute("INSERT INTO image_versions (image_id, set_id) VALUES (3, 3), (240, 3); COMMIT")
+        }
+        let model = library.model()
+        await model.start()
+        model.show(.accuracy)
+        await model.settle()
+        try await draw(RootView().environment(model), "accuracy-light", dark: false)
+        try await draw(AccuracyView().environment(model), "accuracy-dark", dark: true, size: CGSize(width: 760, height: 860))
+        try await draw(AccuracyView().environment(model), "accuracy-narrow", dark: false, size: CGSize(width: 420, height: 900))
+        model.show([9, 18], titled: "Failed, but you kept them")
+        await model.settle()
+        try await draw(RootView().environment(model), "accuracy-images", dark: false)
+        let empty = try TestLibrary()
+        defer { empty.remove() }
+        try empty.create { try $0.addImage(1) }
+        let new = empty.model()
+        await new.start()
+        new.show(.accuracy)
+        await new.settle()
+        try await draw(RootView().environment(new), "accuracy-empty", dark: false)
+    }
+
     /// Three sets: sizes of one image, one with an unknown size, and one that is half decided.
     private func drawVersions(_ library: TestLibrary, _ model: AppModel) async throws {
         model.show(.smart(.versions))

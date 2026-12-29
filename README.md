@@ -23,7 +23,9 @@ uv sync --python 3.12
    The queue is saved in your library all the time. After a stop, a quit or a crash, the bar at the bottom shows how many images are left. Press **Continue Analyzing** to go on.
 
    **Queue** in the sidebar shows the same as a full list: what is being analyzed, what comes next and what was just graded, with the pace and the time left. Open, rate, keep or reject images there while the analysis goes on.
-4. Mark images Keep (D) or Reject (X). After 20 or more, use **Calibrate** in Settings to tune the pass marks to your taste.
+4. Mark images Keep (D) or Reject (X). Then open **Accuracy** in the sidebar.
+
+   It shows how often the grades agree with you, which checks are too strict because you keep most of what they object to, and which pass and fail levels fit your taste. Choose a number to see the images behind it. Rejected images still count after they went to the Trash, and rejects don’t count when you kept another version of the same picture. **Copy Summary** copies the numbers alone, without file names or prompts.
 
 **With the left hand alone:** **A** and **F** go to the previous and next image, **D** keeps, **X** rejects, **S** saves the recipe, **R** rejects and saves the recipe, **Z** clears the decision, and **1** to **5** rate. The arrow keys, **K** and **U** work too.
 

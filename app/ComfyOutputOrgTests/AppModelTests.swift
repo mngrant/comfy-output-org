@@ -784,7 +784,7 @@ struct AppModelTests {
         #expect(model.job == nil)
     }
 
-    @Test func healthModelsAndCalibration() async throws {
+    @Test func healthAndModels() async throws {
         let library = try TestLibrary()
         defer { library.remove() }
         let model = try await ready(library) { _ in }
@@ -792,14 +792,11 @@ struct AppModelTests {
         case "$CMD" in
           doctor) echo '{"event":"result","ok":false,"checks":[{"name":"Ollama","ok":false,"detail":"Not running","fix":"Open Ollama."}]}';;
           models) echo '{"event":"result","models":[{"name":"a:1","size_bytes":5,"vision":true},{"name":"b","vision":false}]}';;
-          calibrate) echo '{"event":"result","reviewed":3,"agreement":null,"suggested_fail_below":null,"suggested_pass_at":null,"note":"Mark more."}';;
         esac
         """#)
         await model.checkHealth()
         #expect(model.health == [HealthCheck(name: "Ollama", ok: false, detail: "Not running", fix: "Open Ollama.")])
         #expect(try await model.visionModels().get().map(\.name) == ["a:1"])
-        let calibration = try await model.calibrate().get()
-        #expect(calibration.agreement == nil && calibration.note == "Mark more.")
         #expect(model.setting("pass_at") == "80")
         model.setSetting("pass_at", "70")
         await model.finishWrites()

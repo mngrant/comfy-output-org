@@ -13,6 +13,13 @@ struct ImageFilter: Sendable, Equatable {
     var families: Set<String> = []
     var places: Set<FileStatus> = []
     var onlyProvisional = false
+    var picked: Picked?
+
+    /// Exactly these images, such as those behind a number in the Accuracy view.
+    struct Picked: Sendable, Equatable {
+        let title: String
+        let ids: Set<Int64>
+    }
 
     static let letters = ["A", "B", "C", "D", "F"]
 
@@ -27,6 +34,7 @@ struct ImageFilter: Sendable, Equatable {
             && (families.isEmpty || families.contains(item.family ?? ""))
             && (places.isEmpty || places.contains(item.status))
             && (!onlyProvisional || item.isProvisional)
+            && (picked.map { $0.ids.contains(item.id) } ?? true)
     }
 
     /// Recipes have a grade and a list of issues, and the rest doesn't apply to them.
@@ -46,6 +54,7 @@ struct ImageFilter: Sendable, Equatable {
         }
         if !issues.isEmpty { parts.append("Issues with " + either(issues.sorted().map { Issue.kindLabel($0).lowercased() })) }
         if forRecipes { return parts.joined(separator: ", ") }
+        if let picked { parts.append(picked.title) }
         if !decisions.isEmpty { parts.append(either([Decision.keep, .reject, .none].filter(decisions.contains).map(\.label))) }
         if leastRating > 0 { parts.append(leastRating == 5 ? "5 stars" : "\(leastRating) stars or more") }
         if !likeness.isEmpty { parts.append(either(LikenessVerdict.allCases.filter(likeness.contains).map(\.label))) }

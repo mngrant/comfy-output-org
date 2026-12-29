@@ -70,6 +70,32 @@ actor LibraryDatabase {
         return (try? connection.query("SELECT image_id FROM image_sheets WHERE shows IN (\(list)) ORDER BY image_id") { $0.int(0) }) ?? []
     }
 
+    /// Every graded image the person decided on, also those in the Trash. Grades that still miss a check are left out, and
+    /// so are comparison sheets, which only repeat the grade of their picture.
+    func choices() throws -> [Choice] {
+        var skipped: Set<Int64> = [], sets: [Int64: Int64] = [:], flaws: [Int64: Set<Choice.Flaw>] = [:]
+        for table in ["postponed", "image_sheets"] { _ = try? connection.query("SELECT image_id FROM \(table)") { skipped.insert($0.int(0)) } }
+        _ = try? connection.query("SELECT image_id, set_id FROM image_versions") { sets[$0.int(0)] = $0.int(1) }
+        _ = try connection.query("""
+            SELECT DISTINCT s.image_id, s.category, s.detector FROM issues s JOIN reviews r ON r.image_id = s.image_id
+            WHERE r.decision IN ('keep', 'reject') AND s.severity >= 3 AND s.confidence >= 0.25
+            """) { row in
+            let detector = row.text(2) ?? ""
+            flaws[row.int(0), default: []].insert(Choice.Flaw(kind: Issue.kindLabel(row.text(1) ?? "other", detector: detector), detector: detector))
+        }
+        return try connection.query("""
+            SELECT i.id, r.decision, a.grade, a.verdict, a.analyzed_at, i.status, i.seed, i.positive_prompt
+            FROM reviews r JOIN images i ON i.id = r.image_id JOIN analyses a ON a.image_id = r.image_id
+            WHERE r.decision IN ('keep', 'reject') AND a.grade IS NOT NULL AND a.error IS NULL ORDER BY i.id
+            """) { row -> Choice? in
+            let id = row.int(0), status = row.text(5)
+            guard !skipped.contains(id), let verdict = row.text(3).flatMap(Verdict.init) else { return nil }
+            return Choice(id: id, isKept: row.text(1) == "keep", grade: row.double(2), verdict: verdict, analyzedAt: row.double(4),
+                          isHere: status == "present" || status == "cloud_only", versionSet: sets[id],
+                          origin: row.optInt(6).flatMap { seed in row.text(7).map { "\(seed) \($0)" } }, flaws: flaws[id] ?? [])
+        }.compactMap { $0 }
+    }
+
     private func loadItems(filter: String, byImage: String) throws -> [ImageItem] {
         var loras: [Int64: [String]] = [:]
         _ = try connection.query(

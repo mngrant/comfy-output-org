@@ -143,6 +143,8 @@ struct LibraryView: View {
     @ViewBuilder private var content: some View {
         if model.query.scope == .recipes {
             RecipesView()  // also when every folder was removed
+        } else if model.query.scope == .accuracy {
+            AccuracyView()
         } else if model.roots.isEmpty && model.items.isEmpty {
             WelcomeView()
         } else {
@@ -171,12 +173,14 @@ struct LibraryView: View {
         case .root(let id): model.roots.first { $0.id == id }?.name ?? "Folder"
         case .recipes: "Recipes"
         case .queue: "Queue"
+        case .accuracy: "Accuracy"
         }
     }
 
     private var subtitle: String {
         if model.query.scope == .recipes { return AppModel.count(model.recipes.shown(search: model.query.search, filter: model.query.filter).count, "recipe") }
-        let total = AppModel.count(model.arrangement.count, "image") + (model.query.filter.isActive ? ", filtered" : "")
+        if model.query.scope == .accuracy { return "" }
+        let total = AppModel.count(model.arrangement.count, "image") + (model.query.filter.picked.map { ": \($0.title)" } ?? (model.query.filter.isActive ? ", filtered" : ""))
         return model.selection.count > 1 ? "\(total), \(model.selection.count.formatted()) selected" : total
     }
 
