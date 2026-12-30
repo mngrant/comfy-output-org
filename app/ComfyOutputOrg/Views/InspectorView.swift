@@ -220,6 +220,11 @@ private struct SingleImageDetails: View {
     }
 
     @ViewBuilder private func prompt(_ detail: ImageDetail) -> some View {
+        InspectorSection(title: "Prompt from Image") {
+            Text("Describes this image for a new one, or for changing a part of it.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button("Write Prompt…", systemImage: "text.below.photo") { model.prompts.open(item.id) }.controlSize(.small)
+                .disabled(![.present, .cloudOnly].contains(item.status))
+        }
         if let prompt = item.prompt, !prompt.isEmpty {
             InspectorSection(title: "Prompt") {
                 Text(prompt).textSelection(.enabled)

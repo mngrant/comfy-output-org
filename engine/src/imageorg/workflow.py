@@ -328,6 +328,11 @@ class Graph:
         return None
 
     def conditioning_text(self, v: Any, side: str) -> str | None:
+        place = self.conditioning_place(v, side)
+        return self.text(self.inputs(place[0])[place[1]]).strip() if place else None
+
+    def conditioning_place(self, v: Any, side: str) -> tuple[str, str] | None:
+        """The node and input that turn the prompt into what the sampler gets."""
         start = self.link(v)
         if start is None:
             return None
@@ -341,7 +346,7 @@ class Graph:
                 keys = ("text", "prompt", "text_g", "t5xxl", "clip_l", side)
                 for k in keys:
                     if k in ins and (t := self.text(ins[k])) and t.strip():
-                        return t.strip()
+                        return n, k
             # Stay on conditioning-like links so image and model branches are not searched for text.
             for k, x in ins.items():
                 p = self.link(x)
@@ -522,6 +527,26 @@ def run_key(prompt: dict | None) -> str | None:
         return None
 
 
+def made_by(g: Graph, filename: str) -> tuple[list[str], str | None, int | None]:
+    """The nodes behind this file, the sampler that made the picture, and whether the file is a comparison sheet."""
+    sheet = None
+    if saves := _saves(g, filename):
+        flags = {_composite(g, s) for s in saves}
+        sheet = int(flags.pop()) if len(flags) == 1 else None
+        ids = g.upstream(([s for s in saves if not _composite(g, s)] or saves)[0])
+    else:
+        ids = list(g.nodes)
+    gens = [n for n in ids if _is_generator(g, n)]
+    return ids, next((n for n in gens if not REFINER.search(g.cls(n))), gens[0] if gens else None), sheet
+
+
+def prompt_place(g: Graph, sampler: str) -> tuple[str, str] | None:
+    """Where this sampler's positive prompt goes in."""
+    ins = g.inputs(sampler)
+    return (g.conditioning_place(ins.get("positive"), "positive") or g.conditioning_place(ins.get("guider"), "positive")
+            or ((sampler, "prompt") if "prompt" in ins and g.text(ins["prompt"]) else None))
+
+
 def parse(prompt: dict | None, filename: str) -> dict[str, Any]:
     out: dict[str, Any] = {k: None for k in (
         "positive_prompt", "negative_prompt", "model_name", "model_family", "seed", "steps", "cfg", "sampler",
@@ -531,26 +556,15 @@ def parse(prompt: dict | None, filename: str) -> dict[str, Any]:
     if not g.nodes:
         return out
     out["workflow_sig"] = _signature(g)
-    saves = _saves(g, filename)
-    if saves:
-        flags = {_composite(g, s) for s in saves}
-        out["is_composite"] = int(flags.pop()) if len(flags) == 1 else None
-        singles = [s for s in saves if not _composite(g, s)]
-        root = (singles or saves)[0]
-        ids = g.upstream(root)
-    else:
-        ids = list(g.nodes)
-
-    gens = [n for n in ids if _is_generator(g, n)]
-    main = next((n for n in gens if not REFINER.search(g.cls(n))), gens[0] if gens else None)
+    ids, main, out["is_composite"] = made_by(g, filename)
     models = _models(g, ids)
     out["sources"] = _sources(g, ids)
 
     if main:
         ins = g.inputs(main)
-        out["positive_prompt"] = (g.conditioning_text(ins.get("positive"), "positive")
-                                  or g.conditioning_text(ins.get("guider"), "positive")
-                                  or (g.text(ins["prompt"]) if "prompt" in ins else None))
+        if place := prompt_place(g, main):
+            text = g.text(g.inputs(place[0])[place[1]])
+            out["positive_prompt"] = text if place == (main, "prompt") else text.strip()
         guider = g.link(ins.get("guider"))
         negative = ins.get("negative") or (g.inputs(guider).get("negative") if guider else None)
         out["negative_prompt"] = g.conditioning_text(negative, "negative")

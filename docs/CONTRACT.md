@@ -83,6 +83,9 @@ Every line has `event`:
 | `check-library --to DIR --opens-at DIR` | same fields. Compares the copy with the library: integrity, schema, rows and contents of every table, SHA-256 of every source photo |
 | `remove-folder PATH [--source]` | `removed, images`. Forgets a library folder (or a source photo folder). Never touches files |
 | `regrade` | `regraded, pass_at, fail_below`. Applies current pass marks to finished analyses without viewing images again; run after changing thresholds |
+| `describe` | `prompt`. Reads a request, see Prompt from Image |
+| `workflow look\|export\|save\|run` | look: `slots, opens`; export: `api, editor, name`; save: `name`; run: `prompt_id, partly`. Reads a request |
+| `comfy` | `found`: `[{"address","version","here"}]`. Reads a request |
 | `models` | `models`: `[{"name","size_bytes","vision":true}]` local vision models only |
 
 PLAN.json: `{"version":1,"template":"…","dest":"/…","moves":[{"image_id":1,"src":"/…","dst":"/…","renamed":false}]}`.
@@ -121,6 +124,14 @@ What it takes to try an image again, in `recipes` and `recipe_images` only, so t
 - A file that is only in iCloud is never read without `--include-cloud`. `--without-file` saves what the library knows. If its workflow turns up later, the same recipe is completed.
 - The app saves with an engine process of its own, beside a running analysis (`Library/RecipeBook.swift`). Before the Trash, an image whose recipe couldn't be saved is held back.
 - Dragging a workflow out writes a plain `.json` to `imageorg-dragged-workflows` in the work folder. It is removed after two minutes, at quit, and at the next launch.
+
+## Prompt from Image
+`describe`, `workflow` and `comfy` read their question from standard input, so prompts are in no process list: the usual line of keys holds `request`, a string of JSON. They change nothing in the library, and the app starts one process per question (`Library/PromptMaker.swift`).
+- `describe`: `{image_id, mode, style, replace, item, wish}`. `mode` is `text` (style `sentences` or `tags`) or `edit` (also `instruction`), `replace` is `background`, `character`, `clothing` or `item`. The vision model answers in fixed parts, which `analysis/describe.py` puts together. It never names real people.
+- `workflow`: `{image_id, recipe_id?, prompt, uses_image, slot, address, may_leave}`. `remix.py` puts the prompt where the sampler gets its text, in the API prompt and in the editor's layout, gives new seeds, and with `uses_image` puts the image into the `slot` node. `editor` is null when the layout can't be filled in. The engine runs none of it itself.
+- `save` and `run` refuse an address that isn't this Mac without `may_leave: true`, which the app sends only after asking. `comfy.py` follows no redirects, uses no proxy and has no login. Images are uploaded as pixels without metadata under a new name, and a saved workflow never replaces another.
+- `partly` is a text when ComfyUI accepted the job but can run only a part of it.
+- `app_comfy_address` and `app_comfy_trusted` in `settings` hold the address that was entered and the one that needs no question.
 
 ## Settings (`settings` table; engine applies defaults)
 `vision_model` (default `qwen3.8:27b-mxfp8`), `hand_model` (default `clef-2:35b-a3b-nvfp4`; `off` to do without; ignored when it is not installed), `scene_check` 1 (0 = never ask whether the whole scene looks real), `pass_at` 80, `fail_below` 55, `likeness_pass_cosine` 0.50, `likeness_fail_cosine` 0.32, `sidecar_location` beside (new libraries start with `off`), `keep_source_copies` 1. The app may write this table too. With an encrypted library it also keeps `app_organize_template` and `app_organize_destination` here. For the rented GPU: `remote_enabled` 0, `remote_faces` 0, `remote_whole` 0, `remote_only` 0 (1 = keep this Mac free, `idle` = for now not, because nobody uses it; see below), `remote_keep_minutes` 15 (0 = delete the pod when a run ends), `remote_max_price` 1.20 (USD per hour), `remote_spend_limit` 1.00 (USD per pod), `remote_idle_minutes` 5, `remote_max_minutes` 60, `remote_min_images` 20 (used by the app), `remote_model`, `remote_model_revision`, `remote_gpus` (comma-separated, best first), `remote_image` (empty for the one in `template.json`; only `vllm/vllm-openai:` tags), `remote_volume`, `remote_data_center`. The app may write this table too.

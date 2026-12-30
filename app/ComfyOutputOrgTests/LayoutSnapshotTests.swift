@@ -295,6 +295,22 @@ struct LayoutSnapshotTests {
         try await draw(SettingsView().environment(model), "settings", dark: false, size: CGSize(width: 580, height: 480))
         try await draw(GradingSettings().environment(model), "settings-grading", dark: false, size: CGSize(width: 580, height: 900))
 
+        try library.writeEngine(#"""
+        case "$CMD" in
+        workflow) echo '{"event":"result","slots":[{"node":"4","title":"Body Reference","file":"pose.png"},{"node":"3","title":"Face Reference","file":"face.png"}],"opens":true}';;
+        comfy) echo '{"event":"result","found":[{"address":"http://127.0.0.1:8188","version":"0.50.0","here":true}]}';;
+        *) echo '{"event":"result"}';;
+        esac
+        """#)
+        model.prompts.open(first)
+        try await draw(PromptSheet(id: first).environment(model), "prompt-empty", dark: false, size: CGSize(width: 820, height: 720))
+        model.prompts.open(first)
+        model.prompts.mode = .edit
+        model.prompts.wish = "A snowy mountain village at night"
+        model.prompts.prompt = "Replace the plain backdrop with a snowy mountain village at night, with lit wooden cabins under a starry sky. Keep her face, hair, coat and pose, the framing and the camera angle exactly the same. Match the cool light and soft shadows of the night."
+        try await draw(PromptSheet(id: first).environment(model), "prompt-edit", dark: true, size: CGSize(width: 820, height: 780))
+        model.sheet = nil
+
         try await draw(RemoteSettings().environment(model), "rented-gpu-settings", dark: false, size: CGSize(width: 580, height: 1520))
     }
 

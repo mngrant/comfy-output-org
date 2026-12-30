@@ -9,11 +9,12 @@ enum KeyCommand: Equatable, Sendable {
     case selectAll
     case compare
     case saveRecipe(rejects: Bool)
+    case writePrompt
 
     enum FocusKind { case text, list, otherControl, none }
 
     /// Everything for reviewing is under the left hand: A and F go back and forth, D keeps, X rejects, S saves the recipe, R
-    /// rejects and saves it, Z clears. The arrow keys, K and U do the same as ever.
+    /// rejects and saves it, G writes a prompt, Z clears. The arrow keys, K and U do the same as ever.
     /// - Parameters:
     ///   - focus: What has the keyboard. Typing in a text field never triggers a shortcut.
     ///   - isViewing: One large image is open. No list can be seen to move in then, so the arrow keys go through the images
@@ -46,6 +47,7 @@ enum KeyCommand: Equatable, Sendable {
         case "c": self = .compare
         case "s": self = .saveRecipe(rejects: false)
         case "r": self = .saveRecipe(rejects: true)
+        case "g": self = .writePrompt
         case let digit where digit.count == 1 && ("0"..."5").contains(digit): self = .rate(Int(digit)!)
         default: return nil
         }
@@ -62,6 +64,7 @@ enum KeyCommand: Equatable, Sendable {
         case .selectAll: "all"
         case .compare: "compare"
         case .saveRecipe(let rejects): rejects ? "reject_recipe" : "recipe"
+        case .writePrompt: "prompt"
         }
     }
 

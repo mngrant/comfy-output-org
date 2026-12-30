@@ -27,7 +27,7 @@ uv sync --python 3.12
 
    It shows how often the grades agree with you, which checks are too strict because you keep most of what they object to, and which pass and fail levels fit your taste. Choose a number to see the images behind it. Rejected images still count after they went to the Trash, and rejects don’t count when you kept another version of the same picture. **Copy Summary** copies the numbers alone, without file names or prompts.
 
-**With the left hand alone:** **A** and **F** go to the previous and next image, **D** keeps, **X** rejects, **S** saves the recipe, **R** rejects and saves the recipe, **Z** clears the decision, and **1** to **5** rate. The arrow keys, **K** and **U** work too.
+**With the left hand alone:** **A** and **F** go to the previous and next image, **D** keeps, **X** rejects, **S** saves the recipe, **R** rejects and saves the recipe, **G** writes a prompt from the image, **Z** clears the decision, and **1** to **5** rate. The arrow keys, **K** and **U** work too.
 
 **Filter:** the button is in every list, in the viewer, in the live view and in Recipes. Choose grades, decisions, ratings, kinds of issues, likeness, model families and more. The filter stays on when you open another list, until you clear it.
 
@@ -54,6 +54,7 @@ Don't choose a team in Xcode's Signing settings, because that writes it into the
 
 ## What it promises
 - Images never leave the Mac, unless you turn on **Settings > Rented GPU**. Then close-ups of hands and mouths go to a computer you rent. Whole images go only with a switch of their own, prompts and file names never. All of it is off by default and asks before every run. [How it works and what it costs](docs/RENTED_GPU.md).
+- **Prompt from Image** describes images on this Mac. A prompt, a workflow or the image goes to a ComfyUI on another computer only when you enter its address and say yes.
 - Ollama's cloud models and remote servers are refused.
 - Files move only after you preview the layout and press Move. The Trash button moves only images you marked Reject, including ones that are only in iCloud. Both moves and Trash can be undone.
 - **Extra copies:** Organize can also move extra copies of the same image to the Trash, across all the folders you added. The preview lists each one. A copy goes only after its full contents match the one that stays, and Undo brings it back. Images that are only in iCloud are recognized as copies when Comfy Cloud named them; others are recognized once they have been downloaded.
@@ -73,6 +74,18 @@ Some images fail, but the idea is worth another try. A recipe keeps what you nee
 - **Images in iCloud:** the workflow is inside the file, so the app downloads the image, saves the recipe and removes the downloaded copy again. The image itself stays in iCloud.
 
 Recipes are in the library, so they move with it and are encrypted with it. A workflow you copy, save or drag out is plain text. Source photos aren't part of a recipe, only their names.
+
+## Prompt from Image: make it again, or change a part of it
+Select an image and press **G**, or choose **Prompt from Image** in the viewer, the inspector or the menus. The model that grades your images looks at it and writes a prompt you can edit and copy.
+
+- **New Image:** describes everything, including the character, for a text-to-image workflow.
+- **Change This Image:** choose the background, the character, the clothing or something else, and say what should be there instead. The prompt also names what has to stay the same.
+- **Written as:** an edit instruction, a description or tags, depending on what your image model understands. The app picks one that fits the workflow.
+- **The workflow:** the prompt goes into the workflow that made the image, or into one of your recipes. To change an image, the workflow needs a Load Image node. The app doesn't invent workflows, so an image without one needs a recipe.
+- **Run Now** makes the image in ComfyUI right away with a new seed. **Add Without Running** puts the workflow into ComfyUI's Workflows list, where you open it yourself. **Save Workflow** writes a file you can drag into ComfyUI's window.
+- **Another computer:** ComfyUI on this Mac is found by itself. For one elsewhere, enter its address and port. The app asks before anything is sent there. Addresses that need a login don't work.
+
+Writing takes longer while ComfyUI or an analysis uses the GPU. An image in iCloud is downloaded for this, and the copy is removed when you close the window.
 
 ## Moving the library
 The library holds your prompts, descriptions, grades, reviews, copies of your source photos and small previews of your images. To keep it somewhere else, open **Settings > Library**, choose **Move Library…** and pick a folder, a connected drive, or a disk image you have opened. The app copies the library into a folder named `Comfy Output Org Library`, checks the copy, and only then switches to it. If anything goes wrong before that, your library stays as it was. The old copy then goes to the Trash, unless you untick that.

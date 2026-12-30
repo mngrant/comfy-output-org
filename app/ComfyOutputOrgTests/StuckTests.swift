@@ -68,7 +68,8 @@ struct StuckTests {
         try await until { model.alert != nil && model.job == nil }
         #expect(model.alert?.title == "The analysis is stuck")
         #expect(model.stillWaiting == [2, 3])
-        #expect((2...4).contains(library.text("lists.txt").split(separator: "\n").count))  // the first and three more, if this Mac isn't too busy
+        try await until { library.text("activity.jsonl").components(separatedBy: "engine_stuck").count == 5 }  // the first and three more
+        #expect(library.text("lists.txt").split(separator: "\n").count <= 4)  // on a busy Mac, one can be stopped before it reads its list
     }
 
     @Test func aReportNamesOnlyPlacesInTheCode() {

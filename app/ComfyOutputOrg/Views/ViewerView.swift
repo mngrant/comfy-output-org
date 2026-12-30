@@ -96,6 +96,7 @@ struct ViewerView: View {
             }
             DecisionButtons(decision: item.review.decision) { model.decide($0) }
             RecipeButton(imageID: item.id)
+            Button("Prompt", systemImage: "text.below.photo") { model.prompts.open(item.id) }.buttonStyle(.bordered).help("Write a prompt from this image, to make it again or change a part of it (G)")
             Toggle("Go to next after deciding", isOn: $model.autoAdvance)
                 .toggleStyle(.checkbox)
                 .help("Move to the next image after Keep or Reject")

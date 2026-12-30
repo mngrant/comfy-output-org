@@ -11,11 +11,12 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 from sqlcipher3 import dbapi2 as sqlite3
 
-from . import __version__, db, indexer, organize, recipes, relocate, sealed, sheets, sidecar, tidy, versions
+from . import __version__, comfy, db, indexer, organize, recipes, relocate, remix, sealed, sheets, sidecar, tidy, versions
 from .common import AWAY, EngineError, emit, is_away, keys
 
 _stop = False
@@ -490,6 +491,106 @@ def cmd_plan(conn, a) -> dict:
     return {"moves": len(p["moves"]), "duplicates": len(p["duplicates"]), "unchanged": p["unchanged"], "conflicts": p["conflicts"], "plan": os.path.abspath(a.out)}
 
 
+def _request() -> dict:
+    """What the app asks for, on standard input like the keys, because a prompt is nobody else's business."""
+    try:
+        found = json.loads(keys().get("request", ""))
+        if isinstance(found, dict):
+            return found
+    except ValueError:
+        pass
+    raise EngineError("The app's question didn't arrive. Try again.")
+
+
+def _file_of(conn, image_id) -> tuple[sqlite3.Row, Path]:
+    """An image that can be read. One in iCloud is downloaded; the app removes that copy again."""
+    image = conn.execute("SELECT * FROM images WHERE id=?", (image_id,)).fetchone()
+    path = Path(image["path"]) if image else None
+    try:
+        organize._download(str(path), stopped)
+    except (TypeError, FileNotFoundError):
+        raise EngineError("The image is no longer where it was. Choose Refresh, then try again.") from None
+    except organize._Stopped:
+        raise
+    except OSError as e:
+        raise EngineError(e.strerror or "The image can't be read.") from e
+    return image, path
+
+
+def cmd_describe(conn, a) -> dict | None:
+    from .analysis import describe
+
+    q = _request()
+    try:
+        image, path = _file_of(conn, q.get("image_id"))
+    except organize._Stopped:
+        return emit("cancelled", done=None)
+    emit("start", command="describe", total=1)
+    text = {k: v if isinstance(v := q.get(k), str) else "" for k in ("mode", "style", "replace", "item", "wish")}
+    return {"prompt": describe.write(path, db.settings(conn)["vision_model"], **text)}
+
+
+NO_LAYOUT = ("ComfyUI's list of workflows needs the editor's layout, and this workflow has none that could be filled in. "
+             "Use Run Now, or save the workflow and drag it into ComfyUI.")
+
+
+def cmd_workflow(conn, a) -> dict | None:
+    """Fills a prompt into the workflow of an image or a recipe, and hands it back or on to ComfyUI."""
+    q, action = _request(), a.action
+    away = q.get("address") if isinstance(q.get("address"), str) else ""
+    if action in ("save", "run"):
+        away = comfy.address(away)
+        if not comfy.is_here(away) and q.get("may_leave") is not True:
+            raise EngineError("Nothing was sent, because this ComfyUI isn't on this Mac and you weren't asked first.")
+    uses_image, recipe = bool(q.get("uses_image")), None
+    if q.get("recipe_id") is not None:
+        recipe = conn.execute("SELECT filename, prompt_data, workflow_data FROM recipes WHERE id=?", (q["recipe_id"],)).fetchone()
+        if not recipe:
+            raise EngineError("This recipe was deleted. Choose another workflow.")
+        texts, filename = {"prompt": recipes.unpack(recipe["prompt_data"]), "workflow": recipes.unpack(recipe["workflow_data"])}, recipe["filename"]
+    if not recipe or uses_image:
+        try:
+            image, path = _file_of(conn, q.get("image_id"))
+        except organize._Stopped:
+            return emit("cancelled", done=None)
+    if not recipe:
+        try:
+            texts, filename = recipes.embedded_texts(path), image["filename"]
+        except Exception as e:  # noqa: BLE001 - an odd or damaged file
+            raise EngineError("The workflow in this image can't be read.") from e
+    work = remix.Remix(texts.get("prompt"), texts.get("workflow"), filename)
+    if action == "look":
+        slots = work.slots()
+        work.set_prompt("x")
+        return {"slots": slots, "opens": work.editor is not None}
+    prompt = q.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise EngineError("There is no prompt yet.")
+    work.set_prompt(prompt.strip())
+    name = Path(filename).stem[:60] + " new prompt"
+    if uses_image:
+        slot = work.slot(q.get("slot"))  # before anything is sent
+        if action == "save" and not work.editor:
+            raise EngineError(NO_LAYOUT)
+        # With a name of its own, so nothing in ComfyUI's input folder is replaced.
+        work.set_image(slot, image["filename"] if action == "export" else comfy.upload(away, path, f"comfy-output-org-{uuid.uuid4().hex[:12]}.png"))
+    if action == "run":
+        work.new_seed()
+    done = work.texts()
+    if action == "save":
+        if not done["editor"]:
+            raise EngineError(NO_LAYOUT)
+        return {"name": comfy.save(away, name, done["editor"])}
+    if action == "run":
+        return comfy.run(away, done["api"], done["editor"])
+    return {**done, "name": name}
+
+
+def cmd_comfy(a) -> dict:
+    where = _request().get("address")
+    return {"found": [comfy.look(comfy.address(where))] if isinstance(where, str) and where.strip() else comfy.find()}
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="imageorg", description=__doc__)
     p.add_argument("--db", default=os.environ.get("IMAGEORG_DB"))
@@ -538,6 +639,9 @@ def parser() -> argparse.ArgumentParser:
     q = q.add_mutually_exclusive_group()
     q.add_argument("--include-cloud", action="store_true", help="download images that are only in iCloud, because the workflow is inside the file")
     q.add_argument("--without-file", action="store_true", help="save images that are only in iCloud without their workflow")
+    add("describe", help="write a prompt from an image; the request comes on standard input")
+    add("workflow", help="fill a prompt into the workflow of an image or recipe; the request comes on standard input").add_argument("action", choices=("look", "export", "save", "run"))
+    add("comfy", help="look for a running ComfyUI; the request comes on standard input")
     add("undo").add_argument("--batch", type=int)
     q = add("remove-folder")
     q.add_argument("path")
@@ -559,6 +663,8 @@ def run(a) -> dict | None:
     if a.command == "models":
         from . import analysis
         return {"models": analysis.list_vision_models()}
+    if a.command == "comfy":
+        return cmd_comfy(a)
     if a.command == "remote" and a.action in ("stop", "resume"):
         return cmd_remote(None, a)
     conn = db.connect(a.db)
@@ -594,6 +700,10 @@ def run(a) -> dict | None:
                 return organize.trash(conn, db.read_ids(conn, a.ids_file), stopped)
             case "save-recipes":
                 return recipes.save(conn, db.read_ids(conn, a.ids_file), stopped, a.picked, a.include_cloud, a.without_file)
+            case "describe":
+                return cmd_describe(conn, a)
+            case "workflow":
+                return cmd_workflow(conn, a)
             case "undo":
                 return organize.undo(conn, a.batch)
             case "sidecars":

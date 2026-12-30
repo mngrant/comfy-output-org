@@ -210,7 +210,7 @@ def decide(model: str, state: str, image: bytes, questions: dict, unload: bool =
 
 
 def ask(model: str, system: str, prompt: str, image: bytes | None, schema: dict,
-        heard: Callable[[dict | None], None] | None = None) -> dict:
+        heard: Callable[[dict | None], None] | None = None, most: int = 1500) -> dict:
     """One image, or none, and one JSON answer. Retries once if the JSON is unusable, then raises BadReply.
 
     `heard` gets each finished part of the answer as it is written, and None when the answer is started over.
@@ -218,7 +218,7 @@ def ask(model: str, system: str, prompt: str, image: bytes | None, schema: dict,
     require_model(model)
     body = {
         "model": model, "stream": heard is not None, "think": False, "format": schema, "keep_alive": "10m",
-        "options": {"temperature": 0, "seed": 1, "num_ctx": _CONTEXT, "num_predict": 1500},
+        "options": {"temperature": 0, "seed": 1, "num_ctx": _CONTEXT, "num_predict": most},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt, **({"images": [base64.b64encode(image).decode()]} if image else {})},
@@ -235,5 +235,5 @@ def ask(model: str, system: str, prompt: str, image: bytes | None, schema: dict,
         except (ValueError, AttributeError):
             pass
         # Temperature 0 would repeat the same mistake.
-        body["options"] = {**body["options"], "temperature": 0.3, "seed": 2, "num_predict": 2500}
+        body["options"] = {**body["options"], "temperature": 0.3, "seed": 2, "num_predict": most + 1000}
     raise BadReply("The vision model did not return a usable answer.")

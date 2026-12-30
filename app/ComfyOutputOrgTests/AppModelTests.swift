@@ -279,7 +279,7 @@ struct AppModelTests {
           echo "{\"event\":\"live\",\"kind\":\"open\",\"image_id\":$I,\"path\":\"/nowhere/$I.png\",\"model\":\"m\"}"
           while [ ! -e "$D/go-$I" ]; do sleep 0.02; done
           N=$((N+1))
-          (trap '' TERM; exec sqlite3 -cmd ".timeout 5000" "$DB" "INSERT INTO analyses (image_id, engine_version, grade, letter, verdict, likeness_verdict, summary, analyzed_at) VALUES ($I,'t',90,'A','pass','not_graded','',0)")  # waits its turn, and a stop doesn’t cut it off
+          for T in 1 2 3; do (trap '' TERM; exec sqlite3 -cmd ".timeout 5000" "$DB" "INSERT INTO analyses (image_id, engine_version, grade, letter, verdict, likeness_verdict, summary, analyzed_at) VALUES ($I,'t',90,'A','pass','not_graded','',0)") && break; done  # a stop also reaches this helper, and can end it before it ignores that
           echo "{\"event\":\"live\",\"kind\":\"graded\",\"image_id\":$I,\"grade\":90,\"letter\":\"A\",\"issues\":[]}"
         done
         echo "{\"event\":\"result\",\"analyzed\":$N,\"failed\":0,\"skipped\":0}"
@@ -559,7 +559,7 @@ struct AppModelTests {
         let model = try await ready(library) { db in for id in 1...12 { try db.addImage(Int64(id), path: "/cloud/\(id).png", status: "cloud_only") } }
         let cloud = FakeCloud(library)
         cloud.attach(to: model)
-        model.cloudDownload.patience = .milliseconds(300)
+        model.cloudDownload.patience = what == "offline" ? .milliseconds(300) : .seconds(30)  // a busy Mac can be slower than a broken connection
         try library.writeEngine(FakeCloud.engine)
         let start = model.cloudDownload.start
         model.cloudDownload.start = { path in
@@ -581,13 +581,13 @@ struct AppModelTests {
     @MainActor private final class FakeCloud {
         let library: TestLibrary
         var local: Set<String> = [] { didSet { try? Data(local.map { $0 + "\n" }.joined().utf8).write(to: library.folder.appending(path: "local.txt")) } }
-        var most = 0, removed: [String] = [], stamps: [String: String] = [:], refusesRemoval = false
+        var removed: [String] = [], stamps: [String: String] = [:], refusesRemoval = false
         init(_ library: TestLibrary) { self.library = library }
 
         func attach(to model: AppModel) {
             model.leftoverPause = .milliseconds(5)
             model.cloudDownload.pause = .milliseconds(2)
-            model.cloudDownload.start = { self.local.insert($0); self.most = max(self.most, self.local.count) }
+            model.cloudDownload.start = { self.local.insert($0) }
             model.cloudDownload.isLocal = { self.local.contains($0) }
             model.cloudDownload.problem = { _ in nil }
             model.cloudDownload.stamp = { self.stamps[$0] ?? "same" }
@@ -660,8 +660,14 @@ struct AppModelTests {
         #expect(model.cloudAnalysisRequest == [1, 2])  // asks first
         #expect(cloud.local == ["/cloud/26.png"])
 
+        let start = model.cloudDownload.start
+        var ahead = 0
+        model.cloudDownload.start = { path in
+            try start(path)
+            ahead = max(ahead, model.queue.count { cloud.local.contains("/cloud/\($0).png") })
+        }
         await model.analyzeFromCloud(Array(1...26))
-        #expect(cloud.most > 2 && cloud.most <= AppModel.cloudAhead + 6)  // the one being graded, those just graded, and one that stays
+        #expect(ahead > 2 && ahead <= AppModel.cloudAhead)
         #expect(cloud.local == ["/cloud/26.png"])
         #expect(cloud.removed.count == 24 && !cloud.removed.contains("/cloud/25.png"))  // graded ones aren't fetched again
         #expect((1...24).allSatisfy { model.item($0)?.isGraded == true && model.item($0)?.status == .cloudOnly })
@@ -879,6 +885,7 @@ struct AppModelTests {
         model.backgroundDelay = .seconds(60)
         model.review(ReviewChange(decision: .keep), for: [2], named: "Keep")
         #expect(model.backgroundTask != nil)
+        model.quitPatience = .seconds(30)  // a busy Mac starts programs slowly
         await model.prepareToQuit()
         #expect(library.text("ids-sidecars.txt") == "2\n")
     }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// A small Sendable JSON tree, so engine results can cross actors without `Any`.
-enum JSONValue: Sendable, Equatable, Decodable {
+enum JSONValue: Sendable, Equatable, Codable {
     case null
     case bool(Bool)
     case number(Double)
@@ -23,6 +23,18 @@ enum JSONValue: Sendable, Equatable, Decodable {
             self = .array(v)
         } else {
             self = .object(try c.decode([String: JSONValue].self))
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let v): try c.encode(v)
+        case .number(let v): if let whole = Int64(exactly: v) { try c.encode(whole) } else { try c.encode(v) }
+        case .string(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
         }
     }
 

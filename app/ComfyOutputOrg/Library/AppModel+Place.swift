@@ -129,6 +129,7 @@ extension AppModel {
         while let task = backgroundTask { await task.value }
         await finishWrites()
         await recipes.finish()
+        await prompts.stop()
     }
 
     private func closeDatabase() async {
@@ -176,6 +177,7 @@ extension AppModel {
         sheet = nil
         await engine.kill()
         await recipes.engine.kill()
+        await prompts.kill()
         await previews.close()
         database = nil
     }

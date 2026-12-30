@@ -141,6 +141,7 @@ struct AppCommands: Commands {
             Button("Set Subject…") { model.sheet = .subject(targets) }.disabled(targets.isEmpty)
             Divider()
             RecipeCommands(model: model, ids: targets, showsKeys: true)
+            PromptCommand(model: model, ids: targets, showsKey: true)
             Divider()
             Button(model.queueIsOpen ? "Add Selected Images to Analysis Queue" : "Analyze Selected Images") { model.analyze(targets) }
                 .keyboardShortcut("l")

@@ -41,6 +41,7 @@ struct RootView: View {
             switch sheet {
             case .organize(let ids): OrganizeSheet(ids: ids)
             case .subject(let ids): SubjectSheet(ids: ids)
+            case .prompt(let id): PromptSheet(id: id)
             case .health: HealthSheet()
             case .shortcuts: ShortcutsSheet()
             }

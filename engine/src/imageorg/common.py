@@ -95,7 +95,8 @@ _keys: dict[str, str] | None = None
 
 
 def keys(wait: float = 10) -> dict[str, str]:
-    """One JSON line on standard input, read once: {"library_key": …, "api_key": …, "pod_key": …}. Keys never travel as arguments, files or variables."""
+    """One JSON line on standard input, read once: {"library_key": …, "api_key": …, "pod_key": …, "request": …}. Keys and prompts never
+    travel as arguments, files or variables."""
     global _keys
     if _keys is None:
         _keys = {} if sys.stdin is None or sys.stdin.isatty() else _read_keys(wait)
@@ -109,7 +110,7 @@ def forget_keys() -> None:
 
 def _read_keys(wait: float) -> dict[str, str]:
     line, end, source = b"", time.monotonic() + wait, sys.stdin.fileno()
-    while not line.endswith(b"\n") and len(line) < 10_000:
+    while not line.endswith(b"\n") and len(line) < 200_000:
         if not select.select([source], [], [], max(0.0, end - time.monotonic()))[0]:
             break
         byte = os.read(source, 1)

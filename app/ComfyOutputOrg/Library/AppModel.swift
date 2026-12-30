@@ -172,11 +172,12 @@ final class AppModel {
     // MARK: Sheets
 
     enum Sheet: Identifiable {
-        case organize([Int64]), subject([Int64]), health, shortcuts
+        case organize([Int64]), subject([Int64]), prompt(Int64), health, shortcuts
         var id: String {
             switch self {
             case .organize: "organize"
             case .subject: "subject"
+            case .prompt: "prompt"
             case .health: "health"
             case .shortcuts: "shortcuts"
             }
@@ -216,6 +217,7 @@ final class AppModel {
     let rented: RentedGPU
     let recipes = RecipeBook()
     let versions = VersionFinder()
+    let prompts = PromptMaker()
     @ObservationIgnored var database: LibraryDatabase?
     @ObservationIgnored private var arrangeTask: Task<Void, Never>?
     @ObservationIgnored private var writeTask: Task<Void, Never>?
@@ -247,6 +249,7 @@ final class AppModel {
         query = ViewQuery(groups: saved.groups, sort: saved.sort)
         rented.model = self
         recipes.app = self
+        prompts.app = self
     }
 
     // MARK: Starting and loading
@@ -607,6 +610,9 @@ final class AppModel {
             guard !reviewTargets.isEmpty else { return false }
             recipes.save(reviewTargets)
             if rejects { decide(.reject) }
+        case .writePrompt:
+            guard reviewTargets.count == 1 else { return false }
+            prompts.open(reviewTargets[0])
         }
         return true
     }
@@ -1025,6 +1031,9 @@ final class AppModel {
         return QuitWarning(title: "Quit and stop analyzing?", text: text)
     }
 
+    /// How long quitting waits for sidecars that are still being written.
+    @ObservationIgnored var quitPatience = Duration.seconds(3)
+
     /// Saves pending reviews and asks a running job to stop cleanly before the app quits.
     func prepareToQuit(deletingPod: Bool = false) async {
         if job != nil {
@@ -1033,11 +1042,12 @@ final class AppModel {
         }
         await rented.endBeforeQuitting(deleting: deletingPod)
         await recipes.stop()
+        await prompts.stop()
         await finishWrites()
         log.flush()
         log.note("quit")
         // Usually instant. The engine finishes on its own if it needs longer.
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + quitPatience
         for _ in 1...2 {  // twice, because the first may be work that began before the last edit
             startBackgroundWork()
             while backgroundTask != nil, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
@@ -1881,7 +1891,7 @@ final class AppModel {
     static let settingDefaults = [
         "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "scene_check": "1", "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
-        "app_keep_previews": "1",
+        "app_keep_previews": "1", PromptMaker.addressKey: "", PromptMaker.trustedKey: "",
         "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_only": "0", "app_mac_when_idle": "1", "remote_keep_minutes": "15", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
         "remote_max_minutes": "60", "remote_min_images": "20",
         "remote_model": "Qwen/Qwen3.8-27B-FP8", "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",

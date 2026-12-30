@@ -428,6 +428,7 @@ struct ImageMenu: View {
         Button("Set Subject…") { model.sheet = .subject(ids) }
         Divider()
         RecipeCommands(model: model, ids: ids)
+        PromptCommand(model: model, ids: ids)
         Divider()
         if !model.cloudOnly(ids).isEmpty {
             Button("Analyze from iCloud, Then Remove Copy") { model.requestCloudAnalysis(ids) }

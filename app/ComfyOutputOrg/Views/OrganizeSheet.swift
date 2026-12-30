@@ -277,7 +277,7 @@ struct ShortcutsSheet: View {
         ("A and F, or arrow keys", "Previous and next image"), ("Shift + arrow keys", "Extend the selection"),
         ("Space or Return", "Open or close the viewer"), ("Esc", "Close the viewer"),
         ("D or K", "Keep"), ("X", "Reject"), ("Z or U", "Clear the decision"), ("1 to 5", "Rate"), ("0", "Clear the rating"),
-        ("S", "Save the recipe"), ("R", "Reject and save the recipe"),
+        ("S", "Save the recipe"), ("R", "Reject and save the recipe"), ("G", "Write a prompt from the image"),
         ("C", "Compare 2 to 4 selected images"), ("Command + K", "Keep the largest version, reject the others"), ("Command + A", "Select everything in the list"),
         ("Command + Z", "Undo the last review change"), ("Pinch or Command + scroll", "Zoom in the viewer"),
         ("Double-click", "Open an image, or zoom in the viewer"),
