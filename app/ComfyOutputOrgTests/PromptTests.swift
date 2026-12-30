@@ -116,6 +116,18 @@ struct PromptTests {
         #expect(maker.question == nil)
         try await until { maker.delivering == nil }
         #expect(model.setting(PromptMaker.trustedKey) == "http://192.168.1.20:8188")
+        #expect(try asked(library, "workflow").last?["image_may_leave"]?.bool == false)
+
+        // That yes was for prompts. An image needs one of its own.
+        maker.mode = .edit
+        maker.deliver(.run)
+        #expect(maker.question == .run && maker.warning.hasPrefix("This image") && maker.delivering == nil)
+        maker.confirm(.run, always: true)
+        try await until { maker.delivering == nil }
+        #expect(try asked(library, "workflow").last?["image_may_leave"]?.bool == true)
+        maker.deliver(.run)
+        #expect(maker.question == nil)
+        try await until { maker.delivering == nil }
     }
 
     @Test func problemsAreSaidAndTheRestStillWorks() async throws {

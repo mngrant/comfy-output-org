@@ -298,6 +298,8 @@ def test_nothing_leaves_this_mac_without_a_yes(ask, image, monkeypatch):
     monkeypatch.setattr(comfy, "_call", lambda *a, **k: pytest.fail("contacted"))
     for action in ("save", "run"):
         assert "weren't asked" in ask("workflow", action, image_id=image, prompt=NEW, uses_image=True, address="192.168.1.20:8188")
+        # a yes for the prompt is none for the image
+        assert "image would leave" in ask("workflow", action, image_id=image, prompt=NEW, uses_image=True, may_leave=True, address="192.168.1.20:8188")
 
 
 def test_a_redirect_is_not_followed(ask, image, server):

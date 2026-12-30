@@ -82,8 +82,8 @@ Select an image and press **G**, or choose **Prompt from Image** in the viewer, 
 - **Change This Image:** choose the background, the character, the clothing or something else, and say what should be there instead. The prompt also names what has to stay the same.
 - **Written as:** an edit instruction, a description or tags, depending on what your image model understands. The app picks one that fits the workflow.
 - **The workflow:** the prompt goes into the workflow that made the image, or into one of your recipes. To change an image, the workflow needs a Load Image node. The app doesn't invent workflows, so an image without one needs a recipe.
-- **Run Now** makes the image in ComfyUI right away with a new seed. **Add Without Running** puts the workflow into ComfyUI's Workflows list, where you open it yourself. **Save Workflow** writes a file you can drag into ComfyUI's window.
-- **Another computer:** ComfyUI on this Mac is found by itself. For one elsewhere, enter its address and port. The app asks before anything is sent there. Addresses that need a login don't work.
+- **Run Now** makes the image in ComfyUI right away with a new seed. **Add Without Running** puts the workflow into ComfyUI's Workflows list, where you open it yourself. Run Now runs whatever is in the image's workflow, so for images from other people use Add Without Running and look at it first. **Save Workflow** writes a file you can drag into ComfyUI's window.
+- **Another computer:** ComfyUI on this Mac is found by itself. For one elsewhere, enter its address and port. The app asks before anything is sent there, and "don't ask again" counts separately for prompts and for images. Addresses that need a login don't work.
 
 Writing takes longer while ComfyUI or an analysis uses the GPU. An image in iCloud is downloaded for this, and the copy is removed when you close the window.
 

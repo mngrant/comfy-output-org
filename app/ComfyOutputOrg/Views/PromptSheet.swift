@@ -42,7 +42,7 @@ struct PromptSheet: View {
         .confirmationDialog("Send this to another computer?", isPresented: Binding(get: { maker.question != nil }, set: { if !$0 { maker.question = nil } }),
                             titleVisibility: .visible, presenting: maker.question) { delivery in
             Button("Send") { maker.confirm(delivery, always: false) }
-            Button("Send, and Don’t Ask Again for This Address") { maker.confirm(delivery, always: true) }
+            Button(maker.mode == .edit ? "Send, and Don’t Ask Again for Images to This Address" : "Send, and Don’t Ask Again for Prompts to This Address") { maker.confirm(delivery, always: true) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in Text(maker.warning) }
     }

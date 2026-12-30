@@ -1891,7 +1891,7 @@ final class AppModel {
     static let settingDefaults = [
         "vision_model": "qwen3.8:27b-mxfp8", "hand_model": handChecker, "scene_check": "1", "pass_at": "80", "fail_below": "55",
         "likeness_pass_cosine": "0.50", "likeness_fail_cosine": "0.32", "sidecar_location": "beside", "keep_source_copies": "1",
-        "app_keep_previews": "1", PromptMaker.addressKey: "", PromptMaker.trustedKey: "",
+        "app_keep_previews": "1", PromptMaker.addressKey: "", PromptMaker.trustedKey: "", PromptMaker.trustedImagesKey: "",
         "remote_enabled": "0", "remote_faces": "0", "remote_whole": "0", "remote_only": "0", "app_mac_when_idle": "1", "remote_keep_minutes": "15", "remote_max_price": "1.20", "remote_spend_limit": "1.00", "remote_idle_minutes": "5",
         "remote_max_minutes": "60", "remote_min_images": "20",
         "remote_model": "Qwen/Qwen3.8-27B-FP8", "remote_model_revision": "c3a462cc3d38cf351f3b26cbd763469eeb74ef81",

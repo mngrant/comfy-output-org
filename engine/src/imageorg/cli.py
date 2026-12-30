@@ -542,6 +542,8 @@ def cmd_workflow(conn, a) -> dict | None:
         away = comfy.address(away)
         if not comfy.is_here(away) and q.get("may_leave") is not True:
             raise EngineError("Nothing was sent, because this ComfyUI isn't on this Mac and you weren't asked first.")
+        if not comfy.is_here(away) and q.get("uses_image") and q.get("image_may_leave") is not True:
+            raise EngineError("Nothing was sent, because the image would leave this Mac and you weren't asked about that first.")
     uses_image, recipe = bool(q.get("uses_image")), None
     if q.get("recipe_id") is not None:
         recipe = conn.execute("SELECT filename, prompt_data, workflow_data FROM recipes WHERE id=?", (q["recipe_id"],)).fetchone()

@@ -88,7 +88,8 @@ final class PromptMaker {
     /// Its copy was downloaded from iCloud for this and goes again afterwards.
     @ObservationIgnored private var borrowedPath: String?
 
-    static let addressKey = "app_comfy_address", trustedKey = "app_comfy_trusted"
+    /// The addresses that need no question. A yes for prompts and workflows never covers images.
+    static let addressKey = "app_comfy_address", trustedKey = "app_comfy_trusted", trustedImagesKey = "app_comfy_trusted_images"
 
     // MARK: Opening and closing
 
@@ -273,13 +274,16 @@ final class PromptMaker {
     /// Asks first when something would leave this Mac.
     func deliver(_ delivery: Delivery) {
         guard let server, delivery == .run ? canDeliver : canAdd else { return }
-        if server.isHere || app?.setting(Self.trustedKey) == server.address { send(delivery, to: server) } else { question = delivery }
+        if server.isHere || app?.setting(mode == .edit ? Self.trustedImagesKey : Self.trustedKey) == server.address { send(delivery, to: server) } else { question = delivery }
     }
 
     func confirm(_ delivery: Delivery, always: Bool) {
         question = nil
         guard let server else { return }
-        if always { app?.setSetting(Self.trustedKey, server.address) }
+        if always {
+            app?.setSetting(Self.trustedKey, server.address)
+            if mode == .edit { app?.setSetting(Self.trustedImagesKey, server.address) }
+        }
         send(delivery, to: server)
     }
 
@@ -295,6 +299,7 @@ final class PromptMaker {
         var q = request
         q["address"] = .string(server.address)
         q["may_leave"] = .bool(!server.isHere)  // only after a yes, now or for this address before
+        q["image_may_leave"] = .bool(!server.isHere && mode == .edit)
         app?.log.count("prompt.\(delivery.rawValue)")
         Task {
             defer { delivering = nil }
