@@ -304,7 +304,7 @@ struct AppModelTests {
         #expect(model.queue == [2, 3, 4, 5, 6] && model.alert == nil)
         model.analyzeNext(5)
         model.removeFromQueue([3])
-        model.moveInQueue(from: [2], to: 1)
+        model.moveInQueue(4, to: 2)
         #expect(model.queue == [5, 4, 2, 6])
         try go(1)
         try await opened(5)
@@ -379,7 +379,7 @@ struct AppModelTests {
         func until(_ condition: () -> Bool) async throws { while !condition() { try await Task.sleep(for: .milliseconds(5)) } }
         model.analyze([1, 2, 3, 4])
         try await until { model.live?.imageID == 1 }
-        model.moveInQueue(from: [2], to: 0)
+        model.moveInQueue(4, to: 2)
         #expect(model.stillWaiting.isEmpty && model.quitWarning?.text.contains("stays in the queue") == true)
         await model.finishWrites()
 

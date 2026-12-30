@@ -204,6 +204,7 @@ final class RentedGPU {
         var beats = 0
         while !Task.isCancelled {
             minds(idleFor: stillFor())
+            model?.reviveIfStuck()
             if isHolding, holdingSince == nil {
                 holdingSince = .now
                 model?.log.note("waits", ["for_gpu": .flag(readyCount == 0), "waiting": .count(model?.queue.count ?? 0), "starting": .flag(!pods.isEmpty)])
@@ -693,6 +694,10 @@ final class RentedGPU {
         let left = agreed, terms = next
         agreed = []
         next = nil
+        if let ending, problem == nil, !metLimit, !["stopped", "kept", "none"].contains(ending.reason), runIsOpen, runGoesOn {  // earlier than the person agreed to, so they have to hear of it
+            model.alert = AlertMessage(title: "The rented GPU is gone before the queue is done",
+                                       text: "\(ending.reason) \(AppModel.count(model.queue.count, "image")) still \(model.queue.count == 1 ? "waits" : "wait"). \(keepsMacFree ? "The queue waits, because this Mac is kept free." : "This Mac goes on with them.") You can rent another GPU for the rest.")
+        }
         guard metLimit, runIsOpen, runGoesOn else { return }
         isTimeUp = true
         if let terms { Task { await rentNext(terms, for: left) } }

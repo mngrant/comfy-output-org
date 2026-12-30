@@ -747,11 +747,18 @@ final class AppModel {
                     isSwitching = false
                     hasSwitched = true
                     arguments = Self.withoutGPU(arguments) + rented.analyzeArguments
+                    if let cut = opened {  // the engine was stuck. Whether this image may go to a rented GPU stays as it was
+                        opened = nil
+                        queue = [cut] + queue.filter { $0 != cut }
+                        keepQueue()
+                    }
                     if let queueFile { try Self.write(queue, to: queueFile) }  // without the finished ones, or some would be graded again
                     await finishWrites()
                 }
                 let events = try await startEngine(arguments)
+                lastSign = .now
                 for try await event in events {
+                    lastSign = .now
                     switch event {
                     case .start(_, let total):
                         if !isPart || showsParts { job?.total = total.map { earlier + $0 } }
@@ -764,6 +771,7 @@ final class AppModel {
                             if let total { job?.total = earlier + total }
                         }
                         if let id, arguments.first == "analyze" {
+                            restarts = 0
                             opened = nil
                             showGraded(id)
                             runDone = [id] + runDone.filter { $0 != id }
@@ -779,6 +787,8 @@ final class AppModel {
                         rented.note(moment)
                         if moment["kind"]?.string == "open", let id = moment["image_id"]?.int { open(Int64(id)) }
                         if moment["kind"]?.string == "putback", let id = moment["image_id"]?.int { putBack(Int64(id)) }
+                    case .trouble(let what, let place):
+                        log.note("engine_trouble", ["what": .reason(what), "where": .reason(place)])
                     case .result(let value):
                         result = value
                     case .cancelled(let done):
@@ -819,6 +829,42 @@ final class AppModel {
                 await engine.cancel()
                 try? await Task.sleep(for: .milliseconds(200))
             }
+        }
+    }
+
+    /// When the engine last said anything, and how often it was started again since it last finished an image.
+    @ObservationIgnored private var lastSign = ContinuousClock.now
+    @ObservationIgnored private var restarts = 0
+    /// How long the engine may be silent while it has work. A model on this Mac may take 5 minutes for one answer. With a rented GPU
+    /// it must go sooner, because that deletes itself after 5 minutes without work. Shorter in tests.
+    @ObservationIgnored var patience = (withGPU: Duration.seconds(180), alone: Duration.seconds(420))
+
+    /// For a stuck engine to stop when it is asked to.
+    @ObservationIgnored var stopLimit = Duration.seconds(10)
+
+    /// Called every few seconds during a run. An engine that has images and says nothing is stuck, so a new one takes over the queue.
+    func reviveIfStuck() {
+        guard queueIsOpen, let job, job.isAnalysis, !job.isStopping, !isSwitching, !rented.isHolding,
+              opened != nil || (job.usesCloud ? readyAhead > 0 : !queue.isEmpty) else { return lastSign = .now }
+        let silent = lastSign.duration(to: .now)
+        guard silent > (rented.readyCount > 0 ? patience.withGPU : patience.alone) else { return }
+        lastSign = .now
+        restarts += 1
+        let givesUp = restarts > 3, times = restarts
+        if givesUp { stopJob() } else { isSwitching = true }
+        Task {
+            let doing = await engine.cancelWithReport()
+            log.note("engine_stuck", ["silent": .seconds(Double(silent.components.seconds)), "time": .count(times), "gave_up": .flag(givesUp), "here_ahead": .count(readyAhead),
+                                      "image_open": .flag(opened != nil), "doing": .reason(doing)])
+            let limit = ContinuousClock.now + stopLimit
+            while givesUp ? self.job != nil && queueIsOpen : isSwitching, ContinuousClock.now < limit { try? await Task.sleep(for: .milliseconds(100)) }
+            if givesUp ? queueIsOpen : isSwitching { await engine.kill() }
+        }
+        if givesUp {
+            restarts = 0
+            alert = AlertMessage(title: "The analysis is stuck", text: "The engine stopped answering several times, so the analysis was stopped. Finished grades are saved, and the other images stay in the queue. Quit and open the app again, then continue the queue.")
+        } else {
+            notice = Notice(text: "The analysis stood still, so the app started it again at \(Date.now.formatted(date: .omitted, time: .shortened)). It goes on with the rest of the queue.")
         }
     }
 
@@ -1622,8 +1668,12 @@ final class AppModel {
         editQueue { list in list = list.filter(ids.contains) + list.filter { !ids.contains($0) } }
     }
 
-    func moveInQueue(from source: IndexSet, to destination: Int) {
-        editQueue { $0.move(fromOffsets: source, toOffset: destination) }
+    /// Takes the place of another one, as after a drag.
+    func moveInQueue(_ id: Int64, to other: Int64) {
+        editQueue { queue in
+            guard id != other, let from = queue.firstIndex(of: id), let to = queue.firstIndex(of: other) else { return }
+            queue.insert(queue.remove(at: from), at: to)
+        }
     }
 
     /// Those that wait, in the running analysis or from an earlier one.

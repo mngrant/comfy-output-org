@@ -113,6 +113,8 @@ struct LiveView: View {
 /// What comes next. Drag to reorder.
 private struct LiveQueue: View {
     @Environment(AppModel.self) private var model
+    @State private var dropTarget: Int64?
+    private static let dragged = "comfy-output-org-queue:"
 
     var body: some View {
         let isStopping = model.job?.isStopping ?? true
@@ -147,14 +149,26 @@ private struct LiveQueue: View {
             if shown.isEmpty, !model.queue.isEmpty {
                 Text("None of them match the filter.").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !model.queue.isEmpty {
-                List {
-                    ForEach(shown, id: \.self) { id in
-                        if let item = model.item(id) { row(item, among: shown, isFirst: id == model.queue.first) }
+                // Not a List: SwiftUI's own ends the app when a long one goes away after its order was changed (macOS 27).
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(shown.compactMap(model.item)) { item in
+                            row(item, among: shown, isFirst: item.id == model.queue.first)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .background(dropTarget == item.id ? AnyShapeStyle(.selection) : AnyShapeStyle(.clear))
+                                .draggable("\(Self.dragged)\(item.id)")
+                                .dropDestination(for: String.self) { texts, _ in
+                                    guard !filter.isActive, let text = texts.first, text.hasPrefix(Self.dragged), let id = Int64(text.dropFirst(Self.dragged.count)) else { return false }
+                                    model.moveInQueue(id, to: item.id)
+                                    return true
+                                } isTargeted: { isOver in
+                                    if isOver, !filter.isActive { dropTarget = item.id } else if dropTarget == item.id { dropTarget = nil }
+                                }
+                            Divider().padding(.leading, 14)
+                        }
                     }
-                    .onMove(perform: filter.isActive ? nil : { model.moveInQueue(from: $0, to: $1) })
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
             }
         }
         .disabled(isStopping)

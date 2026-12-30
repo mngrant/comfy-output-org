@@ -84,6 +84,12 @@ actor EngineClient {
         current?.kill()
     }
 
+    /// For an engine that says nothing any more: asks it to stop, and returns what each of its threads was doing.
+    func cancelWithReport() async -> String {
+        guard let current else { return "" }
+        return await current.cancelWithReport()
+    }
+
     private func finished(_ run: EngineRun) {
         if current === run { current = nil }
     }
@@ -91,7 +97,7 @@ actor EngineClient {
 
 /// One engine process.
 /// @unchecked Sendable: `process` is configured before launch and afterwards only signalled; everything mutable is in `state`.
-private final class EngineRun: @unchecked Sendable {
+final class EngineRun: @unchecked Sendable {
     private struct State {
         var continuation: AsyncThrowingStream<EngineEvent, any Error>.Continuation?
         var onFinish: (@Sendable () async -> Void)?
@@ -168,7 +174,7 @@ private final class EngineRun: @unchecked Sendable {
             Self.drain(errors) { chunk in
                 let text = String(decoding: chunk, as: UTF8.self)
                 Self.log.debug("\(text, privacy: .private)")
-                state.withLock { $0.lastWords = String(($0.lastWords + text).suffix(4000)) }
+                state.withLock { $0.lastWords = String(($0.lastWords + text).suffix(20_000)) }
             }
             state.withLock { $0.errorsEnded = true }
             finishIfDone()
@@ -182,6 +188,24 @@ private final class EngineRun: @unchecked Sendable {
             return true
         }
         if shouldSignal { process.terminate() }  // SIGTERM
+    }
+
+    func cancelWithReport() async -> String {
+        cancel()
+        state.withLock { $0.lastWords = "" }
+        if state.withLock({ $0.exitStatus == nil }) { Darwin.kill(process.processIdentifier, SIGUSR1) }  // the engine answers this even when it hangs
+        try? await Task.sleep(for: .milliseconds(300))
+        return Self.places(in: state.withLock { $0.lastWords })
+    }
+
+    /// "cli:163 threading:359" for each thread, innermost first. No file names but those of the engine's own code.
+    static func places(in report: String) -> String {
+        var seen: [String] = []
+        for thread in report.split(separator: /\n\s*\n/) {
+            let steps = thread.matches(of: /([A-Za-z_]+)\.py", line (\d+)/).prefix(4).map { "\($0.1):\($0.2)" }.joined(separator: " ")
+            if !steps.isEmpty, !seen.contains(steps) { seen.append(steps) }
+        }
+        return seen.joined(separator: " | ")
     }
 
     func kill() {

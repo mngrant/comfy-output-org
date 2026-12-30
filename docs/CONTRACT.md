@@ -43,12 +43,13 @@ The library can live in any local folder, such as one on an external drive or in
 
 ## CLI
 `engine/.venv/bin/imageorg [--db PATH] COMMAND`. Stdout is JSON Lines only. Logs go to stderr. Exit 0 on success, 1 on failure.
-SIGTERM/SIGINT stops cleanly after the current image, keeping finished work, and emits `cancelled`.
+SIGTERM/SIGINT stops cleanly after the current image, keeping finished work, and emits `cancelled`. SIGUSR1 writes what every thread is doing to standard error, also when the engine hangs.
 
 Every line has `event`:
 - `{"event":"start","command":"index","total":120}` (total may be null)
 - `{"event":"progress","done":5,"total":120,"path":"/…","image_id":12}` (image_id may be absent)
 - `{"event":"warning","message":"…","path":"…"}`
+- `{"event":"trouble","what":"TypeError","where":"cli:163 indexer:249"}` when the engine got over a problem in its own work, at most once per kind and run. For the app's activity log. No message, because that could name a file
 - `{"event":"live","image_id":12,"path":"/…","kind":"…", …}` during `analyze`, for the live view. Kinds, in order: `open` (`model`), `plan` (`faces`, `hands`: boxes; `crops`: `[{"part":"scene"|"fit"|"face"|"mouth"|"hand","box":[x,y,w,h]}]`; "scene" is the whole image, asked about its look; "fit" is the main person, asked whether the face belongs to the picture), then for each step `look` (`step`: 1 = whole image, then one per crop, then likeness) followed by any `note` (`text`), `found` (`issue`, columns as in `issues`), `checked` (only when pictures may go to a rented GPU, once per view: `part`, also "full" for the whole image and "spot" for a place that is checked again, in the step of the last crop; `view` "wide"|"closer", "whole" for the whole image, or what a spot check is about; `on` "runpod"|"mac", `sent`: it left this Mac; `seconds` the pod took; `why` "faces" when it had to stay here) and `again` (drop what this step said: the answer was unusable, or `text` says why it is asked once more), and last `graded` (`grade, letter, verdict, summary, likeness, issues, ruled_out`: descriptions that a closer look did not confirm). `found` is what the model said; `graded.issues` is what counted `speed` (`gpu`, `mac`) comes before `progress` while pods are used, once five images are done: seconds of one fully used pod per image, and seconds of the work that only this Mac can do, over the last 20 images.
 - `{"event":"result", …command-specific…}` (always last on success)
 - `{"event":"cancelled","done":40}`

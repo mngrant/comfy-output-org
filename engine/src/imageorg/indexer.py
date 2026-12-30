@@ -216,9 +216,10 @@ def is_away(path: str) -> bool:
         return False
 
 
-def arrived(conn, ids: list[int]) -> list[int]:
+def arrived(conn, ids: list[int], trouble=lambda e: None) -> list[int]:
     """Those of these images that were only in iCloud and are on this Mac now. Reads what is new about them, so they can be
-    analyzed. Grouping has to look at the whole library, so that waits for the next `index`."""
+    analyzed. Grouping has to look at the whole library, so that waits for the next `index`. An image is never held back by
+    a problem with its details: `trouble` hears about that."""
     here = []
     for iid in ids:
         old = conn.execute("SELECT id, path, root_id, mtime, size_bytes, sha256 FROM images WHERE id=? AND status='cloud_only'", (iid,)).fetchone()
@@ -238,17 +239,20 @@ def arrived(conn, ids: list[int]) -> list[int]:
                     _store(conn, rec, old["root_id"], iid)
         except OSError:
             continue
-        except (sqlite3.DataError, sqlite3.IntegrityError, sqlite3.InterfaceError, OverflowError, ValueError):
-            pass  # its details are odd, but it can still be looked at
+        except sqlite3.OperationalError:
+            raise  # the library is busy
+        except Exception as e:  # noqa: BLE001 - its details are odd, but it can still be looked at
+            trouble(e)
         here.append(iid)
     if here:
         from . import sheets  # it needs the looks, which come from versions.py
-        versions.take_arrived(conn, here)
-        sheets.recheck(conn, here)
-        for iid in here:
-            sheets.link(conn, iid)
         try:
-            resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1", only=set(here))
+            for step in (lambda: versions.take_arrived(conn, here), lambda: sheets.recheck(conn, here), lambda: [sheets.link(conn, iid) for iid in here],
+                         lambda: resolve_sources(conn, db.settings(conn).get("keep_source_copies") == "1", only=set(here))):
+                try:
+                    step()
+                except Exception as e:  # noqa: BLE001 - an image without its versions or sources can still be graded
+                    trouble(e)
         finally:
             with db.transaction(conn):
                 conn.executemany("UPDATE images SET status='present' WHERE id=?", [(iid,) for iid in here])

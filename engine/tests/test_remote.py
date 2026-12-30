@@ -694,9 +694,9 @@ def test_what_was_sent_for_nothing_counts_towards_the_most(conn, image, runpod, 
     runpod.answers.update(full={**CLEAN, "issues": [issue(c, 5, box=b, description="Wrong.") for c, b in spots]}, spot=FINE)
     ollama.replies = [FINE]
     monkeypatch.setattr(pipeline.findings, "real_faces", lambda faces, records: [])
-    real, late = pipeline.findings.spots, []
-    # What is asked in the end is somewhere else than what was sent ahead.
-    monkeypatch.setattr(pipeline.findings, "spots", lambda found, faces, most: late.pop() if late else late.append([("body", (0.4, 0.4, 0.1, 0.1))]) or real(found, faces, most))
+    real, finishing = pipeline.findings.spots, threading.current_thread()
+    # What is asked in the end is somewhere else than what the other threads sent ahead.
+    monkeypatch.setattr(pipeline.findings, "spots", lambda found, faces, most: [("body", (0.4, 0.4, 0.1, 0.1))] if threading.current_thread() is finishing else real(found, faces, most))
     _, seen, crops = analyze(conn, image, WHOLE)
     assert asked_kinds(runpod).count("spot") == 3 and len(ollama.chats) == 1
     assert sum(k["sent"] for c in crops if c["kind"] == "spot" for k in c["checks"]) == 3 and any("Enough of this image" in e.get("text", "") for e in seen)

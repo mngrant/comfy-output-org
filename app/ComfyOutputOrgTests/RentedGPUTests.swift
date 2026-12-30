@@ -716,7 +716,8 @@ struct RentedGPUTests {
         }
         try await until("gone") { model.rented.status == nil && !model.rented.isPreparing }
         try await Task.sleep(for: .milliseconds(300))
-        #expect(count("remote run", in: library) == 1 && model.rented.next == nil && model.alert == nil)
+        #expect(count("remote run", in: library) == 1 && model.rented.next == nil)
+        #expect(model.alert?.title == (why == "broke" ? "The rented GPU is gone before the queue is done" : nil))  // nobody had asked for that
         #expect(model.rented.isTimeUp == ["taken back", "no GPU"].contains(why))
         if why == "no GPU" { try await until("the reason") { GPUTimeBar.text(.timeUp(images: 3), model).contains("No GPU from your list") } }
         if why == "no GPU" { #expect(GPUTimeBar.text(.timeUp(images: 3), model).contains("No other GPU was rented. No GPU from your list")) }

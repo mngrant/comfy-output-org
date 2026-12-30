@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import faulthandler
 import json
 import os
 import signal
@@ -155,17 +156,36 @@ _LOOK_FOR = 50  # images that are looked for in iCloud at a time. The app downlo
 
 
 def _watch_cloud(where: str, coming: list[int], usable: dict[int, bool], ended: threading.Event) -> None:
-    """Reads images as they arrive from iCloud, while the ones before them are analyzed, and notes which have left again."""
+    """Reads images as they arrive from iCloud, while the ones before them are analyzed, and notes which have left again.
+    Whatever goes wrong with one of them, this goes on: without it, the app and the engine would wait for each other forever."""
     here: set[int] = set()
-    with contextlib.closing(db.connect(where)) as own:  # a connection belongs to one thread
-        while not ended.wait(0.1):
-            try:
-                here.update(indexer.arrived(own, list(coming)))
-                for iid in indexer.returned(own, list(here)):
-                    here.discard(iid)
-                    usable.pop(iid, None)  # it may be put back into the list
-            except (sqlite3.OperationalError, OSError):
-                pass  # the library was busy, so it is tried again
+    told: set[str] = set()
+
+    def trouble(e: Exception) -> None:
+        if (what := type(e).__name__) not in told:
+            told.add(what)
+            emit("trouble", what=what, where=_place_of(e))
+
+    while not ended.is_set():
+        try:
+            with contextlib.closing(db.connect(where)) as own:  # a connection belongs to one thread
+                while not ended.wait(0.1):
+                    try:
+                        here.update(indexer.arrived(own, list(coming), trouble))
+                        for iid in indexer.returned(own, list(here)):
+                            here.discard(iid)
+                            usable.pop(iid, None)  # it may be put back into the list
+                    except (sqlite3.OperationalError, OSError):
+                        pass  # the library was busy, so it is tried again
+        except Exception as e:  # noqa: BLE001 - with a new connection, and not too often
+            trouble(e)
+            ended.wait(1)
+
+
+def _place_of(e: BaseException) -> str:
+    """Where in the engine something went wrong. Holds no names of files or images."""
+    steps = [s for s in traceback.extract_tb(e.__traceback__) if f"{os.sep}imageorg{os.sep}" in s.filename]
+    return " ".join(f"{Path(s.filename).stem}:{s.lineno}" for s in steps[-3:])
 
 
 def _watch_switch(where: str, away, ended: threading.Event) -> None:
@@ -598,6 +618,8 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+    with contextlib.suppress(AttributeError, ValueError, OSError):  # standard error may be no real file
+        faulthandler.register(signal.SIGUSR1, all_threads=True)  # the app asks what every thread is doing when nothing happens any more
     try:
         result = run(a)
         if result is not None:

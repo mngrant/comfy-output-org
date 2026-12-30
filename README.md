@@ -151,6 +151,9 @@ The first of these that gives a readable name. No face recognition or image anal
 | Design and contract | `docs/CONTRACT.md` |
 | Public test images | `samples/` (from ComfyUI's official examples; not checked in) |
 
+### When something goes wrong
+If the analysis stands still although images are ready, the app starts it again by itself and goes on with the queue. After three times without a result it stops and tells you.
+
 ### The activity log
 The app notes what happens during use, so that problems and slow spots can be found later: how long runs take compared with the estimate, when and why the queue waits, what happens to rented GPUs, which lists and keys are used, and how often your decisions agree with the grades. It holds only numbers and fixed words, and the reasons of errors with names and paths taken out. It has no file names, folders, prompts or keys, and it is never sent anywhere. Turn it off, open it or delete it under **Settings > General**. It keeps at most about 2 MB.
 
